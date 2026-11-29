@@ -59,8 +59,7 @@ void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
     if (shared_ctz > 0) {
         for (auto& value : c)
             if (!value.is_zero())
-                for (int i = 0; i < shared_ctz; ++i)
-                    value = value.halve_exact();
+                value = value.shift_right(shared_ctz);
         k = static_cast<ScaleExp>(k - 2 * shared_ctz);
     }
 
@@ -70,32 +69,13 @@ void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
     std::span<Int> candidate = scratch.subspan(0, n);
     std::span<Int> sqrt2_scratch = scratch.subspan(n, n);
 
-    for (;;) {
-        ring::mul_by_sqrt2<Int>(candidate, std::span<const Int>(c), sqrt2_scratch);
-        if (!all_even<Int>(candidate))
-            break;
+    // Check if there exists a hidden common 1/sqrt(2) factor.
+    ring::mul_by_sqrt2<Int>(candidate, std::span<const Int>(c), sqrt2_scratch);
+    if (all_even<Int>(candidate)) {
         for (std::size_t j = 0; j < n; ++j)
             c[j] = candidate[j].halve_exact();
         k = static_cast<ScaleExp>(k - 1);
         ACN_STAT_INC(canonicalize_iterations);
-
-        // Bulk-reduce again: the odd step can uncover further shared
-        // factors of two.
-        shared_ctz = -1;
-        for (const auto& value : c) {
-            if (value.is_zero())
-                continue;
-            int t = value.ctz();
-            if (shared_ctz < 0 || t < shared_ctz)
-                shared_ctz = t;
-        }
-        if (shared_ctz > 0) {
-            for (auto& value : c)
-                if (!value.is_zero())
-                    for (int i = 0; i < shared_ctz; ++i)
-                        value = value.halve_exact();
-            k = static_cast<ScaleExp>(k - 2 * shared_ctz);
-        }
     }
 }
 

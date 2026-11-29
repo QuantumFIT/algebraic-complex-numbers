@@ -96,6 +96,15 @@ public:
         return Checked(static_cast<Word>(word_ >> 1));
     }
 
+    // Same requirements and guarantees as halve_exact.
+    // Exact division by 2^shift where shift >= 0 and shift < bit_width.
+    Checked shift_right(int amount) const {
+        ACN_ASSERT(is_even());
+        ACN_ASSERT(amount >= 0);
+        ACN_ASSERT(amount < bit_width);
+        return Checked(static_cast<Word>(word_ >> amount));
+    }
+
     Checked shift_left(int amount) const {
         ACN_ASSERT(amount >= 0);
         if (amount == 0)
