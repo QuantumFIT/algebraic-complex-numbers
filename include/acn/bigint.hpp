@@ -183,6 +183,13 @@ public:
         return result;
     }
 
+    // Sets the value from an already existing mpz number
+    static BigInt from_mpz(mpz_srcptr z) {
+        BigInt r;
+        mpz_set(r.value_, z);
+        return r;
+    }
+
     static std::optional<BigInt> parse(std::string_view text) {
         if (text.empty())
             return std::nullopt;
