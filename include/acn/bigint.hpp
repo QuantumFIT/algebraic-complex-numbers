@@ -114,6 +114,16 @@ public:
         return result;
     }
 
+    // Same requirements and guarantees as halve_exact.
+    // Exact division by 2^shift where shift >= 0.
+    BigInt shift_right(int amount) const {
+        ACN_ASSERT(is_even());
+        ACN_ASSERT(amount >= 0);
+        BigInt result;
+        mpz_tdiv_q_2exp(result.value_, value_, static_cast<mp_bitcnt_t>(amount));
+        return result;
+    }
+
     BigInt shift_left(int amount) const {
         ACN_ASSERT(amount >= 0);
         BigInt result;
