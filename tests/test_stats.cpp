@@ -105,6 +105,27 @@ TEST_CASE("AcnDyn counters mirror Acn<N>'s", "[stats][dynamic]") {
     (void)widened;
 }
 
+// H2 (#9): a mixed-precision operation widens its narrower operands, a
+// silent performance cliff that the widen_calls counter makes visible. The
+// operation itself still counts once.
+TEST_CASE("AcnDyn counts each operand a mixed-precision operation widens", "[stats][dynamic]") {
+    const auto one4 = AcnDyn<CheckedI64>::one(4);
+    const auto i16 = AcnDyn<CheckedI64>::imag(16);
+    counters().reset();
+    auto sum = one4 + i16;
+    REQUIRE(counters().add_count == 1);
+    REQUIRE(counters().widen_calls == 1);
+    auto prod = i16 * one4;
+    REQUIRE(counters().mul_count == 1);
+    REQUIRE(counters().widen_calls == 2);
+    AcnDyn<CheckedI64> acc;  // precision 1: widened along with one4
+    fma_into(acc, one4, i16);
+    REQUIRE(counters().fma_count == 1);
+    REQUIRE(counters().widen_calls == 4);
+    REQUIRE(sum == acc + one4);
+    REQUIRE(prod == i16);
+}
+
 TEST_CASE("overflow_flags_seen increments on Checked<i64> overflow", "[stats]") {
     counters().reset();
     acn::CheckedI64::clear_overflow();
