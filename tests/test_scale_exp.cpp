@@ -138,3 +138,11 @@ TEST_CASE("divide_by_unit raises std::overflow_error when the quotient's k leave
     REQUIRE(acn::divide_by_unit(unit_at(kMinK + 1), unit_at(1)) == unit_at(kMinK));
     REQUIRE(acn::divide_by_unit(Acn4::zero(), unit_at(kMinK)) == Acn4::zero());
 }
+
+// L11 (#37): sqrt2_power_interval negated k, which is UB for the minimum
+// 64-bit k; Release returned [1, 1] for 1/sqrt2^min = 2^(2^62).
+TEST_CASE("to_interval encloses 1/sqrt2^k at the minimum k", "[scale_exp][interval]") {
+    const acn::ComplexInterval huge = acn::to_interval(unit_at(kMinK));
+    REQUIRE(huge.re.hi == std::numeric_limits<double>::infinity());  // exact value > DBL_MAX
+    REQUIRE(huge.re.lo > 1.0);
+}

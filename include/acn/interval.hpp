@@ -104,7 +104,7 @@ namespace interval_detail {
 // conservative, cheap way to not depend on that.
 inline constexpr int kLibmUlpMargin = 4;
 
-inline Interval<double> interval_pow(Interval<double> base, long long exponent) {
+inline Interval<double> interval_pow(Interval<double> base, unsigned long long exponent) {
     Interval<double> result = Interval<double>::exact(1.0);
     Interval<double> power = base;
     while (exponent > 0) {
@@ -125,8 +125,10 @@ inline Interval<double> sqrt2_power_interval(ScaleExp k) {
         return Interval<double>::exact(1.0);
     Interval<double> sqrt2 = Interval<double>::rounded(std::numbers::sqrt2, kLibmUlpMargin);
     Interval<double> inv_sqrt2 = Interval<double>::rounded(1.0 / std::numbers::sqrt2, kLibmUlpMargin);
-    // value = sqrt2^(-k) (DESIGN.md's (c,k) ~ c/sqrt2^k convention).
-    return k > 0 ? interval_pow(inv_sqrt2, k) : interval_pow(sqrt2, -static_cast<long long>(k));
+    // value = sqrt2^(-k) (DESIGN.md's (c,k) ~ c/sqrt2^k convention). |k| is
+    // taken in unsigned arithmetic: -k does not fit for the minimum k.
+    const unsigned long long k_bits = static_cast<unsigned long long>(k);
+    return k > 0 ? interval_pow(inv_sqrt2, k_bits) : interval_pow(sqrt2, 0ULL - k_bits);
 }
 
 }  // namespace interval_detail
