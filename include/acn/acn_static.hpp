@@ -371,9 +371,10 @@ public:
     // (DESIGN.md §2.2/§6): coefficient j moves to index j*(M/N), the rest
     // stay zero, and k is unchanged. A ring homomorphism, so it commutes
     // with +, *, and the additive/multiplicative identities. Canonicalized
-    // defensively via from_coeffs (embeddings are expected to preserve
-    // canonicity, but re-deriving it here costs little and removes any
-    // need to trust that across ring extensions).
+    // via from_coeffs, which matters from N = 2 to M >= 4: there a
+    // numerator that 1 + i = sqrt(2) * omega_8 divides becomes divisible by
+    // sqrt(2), so 1 + i widens to (omega_8, k = -1) (see narrow). Every
+    // other embedding keeps a canonical numerator canonical.
     /// Ring embedding R_N -> R_M (N | M); a ring homomorphism.
     template <std::size_t M>
     Acn<M, Int> widen() const {
@@ -386,9 +387,11 @@ public:
         return Acn<M, Int>::from_coeffs(std::span<const Int>(dst), k_);
     }
 
-    /// Inverse of widen(); nullopt if not in R_M's image.
-    // Inverse of widen<N>(): succeeds iff every coefficient outside the
-    // sublattice (index not a multiple of N/M) is zero.
+    /// Inverse of widen(): the value at precision M, or nullopt if it is not
+    /// in widen's image (not representable at M).
+    // Inverse of widen<N>(): a value in the image has every coefficient
+    // outside the sublattice (index not a multiple of N/M) zero, except
+    // from N >= 4 to M = 2 (see narrow_off_sublattice).
     template <std::size_t M>
     std::optional<Acn<M, Int>> narrow() const {
         static_assert(N % M == 0, "narrow<M>() requires M | N");
@@ -396,7 +399,7 @@ public:
         constexpr std::size_t stride = N / M;
         for (std::size_t j = 0; j < N; ++j)
             if (j % stride != 0 && !c_[j].is_zero())
-                return std::nullopt;
+                return narrow_off_sublattice<M>();
         std::array<Int, M> dst{};
         for (std::size_t j = 0; j < M; ++j)
             dst[j] = c_[j * stride];
@@ -404,6 +407,31 @@ public:
     }
 
 private:
+    // narrow<M>() of a value whose numerator is off the sublattice. That
+    // can still be in widen's image from M = 2 to N >= 4: Z[i] has no
+    // sqrt(2), so a canonical v in R_2 may be divisible by
+    // 1 + i = sqrt(2) * omega_8 (iff both its coefficients are odd), and
+    // widen's canonicalize then divides v by sqrt(2), once, with k - 1.
+    // v / sqrt(2) = sqrt(2) * v / 2 is zero except a = (v_0 + v_1)/2 at
+    // index N/4 and b = (v_1 - v_0)/2 at 3N/4, so v = (a - b, a + b) at
+    // k + 1. Nothing is computed for a value off the image, so that never
+    // flags overflow. For M = 1, 1 + i does not divide an odd integer, and
+    // for M >= 4, R_M contains sqrt(2): neither has such values.
+    template <std::size_t M>
+    std::optional<Acn<M, Int>> narrow_off_sublattice() const {
+        if constexpr (M == 2 && N >= 4) {
+            constexpr std::size_t q = N / 4;
+            for (std::size_t j = 0; j < N; ++j)
+                if (j != q && j != 3 * q && !c_[j].is_zero())
+                    return std::nullopt;
+            const ScaleExp k = detail::scale_exp_add(k_, 1);
+            const std::array<Int, 2> v{c_[q] - c_[3 * q], c_[q] + c_[3 * q]};
+            return Acn<2, Int>::from_coeffs(std::span<const Int>(v), k);
+        } else {
+            return std::nullopt;
+        }
+    }
+
     static Acn from_raw(const std::array<Int, N>& coeffs, ScaleExp k) {
         Acn result;
         result.c_ = coeffs;
