@@ -1,3 +1,4 @@
+#include <array>
 #include <random>
 
 #include <catch2/catch.hpp>
@@ -105,6 +106,56 @@ TEST_CASE("rank of a full-rank set equals the number of rows inserted", "[echelo
         REQUIRE(result == static_cast<std::size_t>(r));
     }
     REQUIRE(basis.rank() == 4);
+}
+
+// H3 (#10): with Checked<i64> the Bareiss minors can wrap, and then the
+// exact division by the previous pivot fails. insert dereferenced the empty
+// optional: Debug asserted, Release went on with garbage (here the row came
+// out independent), and -D_GLIBCXX_ASSERTIONS aborted.
+TEST_CASE("insert returns nullopt and keeps the basis when an overflow makes a Bareiss division inexact",
+          "[echelon][overflow]") {
+    volatile i64 x = (i64(1) << 62) + 1;  // 3x does not fit in i64
+    EchelonBasis<Acn4> basis(4);
+    CheckedI64::clear_overflow();
+    REQUIRE(basis.insert(row_from_ints({3, 0, 0, 0})) == 0u);
+    REQUIRE(basis.insert(row_from_ints({0, 1, 0, 0})) == 1u);  // stored as (0, 3, 0, 0)
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+    // Against row 0 the third entry becomes 3x, and against row 1 the
+    // numerator 9x is divided by the previous pivot 3. Both products wrap,
+    // and the wrapped 9x is not a multiple of 3. The last entry, 9 / 3,
+    // would make the row look independent.
+    const Acn4 three = row_from_ints({3})[0];
+    REQUIRE_FALSE(acn::divide_exact(row_from_ints({x})[0] * three * three, three).has_value());
+    CheckedI64::clear_overflow();
+    REQUIRE_FALSE(basis.insert(row_from_ints({0, 0, x, 1})).has_value());
+    REQUIRE(CheckedI64::overflow_seen());
+    REQUIRE(basis.rank() == 2);
+    CheckedI64::clear_overflow();
+}
+
+// The #10 MWE: 12 columns, coefficients in {-1, 0, 1}, k in 0..3. The
+// minors overflow within a few rows, and then a division fails. Raw
+// mt19937_64 output (not uniform_int_distribution, whose sequence differs
+// between standard libraries) keeps the rows the same everywhere.
+TEST_CASE("insert keeps the basis consistent after Checked<i64> overflows (#10 MWE)", "[echelon][overflow]") {
+    std::mt19937_64 rng(3);
+    auto coefficient = [&] { return static_cast<i64>(rng() % 3) - 1; };
+    EchelonBasis<Acn4> basis(12);
+    CheckedI64::clear_overflow();
+    for (int r = 0; r < 12; ++r) {
+        std::vector<Acn4> row;
+        for (int c = 0; c < 12; ++c) {
+            std::array<i64, 4> coeffs{coefficient(), coefficient(), coefficient(), coefficient()};
+            row.push_back(Acn4::from_ints(coeffs, static_cast<acn::ScaleExp>(rng() % 4)));
+        }
+        const std::size_t rank_before = basis.rank();
+        const auto index = basis.insert(row);
+        REQUIRE(basis.rank() == rank_before + (index ? 1 : 0));
+        if (index)
+            REQUIRE(*index == rank_before);
+    }
+    REQUIRE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
 }
 
 #if defined(ACN_WITH_GMP)

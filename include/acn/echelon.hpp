@@ -70,11 +70,15 @@ public:
     }
 
     /// Inserts row; returns its index if independent, nullopt if dependent.
+    /// With a fixed-width Int (Checked), check Int::overflow_seen()
+    /// afterwards, as after any other operation: once it is set the
+    /// result means nothing (and may be nullopt).
     // Inserts `row` into the basis. Returns the new row's index
     // (rank() - 1 after the call) if it was linearly independent of the
     // existing rows; returns nullopt (and leaves the basis unchanged) if
     // it reduced to the zero vector, i.e. was in the span of the existing
-    // rows.
+    // rows. Also returns nullopt, with the basis unchanged, if a Checked
+    // overflow made a Bareiss division inexact (see below).
     std::optional<std::size_t> insert(std::vector<T> row) {
         ACN_ASSERT(row.size() == width_);
 
@@ -91,7 +95,14 @@ public:
                     next[j] = numerator;
                 } else {
                     auto divided = divide_exact(numerator, prev_pivot);
-                    ACN_ASSERT(divided.has_value());  // Bareiss guarantees exactness
+                    if (!divided) {
+                        // Bareiss guarantees exactness in exact arithmetic,
+                        // so this means a fixed-width Int overflowed and the
+                        // minors wrapped (its sticky flag is set). Give up on
+                        // this row; the caller restarts with BigInt.
+                        ACN_ASSERT(T::int_type::overflow_seen());
+                        return std::nullopt;
+                    }
                     next[j] = *divided;
                 }
             }
