@@ -1,12 +1,8 @@
 #pragma once
 
-#include <cassert>
-#include <stdexcept>
-
-#if !defined(__cpp_exceptions)
 #include <cstdio>
 #include <cstdlib>
-#endif
+#include <stdexcept>
 
 #if !defined(ACN_DEBUG)
 #if defined(NDEBUG)
@@ -16,8 +12,14 @@
 #endif
 #endif
 
+// ACN_ASSERT(condition) checks an internal invariant iff ACN_DEBUG is
+// nonzero, whatever NDEBUG says: ACN_DEBUG defaults to !NDEBUG, and
+// -DNDEBUG -DACN_DEBUG=1 keeps the checks in an optimized build. Like
+// assert(), a failed check prints file:line, the function and the
+// condition to stderr and calls std::abort().
 #if ACN_DEBUG
-#define ACN_ASSERT(condition) assert(condition)
+#define ACN_ASSERT(condition) \
+    ((condition) ? static_cast<void>(0) : ::acn::detail::assert_failed(#condition, __FILE__, __LINE__, __func__))
 #else
 #define ACN_ASSERT(condition) ((void)0)
 #endif
@@ -40,8 +42,8 @@
 #define ACN_ASSUME(condition) ((void)0)
 #endif
 
-// ACN_ASSERT checks internal invariants and is compiled out in release
-// (NDEBUG) builds. ACN_REQUIRE(condition, Exception, message) checks a
+// ACN_ASSERT checks internal invariants and is compiled out unless
+// ACN_DEBUG is set. ACN_REQUIRE(condition, Exception, message) checks a
 // caller's precondition, or that a result is representable, in every
 // build: if condition is false it throws Exception(message), or, without
 // exception support, prints message to stderr and calls std::abort().
@@ -66,6 +68,12 @@ template <class Exception>
     std::fprintf(stderr, "%s\n", message);
     std::abort();
 #endif
+}
+
+[[noreturn]] ACN_COLD inline void assert_failed(const char* condition, const char* file, int line,
+                                                const char* function) {
+    std::fprintf(stderr, "%s:%d: %s: Assertion `%s' failed.\n", file, line, function, condition);
+    std::abort();
 }
 
 }  // namespace acn::detail
