@@ -119,11 +119,7 @@ bool real_and_small(const T& x) {
 // constrained by it.
 TEST_CASE("IntBackend holds for the library's backends and constrains Acn and AcnDyn", "[concepts]") {
     STATIC_REQUIRE(IntBackend<CheckedI64>);
-#if !defined(__STRICT_ANSI__)
-    // Checked<i128> needs std::is_signed_v<__int128>, which strict ISO
-    // mode (the project's -std=c++20) does not give (#22).
-    STATIC_REQUIRE(IntBackend<acn::CheckedI128>);
-#endif
+    STATIC_REQUIRE(IntBackend<acn::CheckedI128>);  // also in strict ISO mode (#22)
 #if defined(ACN_WITH_GMP)
     STATIC_REQUIRE(IntBackend<acn::BigInt>);
 #endif

@@ -31,14 +31,15 @@ unique tables and echelon-basis dedup depend on.
 Two implementations share one concept (`AlgebraicComplex`):
 
 - `Acn<N, Int>` — compile-time precision `N`, no heap allocation, trivially
-  copyable, fits in a cache line for small `N` (`Acn<4, i64>` is 40 bytes).
-  The default choice when the gate set is known ahead of time.
+  copyable, fits in a cache line for small `N` (`Acn<4, CheckedI64>` is 40
+  bytes). The default choice when the gate set is known ahead of time.
 - `AcnDyn<Int>` — runtime precision, for when `N` is only known after
   parsing the input circuit or must vary across subproblems.
 
 `Int` is itself a choice: `Checked<i64>` / `CheckedI64` (default, overflow
-is a checked, reported condition rather than silent UB), `__int128`, or
-`BigInt` (a GMP `mpz_t` wrapper, opt-in via `ACN_WITH_GMP`).
+is a checked, reported condition rather than silent UB), `Checked<i128>` /
+`CheckedI128` (the same with 128-bit words), or `BigInt` (a GMP `mpz_t`
+wrapper, opt-in via `ACN_WITH_GMP`).
 
 On top of the number type: `Matrix<T>` (dense, `fma_into`-based products,
 Kronecker product, qubit permutation), `include/acn/gates.hpp` (H, X, Y, Z,

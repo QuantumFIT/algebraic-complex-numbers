@@ -32,6 +32,22 @@ constexpr int leading_zeros(Unsigned bits) {
     }
 }
 
+// The unsigned type of the same width as a signed machine word. In strict
+// ISO mode (-std=c++20, which this project builds with) the standard type
+// traits do not treat __int128 as an integer type: std::is_signed_v is
+// false and std::make_unsigned_t does not compile for it, so i128 is
+// mapped to u128 by hand.
+template <class Word>
+struct unsigned_word {
+    static_assert(std::is_integral_v<Word> && std::is_signed_v<Word>, "Checked<Word> needs a signed integer Word");
+    using type = std::make_unsigned_t<Word>;
+};
+
+template <>
+struct unsigned_word<i128> {
+    using type = u128;
+};
+
 }  // namespace detail
 
 // A machine-word integer wrapped with overflow-checked arithmetic. Overflow
@@ -43,11 +59,9 @@ template <class Word>
 /// Machine-word integer with overflow-checked arithmetic; overflow sets a
 /// thread-local sticky flag (see overflow_seen()) rather than trapping.
 class Checked {
-    static_assert(std::is_signed_v<Word>);
-
     Word word_ = 0;
 
-    using Unsigned = std::make_unsigned_t<Word>;
+    using Unsigned = typename detail::unsigned_word<Word>::type;
     static constexpr int bit_width = static_cast<int>(sizeof(Word) * 8);
 
     static bool& overflow_flag() {
@@ -194,7 +208,16 @@ public:
 
     double to_double() const { return static_cast<double>(word_); }
 
-    u64 hash_component() const { return mix64(static_cast<u64>(word_)); }
+    // A word wider than 64 bits mixes in its high half too, so values that
+    // differ only there (1 and 1 + 2^64) do not collide.
+    u64 hash_component() const {
+        if constexpr (sizeof(Word) > sizeof(u64)) {
+            const Unsigned bits = static_cast<Unsigned>(word_);
+            return mix64(static_cast<u64>(bits) ^ mix64(static_cast<u64>(bits >> 64)));
+        } else {
+            return mix64(static_cast<u64>(word_));
+        }
+    }
 
     // hash_value's term for this coefficient: hash_component() mixed with
     // the seed of its position, in one mix64 for a word of up to 64 bits.
