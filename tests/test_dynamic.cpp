@@ -264,6 +264,55 @@ TEST_CASE("AcnDyn factories reject a precision without their constant", "[dynami
     REQUIRE_THROWS_AS(NumberContext<CheckedI64>(n1).imag(), std::invalid_argument);
 }
 
+// M6 (#19): n was never checked. For an n that is not a power of two,
+// Z[x]/(x^n+1) has zero divisors: at n = 3, 1 - w + w^2 is exactly 0 but
+// was not is_zero(). n = 0 silently became 1, widen(0) wrote out of bounds,
+// and narrow(0) and narrow(m > n) divided by zero.
+TEST_CASE("AcnDyn rejects a precision that is not a power of two in [1, 2^30]", "[dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    volatile acn::u32 opaque_zero = 0;
+    const acn::u32 n0 = opaque_zero;
+    const std::vector<acn::u32> invalid{n0, n0 + 3, n0 + 5, n0 + 12, n0 + Dyn::kMaxPrecision + 1,
+                                        n0 + 2 * Dyn::kMaxPrecision};
+    for (const acn::u32 n : invalid) {
+        INFO("n = " << n);
+        REQUIRE_FALSE(Dyn::is_valid_precision(n));
+        REQUIRE_THROWS_AS(Dyn(n), std::invalid_argument);
+        REQUIRE_THROWS_AS(Dyn::zero(n), std::invalid_argument);
+        REQUIRE_THROWS_AS(Dyn::one(n), std::invalid_argument);
+        REQUIRE_THROWS_AS(Dyn::omega(n, 1), std::invalid_argument);
+        REQUIRE_THROWS_AS(Dyn::imag(n), std::invalid_argument);
+        REQUIRE_THROWS_AS(Dyn::sqrt2(n), std::invalid_argument);
+        REQUIRE_THROWS_AS(Dyn::inv_sqrt2(n), std::invalid_argument);
+        REQUIRE_THROWS_AS(NumberContext<CheckedI64>(n), std::invalid_argument);
+    }
+    REQUIRE_THROWS_WITH(Dyn(n0 + 3), "acn: AcnDyn precision n must be a power of two in [1, 2^30]");
+    REQUIRE(Dyn::is_valid_precision(n0 + 1));
+    REQUIRE(Dyn::is_valid_precision(n0 + Dyn::kMaxPrecision));
+
+    // The MWE's n = 3 and n = 12 zeros, and a coefficient count that does
+    // not match n.
+    const std::vector<i64> three{1, -1, 1};
+    REQUIRE_THROWS_AS(Dyn::from_ints(n0 + 3, three, 0), std::invalid_argument);
+    REQUIRE_THROWS_AS(NumberContext<CheckedI64>(n0 + 12), std::invalid_argument);
+    const std::vector<CheckedI64> three_coeffs{1, -1, 1};
+    REQUIRE_THROWS_AS(Dyn::from_coeffs(three_coeffs, 0), std::invalid_argument);
+    REQUIRE_THROWS_AS(Dyn::from_coeffs(std::span<const CheckedI64>(), 0), std::invalid_argument);
+    REQUIRE_THROWS_AS(Dyn::from_ints(n0 + 4, three, 0), std::invalid_argument);
+    REQUIRE_THROWS_AS(Dyn::from_coeffs(n0 + 2, three_coeffs, 0), std::invalid_argument);
+
+    // widen(m) needs a power of two m >= n, narrow(m) one <= n.
+    const Dyn a = Dyn::from_ints(4, std::array<i64, 4>{1, 2, 3, 4}, 0);
+    for (const acn::u32 m : {n0, n0 + 2, n0 + 6, n0 + 12, n0 + 2 * Dyn::kMaxPrecision})
+        REQUIRE_THROWS_AS(a.widen(m), std::invalid_argument);
+    for (const acn::u32 m : {n0, n0 + 3, n0 + 8, n0 + 16})
+        REQUIRE_THROWS_AS(a.narrow(m), std::invalid_argument);
+    REQUIRE(a.widen(n0 + 4) == a);
+    REQUIRE(a.widen(n0 + 16).narrow(n0 + 4) == a);
+    REQUIRE(a.narrow(n0 + 4) == a);
+    REQUIRE_FALSE(a.narrow(n0 + 2).has_value());
+}
+
 // M2 (#15): see the Acn<N> test in test_static.cpp.
 TEST_CASE("AcnDyn is_integer is exact for large values and never flags overflow", "[dynamic][overflow]") {
     using Dyn = AcnDyn<CheckedI64>;
