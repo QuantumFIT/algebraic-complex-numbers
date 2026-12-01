@@ -25,6 +25,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 
 #include "acn/canonical.hpp"
 #include "acn/config.hpp"
@@ -313,12 +314,19 @@ public:
         align_and_combine(d, a, b, /*subtract=*/true);
     }
 
-    /// d = a * b, allocation-free; d must not alias a or b.
+    /// d = a * b, allocation-free; safe if d aliases a or b.
     friend void mul_into(Acn& d, const Acn& a, const Acn& b) {
-        ACN_ASSERT(&d != &a && &d != &b);
         ACN_STAT_INC(mul_count);
         const ScaleExp k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
-        ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+        if (&d == &a || &d == &b) {
+            // ring::mul clears its output before it reads the inputs, so
+            // an aliased product goes through a temporary.
+            std::array<Int, N> product{};
+            ring::mul<Int>(std::span<Int>(product), a.coeff_span(), b.coeff_span());
+            d.c_ = std::move(product);
+        } else {
+            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+        }
         d.k_ = k;
         d.canonicalize_self();
     }

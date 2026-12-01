@@ -50,6 +50,7 @@ enum class ScratchTag {
     FmaProduct,
     FmaAccumulator,
     Norm2,
+    MulProduct,
 };
 
 template <class Int, ScratchTag Tag>
