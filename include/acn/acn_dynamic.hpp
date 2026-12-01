@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <compare>
 #include <complex>
@@ -40,13 +41,21 @@
 namespace acn {
 
 /// Runtime-precision element of Z[x]/(x^n+1)[1/sqrt2]; same semantics as
-/// Acn<N,Int> with n chosen at construction. n <= kInlineN is inline
-/// (no allocation).
+/// Acn<N,Int> with n chosen at construction. n is a power of two in
+/// [1, kMaxPrecision]; n <= kInlineN is inline (no allocation).
 template <class Int>
 class AcnDyn {
 public:
     static constexpr u32 kInlineN = 8;
+    /// The largest precision n. 2^30 keeps index arithmetic such as 3n in u32.
+    static constexpr u32 kMaxPrecision = u32{1} << 30;
     using int_type = Int;
+
+    /// True iff n is a valid precision: a power of two in [1, kMaxPrecision].
+    // Only then is Z[x]/(x^n+1) the ring Z[omega]. For any other n it has
+    // zero divisors, and a nonzero numerator can denote 0 (1 - x + x^2 at
+    // n = 3), so canonical form and == would mean nothing.
+    static constexpr bool is_valid_precision(u64 n) { return std::has_single_bit(n) && n <= kMaxPrecision; }
 
 private:
     alignas(Int) unsigned char inline_storage_[sizeof(Int) * kInlineN];
@@ -103,10 +112,27 @@ private:
         acn::canonicalize<Int>(coeff_span(), k_, scratch);
     }
 
+    // std::invalid_argument unless n is a valid precision. Every public way
+    // to choose a precision checks it, in every build.
+    static void require_valid_precision(u64 n) {
+        ACN_REQUIRE(is_valid_precision(n), std::invalid_argument,
+                    "acn: AcnDyn precision n must be a power of two in [1, 2^30]");
+    }
+
+    // Zero at a precision that is already known to be valid (an operand's),
+    // so the operators do not check it again.
+    struct ValidPrecision {};
+    AcnDyn(ValidPrecision, u32 n) { allocate_zeroed(n); }
+
 public:
     AcnDyn() { allocate_zeroed(1); }
 
-    explicit AcnDyn(u32 n) { allocate_zeroed(n == 0 ? 1 : n); }
+    /// Zero at precision n; std::invalid_argument unless n is a power of
+    /// two in [1, kMaxPrecision].
+    explicit AcnDyn(u32 n) {
+        require_valid_precision(n);
+        allocate_zeroed(n);
+    }
 
     AcnDyn(const AcnDyn& other) { copy_from(other); }
 
@@ -154,6 +180,9 @@ public:
     std::span<const Int> coeffs() const { return coeff_span(); }
     ScaleExp scale_exp() const { return k_; }
 
+    // The factories below take a precision n and throw std::invalid_argument
+    // unless it is a power of two in [1, kMaxPrecision].
+
     /// Additive identity at precision n.
     static AcnDyn zero(u32 n) { return AcnDyn(n); }
 
@@ -196,15 +225,16 @@ public:
     /// omega^j, j taken mod 2n.
     static AcnDyn omega(u32 n, long long j) {
         AcnDyn basis = one(n);
-        AcnDyn result(n);
+        AcnDyn result(ValidPrecision{}, n);
         ring::rotate<Int>(result.coeff_span(), basis.coeff_span(), j);
         return result;
     }
 
-    /// Builds sum(coeffs[j]*omega^j) / sqrt2^k from machine-word coefficients.
+    /// Builds sum(coeffs[j]*omega^j) / sqrt2^k from machine-word
+    /// coefficients; std::invalid_argument unless there are n of them.
     static AcnDyn from_ints(u32 n, std::span<const i64> coeffs, ScaleExp k) {
-        ACN_ASSERT(coeffs.size() == n);
         AcnDyn result(n);
+        ACN_REQUIRE(coeffs.size() == n, std::invalid_argument, "acn: from_ints(n, coeffs, k) needs n coefficients");
         for (u32 i = 0; i < n; ++i)
             result.c_[i] = Int(coeffs[i]);
         result.k_ = k;
@@ -216,8 +246,8 @@ public:
     // Like from_ints, but takes already-Int-typed coefficients (needed when
     // Int is BigInt and a coefficient may not fit in i64).
     static AcnDyn from_coeffs(u32 n, std::span<const Int> coeffs, ScaleExp k) {
-        ACN_ASSERT(coeffs.size() == n);
         AcnDyn result(n);
+        ACN_REQUIRE(coeffs.size() == n, std::invalid_argument, "acn: from_coeffs(n, coeffs, k) needs n coefficients");
         for (u32 i = 0; i < n; ++i)
             result.c_[i] = coeffs[i];
         result.k_ = k;
@@ -227,7 +257,9 @@ public:
 
     // Same as above with n taken from coeffs.size(), for generic code
     // (divide.hpp) that's written once against both Acn<N,Int> and AcnDyn.
+    // The size is checked before it is narrowed to u32.
     static AcnDyn from_coeffs(std::span<const Int> coeffs, ScaleExp k) {
+        require_valid_precision(coeffs.size());
         return from_coeffs(static_cast<u32>(coeffs.size()), coeffs, k);
     }
 
@@ -298,7 +330,7 @@ public:
     }
 
     AcnDyn operator-() const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         ring::neg<Int>(result.coeff_span(), coeff_span());
         result.k_ = k_;
         return result;
@@ -306,7 +338,7 @@ public:
 
     /// Complex conjugate.
     AcnDyn conj() const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         ring::conj<Int>(result.coeff_span(), coeff_span());
         result.k_ = k_;
         return result;
@@ -314,7 +346,7 @@ public:
 
     /// Multiplies by omega^j (index/sign work only, exact, no canonicalize).
     AcnDyn mul_omega(long long j) const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         ring::rotate<Int>(result.coeff_span(), coeff_span(), j);
         result.k_ = k_;
         return result;
@@ -331,19 +363,19 @@ public:
     }
 
     AcnDyn operator+(const AcnDyn& other) const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         add_into(result, *this, other);
         return result;
     }
 
     AcnDyn operator-(const AcnDyn& other) const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         sub_into(result, *this, other);
         return result;
     }
 
     AcnDyn operator*(const AcnDyn& other) const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         mul_into(result, *this, other);
         return result;
     }
@@ -354,7 +386,7 @@ public:
 
     /// this * conj(this); fixed by conjugation (real-valued).
     AcnDyn norm2() const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         auto scratch = detail::scratch_span<Int, detail::ScratchTag::Norm2>(n_);
         ring::norm2<Int>(result.coeff_span(), coeff_span(), scratch);
         result.k_ = detail::scale_exp_add(k_, k_);
@@ -470,9 +502,12 @@ public:
     }
 
     /// Ring embedding R_n -> R_target_n (n | target_n); a ring homomorphism.
-    // See Acn<N,Int>::widen/narrow. target_n must be a multiple of n_.
+    /// std::invalid_argument unless target_n is a valid precision >= n.
+    // See Acn<N,Int>::widen/narrow. Both are powers of two, so n_ divides
+    // target_n.
     AcnDyn widen(u32 target_n) const {
-        ACN_ASSERT(target_n % n_ == 0);
+        ACN_REQUIRE(is_valid_precision(target_n) && target_n >= n_, std::invalid_argument,
+                    "acn: widen(m) requires a power of two m with n <= m <= 2^30");
         ACN_STAT_INC(widen_calls);
         std::vector<Int> dst(target_n, Int{});
         u32 stride = target_n / n_;
@@ -483,12 +518,14 @@ public:
 
     /// Inverse of widen(): the value at precision target_n, or nullopt if it
     /// is not in widen's image (not representable at target_n).
-    // n_ must be a multiple of target_n. A value in the image has every
-    // coefficient outside the sublattice (index not a multiple of
-    // n_/target_n) zero, except from n_ >= 4 to target_n = 2 (see
+    /// std::invalid_argument unless target_n is a power of two <= n.
+    // target_n then divides n_. A value in the image has every coefficient
+    // outside the sublattice (index not a multiple of n_/target_n) zero,
+    // except from n_ >= 4 to target_n = 2 (see
     // Acn<N,Int>::narrow_off_sublattice).
     std::optional<AcnDyn> narrow(u32 target_n) const {
-        ACN_ASSERT(n_ % target_n == 0);
+        ACN_REQUIRE(std::has_single_bit(target_n) && target_n <= n_, std::invalid_argument,
+                    "acn: narrow(m) requires a power of two m <= n");
         ACN_STAT_INC(narrow_calls);
         u32 stride = n_ / target_n;
         for (u32 j = 0; j < n_; ++j)
@@ -627,9 +664,11 @@ class NumberContext {
     u32 n_;
 
 public:
-    /// std::invalid_argument if n is 0.
+    /// std::invalid_argument unless n is a power of two in
+    /// [1, AcnDyn<Int>::kMaxPrecision].
     explicit NumberContext(u32 n) : n_(n) {
-        ACN_REQUIRE(n > 0, std::invalid_argument, "acn: NumberContext precision n must be positive");
+        ACN_REQUIRE(AcnDyn<Int>::is_valid_precision(n), std::invalid_argument,
+                    "acn: NumberContext precision n must be a power of two in [1, 2^30]");
     }
 
     u32 precision() const { return n_; }
