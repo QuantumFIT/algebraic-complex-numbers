@@ -240,9 +240,17 @@ public:
         return r;
     }
 
+    // Accepts exactly what Checked<Word>::parse accepts, -?[0-9]+, so that
+    // whether parse()/deserialize() accept an input does not depend on the
+    // backend. mpz_set_str alone would also skip whitespace anywhere in the
+    // text ("1 2" is 12), and c_str() would end it at an embedded NUL.
     static std::optional<BigInt> parse(std::string_view text) {
-        if (text.empty())
+        const std::size_t start = !text.empty() && text.front() == '-' ? 1 : 0;
+        if (start == text.size())
             return std::nullopt;
+        for (std::size_t i = start; i < text.size(); ++i)
+            if (text[i] < '0' || text[i] > '9')
+                return std::nullopt;
         std::string owned(text);
         BigInt result;
         if (mpz_set_str(result.value_, owned.c_str(), 10) != 0)
