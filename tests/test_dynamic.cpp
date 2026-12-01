@@ -207,6 +207,24 @@ TEST_CASE("AcnDyn fma_into is correct when d aliases a or b", "[dynamic]") {
     }
 }
 
+// M2 (#15): see the Acn<N> test in test_static.cpp.
+TEST_CASE("AcnDyn is_integer is exact for large values and never flags overflow", "[dynamic][overflow]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    volatile acn::ScaleExp k64 = -128;
+    const Dyn big = Dyn::from_ints(4, std::array<i64, 4>{1, 0, 0, 0}, k64);  // 2^64
+    CheckedI64::clear_overflow();
+    REQUIRE(big.is_integer());
+    REQUIRE((-big).is_integer());
+    REQUIRE(Dyn::one(16).scale(40000).is_integer());          // 2^20000
+    REQUIRE_FALSE(big.scale(1).is_integer());                 // sqrt2 * 2^64
+    REQUIRE_FALSE(Dyn::omega(4, 1).scale(128).is_integer());  // w * 2^64
+    REQUIRE_FALSE(Dyn::imag(16).scale(128).is_integer());     // i * 2^64
+    REQUIRE_FALSE(Dyn::from_ints(2, std::array<i64, 2>{1, 1}, k64).is_integer());  // (1 + i) * 2^64
+    REQUIRE_FALSE(Dyn::from_ints(2, std::array<i64, 2>{1, 0}, -1).is_integer());   // sqrt2
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
+}
+
 // M1 (#14): see the Acn<N> test in test_static.cpp. n = 4 is inline and
 // n = 16 is on the heap, where the zero-operand path reuses d's storage.
 TEST_CASE("AcnDyn: a zero operand takes no part in the scale alignment of add, sub and fma_into",

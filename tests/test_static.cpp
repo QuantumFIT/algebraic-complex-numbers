@@ -70,6 +70,34 @@ TEST_CASE("is_integer handles negative k (even integers canonicalize with k < 0)
     REQUIRE(three.is_integer());
 }
 
+// M2 (#15): is_integer multiplied the numerator by sqrt2^-k one shift at a
+// time: O(|k|), it flagged overflow for integers >= 2^63, and once the
+// shifted coefficients had wrapped to 0 it called sqrt2 * 2^64 and
+// w * 2^64 integers (and, for N < 4, every odd k).
+TEST_CASE("is_integer is exact for large values and never flags overflow", "[static][overflow]") {
+    volatile ScaleExp k64 = -128;
+    const Acn4 big = Acn4::from_ints({1, 0, 0, 0}, k64);  // 2^64
+    CheckedI64::clear_overflow();
+    for (int e : {10, 62, 63, 64, 200, 20000}) {
+        INFO("2^" << e);
+        REQUIRE(Acn4::one().scale(static_cast<ScaleExp>(2 * e)).is_integer());
+        REQUIRE((-Acn4::one()).scale(static_cast<ScaleExp>(2 * e)).is_integer());
+    }
+    REQUIRE(Acn4::from_ints({3, 0, 0, 0}, k64).is_integer());  // 3 * 2^64
+    REQUIRE_FALSE(big.scale(1).is_integer());                   // sqrt2 * 2^64
+    REQUIRE_FALSE(Acn4::omega(1).scale(128).is_integer());      // w * 2^64
+    REQUIRE_FALSE(Acn4::imag().scale(128).is_integer());        // i * 2^64
+    REQUIRE_FALSE(Acn4::from_ints({3, 0, 0, 0}, 2).is_integer());  // 3/2
+
+    using Acn2 = Acn<2, CheckedI64>;  // no sqrt(2) in R_2
+    REQUIRE(Acn2::from_ints({1, 0}, k64).is_integer());                // 2^64
+    REQUIRE_FALSE(Acn2::from_ints({1, 1}, k64).is_integer());          // (1 + i) * 2^64
+    REQUIRE_FALSE(Acn2::from_ints({1, 0}, k64 - 1).is_integer());      // sqrt2 * 2^64
+    REQUIRE_FALSE(Acn<1, CheckedI64>::from_ints({1}, -1).is_integer());  // sqrt2
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
+}
+
 TEST_CASE("negation and commutativity of multiplication", "[static]") {
     std::mt19937_64 rng(11);
     for (int trial = 0; trial < 200; ++trial) {

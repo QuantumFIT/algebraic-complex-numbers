@@ -151,24 +151,14 @@ public:
     }
 
     /// True iff this value is a rational integer.
-    // Correct for negative k: canonical form pushes k as negative as
-    // possible (e.g. the integer 2 canonicalizes to c=(1,0,...), k=-2), so
-    // an integer does not generally have k==0. k>0 in canonical form can
-    // never be an integer (that would mean sqrt(2) divides the numerator,
-    // contradicting canonicality) except for zero, handled separately.
-    bool is_integer() const {
-        if (is_zero())
-            return true;
-        if (k_ > 0)
-            return false;
-        std::array<Int, N> scaled = c_;
-        if (k_ < 0)
-            apply_sqrt2_power(scaled, -static_cast<long long>(k_));
-        for (std::size_t j = 1; j < N; ++j)
-            if (!scaled[j].is_zero())
-                return false;
-        return true;
-    }
+    // Canonical form pushes k as negative as possible (e.g. the integer 2
+    // canonicalizes to c=(1,0,...), k=-2), so an integer does not generally
+    // have k==0. A nonzero integer m is rational (k even, only c_0 nonzero),
+    // and its k is <= 0: for k > 0 the numerator u = m * 2^(k/2) would be
+    // divisible by 2 (so by sqrt(2)), which canonical form rules out.
+    // Conversely c_0 / sqrt2^k with k even and k <= 0 is c_0 * 2^(-k/2).
+    // O(N), with no coefficient arithmetic, so it cannot overflow.
+    bool is_integer() const { return is_rational() && k_ <= 0; }
 
     /// True iff this value is a (dyadic) rational number.
     // A value is rational iff it's a dyadic rational: since {1, omega, ...,

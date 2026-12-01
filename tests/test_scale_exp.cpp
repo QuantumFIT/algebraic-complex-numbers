@@ -153,6 +153,18 @@ TEST_CASE("divide_by_unit raises std::overflow_error when the quotient's k leave
     REQUIRE(acn::divide_by_unit(Acn4::zero(), unit_at(kMinK)) == Acn4::zero());
 }
 
+// L11 (#37) and M2 (#15): is_integer negated k, which is UB for the minimum
+// 64-bit k (Debug aborted), and with a 32-bit k it took 2^30 shift steps
+// per coefficient and flagged overflow.
+TEST_CASE("is_integer at the ends of ScaleExp", "[scale_exp]") {
+    CheckedI64::clear_overflow();
+    REQUIRE(unit_at(kMinK).is_integer());  // 2^(-min/2)
+    REQUIRE(dyn_unit_at(kMinK).is_integer());
+    REQUIRE_FALSE(make({1, 1, 0, 0}, kMinK).is_integer());  // (1 + w) * 2^(-min/2)
+    REQUIRE_FALSE(unit_at(kMaxK).is_integer());
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
 // L11 (#37): sqrt2_power_interval negated k, which is UB for the minimum
 // 64-bit k; Release returned [1, 1] for 1/sqrt2^min = 2^(2^62).
 TEST_CASE("to_interval encloses 1/sqrt2^k at the minimum k", "[scale_exp][interval]") {
