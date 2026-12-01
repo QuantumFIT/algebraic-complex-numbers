@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <new>
+#include <optional>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -159,4 +160,37 @@ TEST_CASE("AcnDyn copy construction under allocation failure leaves the source i
     fail_countdown = -1;
     REQUIRE(threw);
     REQUIRE(source == sample(32, 4));
+}
+
+// L13 (#39): narrow() built its result through a std::vector, and
+// is_integer() through a widened copy (fixed by #15). These queries and
+// conversions to a precision <= kInlineN now allocate nothing.
+TEST_CASE("AcnDyn narrow, widen, is_integer and is_real allocate nothing for an inline result",
+          "[dynamic][alloc]") {
+    volatile i64 opaque = 3;
+    std::vector<i64> c(16, 0);
+    c[0] = opaque;
+    c[8] = 1;  // i at n = 16, on the sublattice of n = 2 and n = 4
+    const Dyn heap16 = Dyn::from_ints(16, c, 2);
+    const Dyn inline4 = sample(4, 1);
+    bool integer = true, real = true;
+    std::optional<Dyn> narrowed4, narrowed2;
+    std::optional<Dyn> widened8;
+
+    const std::size_t before = allocation_count;
+    narrowed4 = heap16.narrow(4);
+    narrowed2 = heap16.narrow(2);
+    widened8 = inline4.widen(8);
+    integer = heap16.is_integer();
+    real = heap16.is_real();
+    const std::size_t allocations = allocation_count - before;
+
+    REQUIRE(allocations == 0);
+    REQUIRE(narrowed4.has_value());
+    REQUIRE(narrowed4->widen(16) == heap16);
+    REQUIRE(narrowed2.has_value());
+    REQUIRE(*narrowed2 == heap16);
+    REQUIRE(*widened8 == inline4);
+    REQUIRE_FALSE(integer);
+    REQUIRE_FALSE(real);
 }

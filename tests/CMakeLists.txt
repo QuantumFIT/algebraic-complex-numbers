@@ -19,6 +19,7 @@ endfunction()
 
 acn_add_test(test_config)
 acn_add_test(test_int_backend)
+acn_add_test(test_concepts)
 acn_add_test(test_ring)
 acn_add_test(test_canonical)
 acn_add_test(test_static)
@@ -44,6 +45,14 @@ target_link_libraries(test_scale_exp64 PRIVATE acn::acn Catch2::Catch2 acn_test_
 target_compile_definitions(test_scale_exp64 PRIVATE ACN_SCALE_EXP_64)
 target_compile_options(test_scale_exp64 PRIVATE ${ACN_TEST_WARNINGS})
 catch_discover_tests(test_scale_exp64 TEST_SUFFIX " (ScaleExp=i64)")
+
+# test_concepts with GNU extensions, where Checked<i128> compiles (#22), so
+# its IntBackend check runs as well. test_main.cpp includes only Catch2.
+add_executable(test_concepts_gnu test_concepts.cpp)
+target_link_libraries(test_concepts_gnu PRIVATE acn::acn Catch2::Catch2 acn_test_main)
+set_target_properties(test_concepts_gnu PROPERTIES CXX_EXTENSIONS ON)
+target_compile_options(test_concepts_gnu PRIVATE ${ACN_TEST_WARNINGS})
+catch_discover_tests(test_concepts_gnu TEST_SUFFIX " (gnu++20)")
 
 # ACN_REQUIRE's no-exceptions path: prints the message and aborts. Plain
 # executable (no Catch2, which needs exceptions); see require_abort.cpp.
