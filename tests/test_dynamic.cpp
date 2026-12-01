@@ -137,6 +137,47 @@ TEST_CASE("AcnDyn copy/move/self-assign semantics", "[dynamic]") {
     REQUIRE(d == a);
 }
 
+// L3 (#29): a moved-from AcnDyn kept its old k with zero coefficients
+// (heap storage), or its whole value (inline storage). It is now zero() --
+// zero at precision 1 with k = 0 -- for both storage kinds, so it compares,
+// hashes and round-trips like zero() and can be reused as an accumulator.
+TEST_CASE("AcnDyn moved-from values are zero() for inline and heap storage", "[dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    volatile acn::ScaleExp opaque_k = 3;
+    const acn::ScaleExp k = opaque_k;
+    for (acn::u32 n : {acn::u32{8}, acn::u32{16}}) {  // inline, heap
+        CAPTURE(n);
+        std::vector<i64> coeffs(n, 0);
+        coeffs[0] = 1;
+        const Dyn value = Dyn::from_ints(n, coeffs, k);  // 1/sqrt2^3
+
+        auto require_zero = [&](Dyn& moved_from) {
+            REQUIRE(moved_from.precision() == 1);
+            REQUIRE(moved_from.scale_exp() == 0);
+            REQUIRE(moved_from.is_zero());
+            REQUIRE(moved_from == Dyn::zero());
+            REQUIRE(acn::hash_value(moved_from) == acn::hash_value(Dyn::zero()));
+            const auto decoded = acn::deserialize_dyn<CheckedI64>(acn::serialize_dyn(moved_from));
+            REQUIRE(decoded.has_value());
+            REQUIRE(*decoded == moved_from);
+            moved_from += Dyn::one(16);
+            REQUIRE(moved_from.precision() == 16);
+            REQUIRE(moved_from == Dyn::one(16));
+        };
+
+        Dyn source = value;
+        Dyn constructed = std::move(source);
+        REQUIRE(constructed == value);
+        require_zero(source);
+
+        source = value;
+        Dyn assigned = Dyn::one(4);
+        assigned = std::move(source);
+        REQUIRE(assigned == value);
+        require_zero(source);
+    }
+}
+
 TEST_CASE("AcnDyn small-buffer-optimization boundary: n=8 inline, n=16 heap", "[dynamic]") {
     auto inline_value = AcnDyn<CheckedI64>::one(8);
     auto heap_value = AcnDyn<CheckedI64>::one(16);
