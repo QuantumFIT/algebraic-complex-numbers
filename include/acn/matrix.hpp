@@ -14,7 +14,9 @@
 // gap versus the design; correctness is unaffected.
 
 #include <cstddef>
+#include <limits>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "acn/concepts.hpp"
@@ -132,14 +134,21 @@ public:
         return result;
     }
 
-    /// Relabels qubit indices (see perm's meaning below); result shape is
-    /// always (rows(), cols()), never swapped.
+    /// Relabels qubits: qubit i of the result is qubit perm[i] of this.
+    /// Qubits are numbered as in gates.hpp and kron(): qubit 0 is the most
+    /// significant bit of a basis-state index, so (A_0 kron ... kron A_{q-1})
+    /// becomes (A_perm[0] kron ... kron A_perm[q-1]). this must be a 2^q x 1
+    /// state vector or a 2^q x 2^q operator with q == perm.size(), and perm
+    /// a permutation of 0..q-1 (std::invalid_argument otherwise). The result
+    /// has the shape of this.
     // Relabels qubit indices: perm.size() == q, rows_ == 2^q, and cols_ is
     // either 1 (a state vector -- only the row/qubit index is permuted) or
     // rows_ (a square operator -- both row and column indices are, since
     // an operator's bra and ket both live in the same permuted qubit
     // space). perm[i] names which *original* qubit becomes qubit i in the
-    // result: bit i of a permuted index is bit perm[i] of the original.
+    // result. Qubit i is bit q-1-i of an index (MSB-first, the convention
+    // of gates.hpp and kron), so bit q-1-i of a permuted index is bit
+    // q-1-perm[i] of the original.
     //
     // result is always constructed as (rows_, cols_) -- the exact same
     // shape as `this` -- never (cols_, rows_). PLAN.md §9.1 flags a
@@ -150,8 +159,7 @@ public:
     // which is exactly where a width/height swap would corrupt the shape
     // rather than just silently transposing a square result.
     Matrix apply_qubit_permutation(std::span<const std::size_t> perm) const {
-        ACN_ASSERT((std::size_t{1} << perm.size()) == rows_);
-        ACN_ASSERT(cols_ == 1 || cols_ == rows_);
+        check_qubit_permutation(perm);
         Matrix result(rows_, cols_);
         for (std::size_t a = 0; a < rows_; ++a) {
             std::size_t pa = permute_bits(a, perm);
@@ -168,10 +176,31 @@ public:
     }
 
 private:
+    // apply_qubit_permutation's preconditions, checked in every build:
+    // otherwise a repeated entry silently drops amplitudes, an entry >= q
+    // reads a bit that is no qubit (a UB shift from 64 on), and a wrong
+    // shape writes out of bounds.
+    void check_qubit_permutation(std::span<const std::size_t> perm) const {
+        const std::size_t q = perm.size();
+        ACN_REQUIRE(q < static_cast<std::size_t>(std::numeric_limits<std::size_t>::digits) &&
+                        (std::size_t{1} << q) == rows_ && (cols_ == 1 || cols_ == rows_),
+                    std::invalid_argument,
+                    "acn: apply_qubit_permutation needs a 2^q x 1 or 2^q x 2^q matrix, q = perm.size()");
+        std::size_t seen = 0;  // bit p: p occurred in perm (q < digits, so p fits)
+        for (std::size_t p : perm) {
+            ACN_REQUIRE(p < q && ((seen >> p) & std::size_t{1}) == 0, std::invalid_argument,
+                        "acn: apply_qubit_permutation needs a permutation of 0..q-1");
+            seen |= std::size_t{1} << p;
+        }
+    }
+
+    // Qubit i is bit q-1-i (MSB-first): bit q-1-i of the result is bit
+    // q-1-perm[i] of x. perm has been checked, so every shift is < q.
     static std::size_t permute_bits(std::size_t x, std::span<const std::size_t> perm) {
+        const std::size_t top = perm.size() - 1;
         std::size_t result = 0;
         for (std::size_t i = 0; i < perm.size(); ++i)
-            result |= ((x >> perm[i]) & std::size_t{1}) << i;
+            result |= ((x >> (top - perm[i])) & std::size_t{1}) << (top - i);
         return result;
     }
 };
