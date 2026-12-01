@@ -42,6 +42,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "acn/canonical.hpp"
@@ -91,7 +92,8 @@ private:
 
 /// Runtime-precision element of Z[x]/(x^n+1)[1/sqrt2]; same semantics as
 /// Acn<N,Int> with n chosen at construction. n is a power of two in
-/// [1, kMaxPrecision]; n <= kInlineN is inline (no allocation).
+/// [1, kMaxPrecision]; n <= kInlineN is inline (no allocation). A
+/// moved-from value is zero() (zero at precision 1).
 template <class Int>
 class AcnDyn {
 public:
@@ -152,6 +154,28 @@ private:
         k_ = other.k_;
     }
 
+    // Moves other's value into *this, which holds no storage, and leaves
+    // other as zero() (zero at precision 1, k = 0): a canonical value like
+    // any other, whichever storage it had. Heap coefficients are handed
+    // over; inline ones are moved one by one, since the buffer is part of
+    // the object.
+    void take(AcnDyn& other) noexcept {
+        if (other.is_inline()) {
+            c_ = inline_ptr();
+            for (u32 i = 0; i < other.n_; ++i)
+                ::new (static_cast<void*>(&c_[i])) Int(std::move(other.c_[i]));
+            n_ = other.n_;
+            other.release();
+        } else {
+            c_ = other.c_;
+            n_ = other.n_;
+            other.c_ = nullptr;
+        }
+        k_ = other.k_;
+        other.allocate_zeroed(1);
+        other.k_ = 0;
+    }
+
     std::span<Int> coeff_span() { return std::span<Int>(c_, n_); }
     std::span<const Int> coeff_span() const { return std::span<const Int>(c_, n_); }
 
@@ -185,18 +209,9 @@ public:
 
     AcnDyn(const AcnDyn& other) { copy_from(other); }
 
-    AcnDyn(AcnDyn&& other) noexcept {
-        if (other.is_inline()) {
-            copy_from(other);
-        } else {
-            c_ = other.c_;
-            n_ = other.n_;
-            k_ = other.k_;
-            other.c_ = nullptr;
-            other.n_ = 0;
-            other.allocate_zeroed(1);
-        }
-    }
+    /// Leaves other as zero() (zero at precision 1, k = 0), whether its
+    /// coefficients were inline or on the heap.
+    AcnDyn(AcnDyn&& other) noexcept { take(other); }
 
     AcnDyn& operator=(const AcnDyn& other) {
         if (this == &other)
@@ -206,20 +221,12 @@ public:
         return *this;
     }
 
+    /// Leaves other as zero(), like the move constructor.
     AcnDyn& operator=(AcnDyn&& other) noexcept {
         if (this == &other)
             return *this;
         release();
-        if (other.is_inline()) {
-            copy_from(other);
-        } else {
-            c_ = other.c_;
-            n_ = other.n_;
-            k_ = other.k_;
-            other.c_ = nullptr;
-            other.n_ = 0;
-            other.allocate_zeroed(1);
-        }
+        take(other);
         return *this;
     }
 

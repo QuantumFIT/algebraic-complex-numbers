@@ -124,6 +124,31 @@ TEST_CASE("AcnDyn<BigInt> works the same as AcnDyn<Checked<i64>> for in-range va
 
 // L6 (#32): mul_into with d aliasing a or b, for a backend whose
 // coefficients own memory (the aliased product goes through a temporary).
+// L3 (#29): see the CheckedI64 test in test_dynamic.cpp. With BigInt the
+// inline coefficients are non-trivial objects that are moved one by one.
+TEST_CASE("AcnDyn<BigInt> moved-from values are zero() for inline and heap storage", "[bigint][dynamic]") {
+    using Dyn = AcnDyn<BigInt>;
+    for (acn::u32 n : {acn::u32{8}, acn::u32{16}}) {  // inline, heap
+        CAPTURE(n);
+        std::vector<i64> coeffs(n, 0);
+        coeffs[0] = 1;
+        coeffs[1] = 5;
+        const Dyn value = Dyn::from_ints(n, coeffs, 3);
+        Dyn source = value;
+        Dyn constructed = std::move(source);
+        REQUIRE(constructed == value);
+        REQUIRE(source.precision() == 1);
+        REQUIRE(source.scale_exp() == 0);
+        REQUIRE(source == Dyn::zero());
+        source = value;
+        Dyn assigned = Dyn::one(4);
+        assigned = std::move(source);
+        REQUIRE(assigned == value);
+        REQUIRE(source == Dyn::zero());
+        REQUIRE(acn::hash_value(source) == acn::hash_value(Dyn::zero()));
+    }
+}
+
 TEST_CASE("mul_into with BigInt coefficients is correct when d aliases a or b", "[bigint]") {
     const auto x = Acn<4, BigInt>::from_ints({1, -2, 3, 4}, 0);
     const auto y = Acn<4, BigInt>::from_ints({5, 0, -7, 1}, 1);
