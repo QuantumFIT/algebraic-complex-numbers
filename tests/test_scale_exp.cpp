@@ -121,6 +121,20 @@ TEST_CASE("add and sub keep working at the ends of ScaleExp", "[scale_exp]") {
     }
 }
 
+// M1 (#14): a zero operand takes no part in the alignment. With a 64-bit
+// ScaleExp the distance from k = min to zero's k = 0 does not fit a long
+// long, so 0 + x raised std::overflow_error instead of returning x.
+TEST_CASE("add, sub and fma_into with a zero operand work at the ends of ScaleExp", "[scale_exp]") {
+    REQUIRE(Acn4::zero() + unit_at(kMinK) == unit_at(kMinK));
+    REQUIRE(Dyn::zero(4) - dyn_unit_at(kMinK) == -dyn_unit_at(kMinK));
+    Acn4 acc = Acn4::zero();
+    fma_into(acc, unit_at(kMinK), Acn4::one());
+    REQUIRE(acc == unit_at(kMinK));
+    acc = unit_at(kMaxK);
+    fma_into(acc, Acn4::zero(), unit_at(kMinK));
+    REQUIRE(acc == unit_at(kMaxK));
+}
+
 TEST_CASE("divide_exact raises std::overflow_error when the quotient's k leaves ScaleExp", "[scale_exp]") {
     const Acn4 sqrt2 = make({1, 0, 0, 0}, -1);  // 1 / sqrt2^-1
     REQUIRE_THROWS_AS(acn::divide_exact(unit_at(kMaxK), sqrt2), std::overflow_error);

@@ -207,6 +207,53 @@ TEST_CASE("AcnDyn fma_into is correct when d aliases a or b", "[dynamic]") {
     }
 }
 
+// M1 (#14): see the Acn<N> test in test_static.cpp. n = 4 is inline and
+// n = 16 is on the heap, where the zero-operand path reuses d's storage.
+TEST_CASE("AcnDyn: a zero operand takes no part in the scale alignment of add, sub and fma_into",
+          "[dynamic][overflow]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    const acn::u32 n = GENERATE(4u, 16u);
+    volatile acn::ScaleExp k_big = -128, k_mid = -64, k_tiny = 124;
+    auto power_of_two = [&](acn::ScaleExp k) {
+        std::vector<i64> coeffs(n, 0);
+        coeffs[0] = 1;
+        return Dyn::from_ints(n, coeffs, k);
+    };
+    const Dyn x = power_of_two(k_big);      // 2^64
+    const Dyn root = power_of_two(k_mid);   // 2^32
+    const Dyn tiny = power_of_two(k_tiny);  // 2^-62
+    const Dyn three = Dyn::one(n) + Dyn::one(n) + Dyn::one(n);
+    const Dyn zero = Dyn::zero(n);
+    CheckedI64::clear_overflow();
+
+    REQUIRE(x + zero == x);
+    REQUIRE(x - zero == x);
+    REQUIRE(zero + x == x);
+    REQUIRE(zero - x == -x);
+
+    Dyn acc = three;
+    fma_into(acc, zero, tiny);
+    fma_into(acc, tiny, zero);
+    REQUIRE(acc == three);
+
+    acc = zero;
+    fma_into(acc, root, root);
+    REQUIRE(acc == x);
+
+    Dyn d = Dyn::one(n);
+    const auto* storage = d.coeffs().data();
+    add_into(d, x, zero);
+    REQUIRE(d == x);
+    sub_into(d, zero, d);  // d aliases b: d = -d
+    REQUIRE(d == -x);
+    add_into(d, d, zero);  // d aliases a
+    REQUIRE(d == -x);
+    REQUIRE(d.coeffs().data() == storage);  // no reallocation
+
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
+}
+
 TEST_CASE("AcnDyn scratch buffers reach a stable capacity (amortized zero allocation)",
           "[dynamic][scratch]") {
     using acn::detail::scratch_capacity;

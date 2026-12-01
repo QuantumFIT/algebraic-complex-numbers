@@ -426,10 +426,28 @@ public:
         // resize -- matching add_into/align_and_combine's own
         // ACN_ASSERT(a.n_ == b.n_) contract.
         ACN_ASSERT(d.n_ == a.n_);
+        // As in Acn<N,Int>::fma_into, a zero term or a zero accumulator
+        // takes no part in the scale alignment.
+        if (a.is_zero() || b.is_zero())
+            return;  // d + 0 == d
         u32 n = a.n_;
+        ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
+        if (d.is_zero()) {
+            // 0 + a*b == a*b, computed into d as mul_into does. A zero d
+            // has no value to keep, so like mul_into this resizes it if a
+            // precision mismatch got past the assert above (Release). d is
+            // zero and a, b are not, so d aliases neither.
+            if (d.n_ != n) {
+                d.release();
+                d.allocate_zeroed(n);
+            }
+            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+            d.k_ = product_k;
+            d.canonicalize_self();
+            return;
+        }
         auto product = detail::scratch_span<Int, detail::ScratchTag::FmaProduct>(n);
         ring::mul<Int>(product, a.coeff_span(), b.coeff_span());
-        ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);
 
         auto dc = detail::scratch_span<Int, detail::ScratchTag::FmaAccumulator>(n);
         for (u32 i = 0; i < n; ++i)
@@ -498,8 +516,36 @@ private:
         }
     }
 
+    // d = src, or d = -src: the result of an add/sub with a zero operand.
+    // Like the full path, it reuses d's storage when the precision already
+    // matches. Safe if d aliases src.
+    static void assign_operand(AcnDyn& d, const AcnDyn& src, bool negate) {
+        if (d.n_ != src.n_) {
+            d.release();
+            d.allocate_zeroed(src.n_);
+        }
+        if (negate) {
+            for (u32 i = 0; i < d.n_; ++i)
+                d.c_[i] = -src.c_[i];
+        } else if (&d != &src) {
+            for (u32 i = 0; i < d.n_; ++i)
+                d.c_[i] = src.c_[i];
+        }
+        d.k_ = src.k_;
+    }
+
     static void align_and_combine(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, bool subtract) {
         ACN_ASSERT(a.n_ == b.n_);
+        // See Acn<N,Int>::align_and_combine: zero takes no part in the
+        // alignment.
+        if (b.is_zero()) {
+            assign_operand(d, a, /*negate=*/false);
+            return;
+        }
+        if (a.is_zero()) {
+            assign_operand(d, b, /*negate=*/subtract);
+            return;
+        }
         u32 n = a.n_;
         auto ca = detail::scratch_span<Int, detail::ScratchTag::AlignCa>(n);
         auto cb = detail::scratch_span<Int, detail::ScratchTag::AlignCb>(n);
