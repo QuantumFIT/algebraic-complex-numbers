@@ -88,6 +88,24 @@ TEST_CASE("operator* matches a naive +/* implementation", "[matrix]") {
     }
 }
 
+// M1 (#14): operator* accumulates from a zero cell with fma_into, which used
+// to align the first product to the zero accumulator's k = 0, and every
+// later zero term to the accumulator's k.
+TEST_CASE("operator* does not align products to zero cells or zero terms", "[matrix][overflow]") {
+    volatile acn::ScaleExp k_mid = -64, k_tiny = 124;
+    Mat d(1, 1);
+    d.at(0, 0) = Acn4::from_ints({1, 0, 0, 0}, k_mid);  // 2^32
+    Mat row(1, 2), col(2, 1);
+    row.at(0, 0) = Acn4::from_ints({3, 0, 0, 0}, 0);
+    col.at(0, 0) = Acn4::one();
+    col.at(1, 0) = Acn4::from_ints({1, 0, 0, 0}, k_tiny);  // 2^-62; row's 0 multiplies it
+    CheckedI64::clear_overflow();
+    REQUIRE((d * d).at(0, 0) == Acn4::from_ints({1, 0, 0, 0}, -128));  // 2^64
+    REQUIRE((row * col).at(0, 0) == Acn4::from_ints({3, 0, 0, 0}, 0));
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
+}
+
 TEST_CASE("identity is a multiplicative identity", "[matrix]") {
     std::mt19937_64 rng(3);
     auto a = random_matrix(rng, 4, 4);

@@ -335,11 +335,24 @@ public:
     // canonicalize_self. Safe even when d aliases a or b: a/b are only
     // read (into the freshly computed `product`, and via the copy `dc` of
     // d's own coefficients) before d's storage is written.
+    // A zero term or a zero accumulator is neutral and takes no part in
+    // the scale alignment: zero's canonical k is 0, and aligning to it
+    // would lift the other side to k = 0 (overflowing a Checked backend
+    // for a value with k << 0).
     friend void fma_into(Acn& d, const Acn& a, const Acn& b) {
         ACN_STAT_INC(fma_count);
+        if (a.is_zero() || b.is_zero())
+            return;  // d + 0 == d
+        ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
+        if (d.is_zero()) {
+            // 0 + a*b == a*b. d is zero and a, b are not, so d aliases neither.
+            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+            d.k_ = product_k;
+            d.canonicalize_self();
+            return;
+        }
         std::array<Int, N> product{};
         ring::mul<Int>(std::span<Int>(product), a.coeff_span(), b.coeff_span());
-        ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);
 
         std::array<Int, N> dc = d.c_;
         ScaleExp target_k = std::max(d.k_, product_k);
@@ -420,6 +433,16 @@ private:
     }
 
     static void align_and_combine(Acn& d, const Acn& a, const Acn& b, bool subtract) {
+        // Zero is neutral and takes no part in the alignment (see fma_into):
+        // the result is the other operand as it is. Safe if d aliases a or b.
+        if (b.is_zero()) {
+            d = a;
+            return;
+        }
+        if (a.is_zero()) {
+            d = subtract ? -b : b;
+            return;
+        }
         std::array<Int, N> ca = a.c_;
         std::array<Int, N> cb = b.c_;
         ScaleExp target_k = std::max(a.k_, b.k_);

@@ -9,6 +9,7 @@
 using acn::Acn;
 using acn::CheckedI64;
 using acn::i64;
+using acn::ScaleExp;
 
 using Acn4 = Acn<4, CheckedI64>;
 
@@ -139,6 +140,52 @@ TEST_CASE("fma_into is correct when d aliases a or b", "[static]") {
         fma_into(d2, y, d2);
         REQUIRE(d2 == expected2);
     }
+}
+
+// M1 (#14): zero's canonical k is 0, and add/sub/fma_into aligned to it, so
+// x + 0 lifted x = 2^64 = ((1,0,0,0), k=-128) to k = 0: its numerator was
+// shifted by 2^64, which flagged overflow and returned 0.
+TEST_CASE("a zero operand takes no part in the scale alignment of add, sub and fma_into", "[static][overflow]") {
+    volatile ScaleExp k_big = -128, k_mid = -64, k_tiny = 124;
+    const Acn4 x = Acn4::from_ints({1, 0, 0, 0}, k_big);      // 2^64
+    const Acn4 root = Acn4::from_ints({1, 0, 0, 0}, k_mid);   // 2^32
+    const Acn4 tiny = Acn4::from_ints({1, 0, 0, 0}, k_tiny);  // 2^-62
+    const Acn4 three = Acn4::from_ints({3, 0, 0, 0}, 0);
+    const Acn4 zero = Acn4::zero();
+    CheckedI64::clear_overflow();
+
+    SECTION("add and sub") {
+        REQUIRE(x + zero == x);
+        REQUIRE(x - zero == x);
+        REQUIRE(zero + x == x);
+        REQUIRE(zero - x == -x);
+        REQUIRE(zero + zero == zero);
+    }
+    SECTION("fma_into with a zero term leaves the accumulator as it is") {
+        Acn4 acc = three;
+        fma_into(acc, zero, tiny);
+        fma_into(acc, tiny, zero);
+        REQUIRE(acc == three);
+    }
+    SECTION("fma_into into a zero accumulator stores the product") {
+        Acn4 acc = zero;
+        fma_into(acc, root, root);
+        REQUIRE(acc == x);
+    }
+    SECTION("aliased operands") {
+        Acn4 d = x;
+        add_into(d, d, zero);  // d aliases a
+        REQUIRE(d == x);
+        sub_into(d, zero, d);  // d aliases b: d = -d
+        REQUIRE(d == -x);
+        Acn4 z = zero;
+        add_into(z, z, x);  // the zero operand aliases d
+        REQUIRE(z == x);
+        fma_into(z, z, zero);
+        REQUIRE(z == x);
+    }
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
 }
 
 TEST_CASE("no allocation during Acn<4, CheckedI64> arithmetic", "[static]") {
