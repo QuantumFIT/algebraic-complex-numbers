@@ -9,6 +9,7 @@
 
 #include "acn/config.hpp"
 #include "acn/ring.hpp"
+#include "acn/scale_exp.hpp"
 #include "acn/stats.hpp"
 #include "acn/types.hpp"
 
@@ -57,10 +58,12 @@ void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
             shared_ctz = t;
     }
     if (shared_ctz > 0) {
+        // The new k first: if it is out of range, (c, k) is left unchanged.
+        const ScaleExp reduced_k = detail::scale_exp_sub(k, 2LL * shared_ctz);
         for (auto& value : c)
             if (!value.is_zero())
                 value = value.shift_right(shared_ctz);
-        k = static_cast<ScaleExp>(k - 2 * shared_ctz);
+        k = reduced_k;
     }
 
     if (n < 4)
@@ -72,9 +75,10 @@ void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
     // Check if there exists a hidden common 1/sqrt(2) factor.
     ring::mul_by_sqrt2<Int>(candidate, std::span<const Int>(c), sqrt2_scratch);
     if (all_even<Int>(candidate)) {
+        const ScaleExp reduced_k = detail::scale_exp_sub(k, 1);
         for (std::size_t j = 0; j < n; ++j)
             c[j] = candidate[j].halve_exact();
-        k = static_cast<ScaleExp>(k - 1);
+        k = reduced_k;
         ACN_STAT_INC(canonicalize_iterations);
     }
 }

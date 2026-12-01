@@ -16,6 +16,7 @@
 #include "acn/stats.hpp"
 #include "acn/int_backend.hpp"
 #include "acn/ring.hpp"
+#include "acn/scale_exp.hpp"
 #include "acn/types.hpp"
 
 #if defined(ACN_WITH_GMP)

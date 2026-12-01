@@ -15,6 +15,7 @@
 
 #include "acn/config.hpp"
 #include "acn/ring.hpp"
+#include "acn/scale_exp.hpp"
 #include "acn/types.hpp"
 
 namespace acn {
@@ -72,6 +73,8 @@ std::optional<AcnT> divide_exact(const AcnT& a, const AcnT& b) {
     auto a_coeffs = a.coeffs();
     auto b_coeffs = b.coeffs();
     ACN_ASSERT(a_coeffs.size() == b_coeffs.size());
+    if (a.is_zero())
+        return a;  // 0 / b == 0, whose k is 0 whatever b's k is
     const std::size_t n = b_coeffs.size();
     const long long two_n = static_cast<long long>(2 * n);
 
@@ -121,7 +124,10 @@ std::optional<AcnT> divide_exact(const AcnT& a, const AcnT& b) {
         quotient[j] = *q;
     }
 
-    ScaleExp result_k = static_cast<ScaleExp>(a.scale_exp() - b.scale_exp() + 2 * power_of_two);
+    // a.k - b.k + 2e. The difference is taken in i128, so only the final k
+    // is range-checked (std::overflow_error).
+    const i128 k_difference = static_cast<i128>(a.scale_exp()) - b.scale_exp();
+    ScaleExp result_k = detail::scale_exp_add(k_difference, 2LL * power_of_two);
     return AcnT::from_coeffs(quotient, result_k);
 }
 
