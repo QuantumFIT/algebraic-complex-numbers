@@ -95,6 +95,7 @@ Useful CMake options (pass as `-D<OPTION>=<ON|OFF>`):
 | `ACN_BUILD_TESTS` | `ON` | Build the Catch2 test suite (`tests/`). |
 | `ACN_BUILD_BENCH` | `OFF` | Build the benchmark programs (`bench/`). |
 | `ACN_STATS` | `OFF` | Enable instrumentation counters (canonicalize calls/iterations, overflow/promotion counts, ...); see `include/acn/stats.hpp`. Zero-cost when off. |
+| `ACN_WERROR` | `OFF` | Compile the tests with `-Werror` (CI turns it on). |
 
 Example: a GMP-free debug build with benchmarks enabled:
 
