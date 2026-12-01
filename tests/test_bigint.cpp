@@ -1,4 +1,5 @@
 #include <random>
+#include <vector>
 
 #include <catch2/catch.hpp>
 
@@ -118,6 +119,24 @@ TEST_CASE("AcnDyn<BigInt> works the same as AcnDyn<Checked<i64>> for in-range va
     REQUIRE(small_sum.scale_exp() == big_sum.scale_exp());
     for (std::size_t j = 0; j < 4; ++j)
         REQUIRE(small_sum.coeffs()[j].value() == big_sum.coeffs()[j].to_i64_unchecked());
+}
+
+// L6 (#32): mul_into with d aliasing a or b, for a backend whose
+// coefficients own memory (the aliased product goes through a temporary).
+TEST_CASE("mul_into with BigInt coefficients is correct when d aliases a or b", "[bigint]") {
+    const auto x = Acn<4, BigInt>::from_ints({1, -2, 3, 4}, 0);
+    const auto y = Acn<4, BigInt>::from_ints({5, 0, -7, 1}, 1);
+    auto d = x;
+    mul_into(d, d, y);
+    REQUIRE(d == x * y);
+    mul_into(d, d, d);
+    REQUIRE(d == (x * y) * (x * y));
+
+    const auto xd = AcnDyn<BigInt>::from_ints(16, std::vector<i64>(16, 3), 0);
+    const auto yd = AcnDyn<BigInt>::omega(16, 5) + AcnDyn<BigInt>::one(16);
+    auto dd = xd;
+    mul_into(dd, yd, dd);
+    REQUIRE(dd == yd * xd);
 }
 
 TEST_CASE("hash_value agrees between equal Checked<i64> and BigInt values only via same-type comparison",

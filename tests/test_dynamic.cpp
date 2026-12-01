@@ -208,6 +208,62 @@ TEST_CASE("AcnDyn fma_into is correct when d aliases a or b", "[dynamic]") {
     }
 }
 
+// L6 (#32): see the Acn<N> test in test_static.cpp. n = 4 is inline, and
+// n = 16 is on the heap, where the aliased product goes through scratch.
+TEST_CASE("AcnDyn mul_into is correct when d aliases a or b", "[dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    const acn::u32 n = GENERATE(4u, 16u);
+    std::mt19937_64 rng(79);
+    std::uniform_int_distribution<i64> dist(-4, 4);
+    auto random_value = [&]() {
+        std::vector<i64> coeffs(n);
+        for (auto& c : coeffs)
+            c = dist(rng);
+        return Dyn::from_ints(n, coeffs, 0);
+    };
+
+    for (int trial = 0; trial < 50; ++trial) {
+        const auto x = random_value();
+        const auto y = random_value();
+        INFO("trial " << trial);
+
+        auto d = x;
+        mul_into(d, d, y);
+        REQUIRE(d == x * y);
+        d = x;
+        mul_into(d, y, d);
+        REQUIRE(d == y * x);
+        d = x;
+        mul_into(d, d, d);
+        REQUIRE(d == x * x);
+    }
+}
+
+// L6 (#32): the factories only asserted their minimum precision. In
+// Release imag(1) returned 1, sqrt2(2) returned 1 - i, and NumberContext(0)
+// made n = 1 values.
+TEST_CASE("AcnDyn factories reject a precision without their constant", "[dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    volatile acn::u32 opaque_one = 1;
+    const acn::u32 n1 = opaque_one, n2 = 2 * n1, n4 = 4 * n1;
+    REQUIRE_THROWS_AS(Dyn::imag(n1), std::invalid_argument);
+    REQUIRE_THROWS_AS(Dyn::sqrt2(n1), std::invalid_argument);
+    REQUIRE_THROWS_AS(Dyn::sqrt2(n2), std::invalid_argument);
+    REQUIRE_THROWS_AS(Dyn::inv_sqrt2(n1), std::invalid_argument);
+    REQUIRE_THROWS_AS(Dyn::inv_sqrt2(n2), std::invalid_argument);
+    REQUIRE_THROWS_WITH(Dyn::sqrt2(n2), "acn: sqrt2(n) requires n >= 4");
+    REQUIRE(Dyn::imag(n2) == Dyn::omega(n2, 1));
+    REQUIRE(Dyn::imag(n2) * Dyn::imag(n2) == -Dyn::one(n2));
+    REQUIRE(Dyn::sqrt2(n4) * Dyn::inv_sqrt2(n4) == Dyn::one(n4));
+
+    REQUIRE_THROWS_AS(NumberContext<CheckedI64>(n1 - 1), std::invalid_argument);
+    const NumberContext<CheckedI64> ctx2(n2);
+    REQUIRE_THROWS_AS(ctx2.sqrt2(), std::invalid_argument);
+    REQUIRE_THROWS_AS(ctx2.inv_sqrt2(), std::invalid_argument);
+    REQUIRE(ctx2.imag() == Dyn::imag(n2));
+    REQUIRE_THROWS_AS(NumberContext<CheckedI64>(n1).imag(), std::invalid_argument);
+}
+
 // M2 (#15): see the Acn<N> test in test_static.cpp.
 TEST_CASE("AcnDyn is_integer is exact for large values and never flags overflow", "[dynamic][overflow]") {
     using Dyn = AcnDyn<CheckedI64>;

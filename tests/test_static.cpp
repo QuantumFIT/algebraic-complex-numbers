@@ -171,6 +171,32 @@ TEST_CASE("fma_into is correct when d aliases a or b", "[static]") {
     }
 }
 
+// L6 (#32): ring::mul clears its output before it reads the inputs, so
+// mul_into(a, a, b) returned 0 in Release (an assert in Debug).
+TEST_CASE("mul_into is correct when d aliases a or b", "[static]") {
+    std::mt19937_64 rng(43);
+    for (int trial = 0; trial < 50; ++trial) {
+        const auto x = random_acn(rng, 4);
+        const auto y = random_acn(rng, 4);
+        INFO("trial " << trial);
+
+        auto d = x;
+        mul_into(d, d, y);
+        REQUIRE(d == x * y);
+        d = x;
+        mul_into(d, y, d);
+        REQUIRE(d == y * x);
+        d = x;
+        mul_into(d, d, d);
+        REQUIRE(d == x * x);
+    }
+    const Acn4 a = Acn4::from_ints({1, 2, 3, 4}, 0), b = Acn4::from_ints({5, 0, 0, 1}, 0);
+    Acn4 d = a;
+    mul_into(d, d, b);
+    REQUIRE_FALSE(d.is_zero());
+    REQUIRE(d == a * b);
+}
+
 // M1 (#14): zero's canonical k is 0, and add/sub/fma_into aligned to it, so
 // x + 0 lifted x = 2^64 = ((1,0,0,0), k=-128) to k = 0: its numerator was
 // shifted by 2^64, which flagged overflow and returned 0.

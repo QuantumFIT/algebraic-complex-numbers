@@ -164,17 +164,19 @@ public:
         return result;
     }
 
-    /// i = omega^(n/2).
+    /// i = omega^(n/2); std::invalid_argument if n < 2, like Acn<N>::imag's
+    /// static_assert.
     static AcnDyn imag(u32 n) {
-        ACN_ASSERT(n >= 2);
+        ACN_REQUIRE(n >= 2, std::invalid_argument, "acn: imag(n) requires n >= 2");
         AcnDyn result(n);
         result.c_[n / 2] = Int(1);
         return result;
     }
 
-    /// sqrt(2) = omega^(n/4) - omega^(3n/4).
+    /// sqrt(2) = omega^(n/4) - omega^(3n/4); std::invalid_argument if n < 4,
+    /// like Acn<N>::sqrt2's static_assert.
     static AcnDyn sqrt2(u32 n) {
-        ACN_ASSERT(n >= 4);
+        ACN_REQUIRE(n >= 4, std::invalid_argument, "acn: sqrt2(n) requires n >= 4");
         AcnDyn result(n);
         result.c_[n / 4] = Int(1);
         result.c_[3 * n / 4] = Int(-1);
@@ -182,9 +184,9 @@ public:
         return result;
     }
 
-    /// 1/sqrt(2).
+    /// 1/sqrt(2); std::invalid_argument if n < 4, like sqrt2(n).
     static AcnDyn inv_sqrt2(u32 n) {
-        ACN_ASSERT(n >= 4);
+        ACN_REQUIRE(n >= 4, std::invalid_argument, "acn: inv_sqrt2(n) requires n >= 4");
         AcnDyn result(n);
         result.c_[0] = Int(1);
         result.k_ = 1;
@@ -384,17 +386,31 @@ public:
         align_and_combine(d, a, b, /*subtract=*/true);
     }
 
-    /// d = a * b, allocation-free (n <= kInlineN); d must not alias a or b.
+    /// d = a * b, allocation-free (n <= kInlineN); safe if d aliases a or b.
     friend void mul_into(AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
-        ACN_ASSERT(&d != &a && &d != &b);
         ACN_ASSERT(a.n_ == b.n_);
         ACN_STAT_INC(mul_count);
         const ScaleExp k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
-        if (d.n_ != a.n_) {
-            d.release();
-            d.allocate_zeroed(a.n_);
+        const u32 n = a.n_;
+        if (&d == &a || &d == &b) {
+            // ring::mul clears its output before it reads the inputs, so
+            // an aliased product goes through scratch. a and b are not read
+            // after it.
+            auto product = detail::scratch_span<Int, detail::ScratchTag::MulProduct>(n);
+            ring::mul<Int>(product, a.coeff_span(), b.coeff_span());
+            if (d.n_ != n) {
+                d.release();
+                d.allocate_zeroed(n);
+            }
+            for (u32 i = 0; i < n; ++i)
+                d.c_[i] = product[i];
+        } else {
+            if (d.n_ != n) {
+                d.release();
+                d.allocate_zeroed(n);
+            }
+            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
         }
-        ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
         d.k_ = k;
         d.canonicalize_self();
     }
@@ -589,12 +605,16 @@ class NumberContext {
     u32 n_;
 
 public:
-    explicit NumberContext(u32 n) : n_(n) { ACN_ASSERT(n > 0); }
+    /// std::invalid_argument if n is 0.
+    explicit NumberContext(u32 n) : n_(n) {
+        ACN_REQUIRE(n > 0, std::invalid_argument, "acn: NumberContext precision n must be positive");
+    }
 
     u32 precision() const { return n_; }
 
     AcnDyn<Int> zero() const { return AcnDyn<Int>::zero(n_); }
     AcnDyn<Int> one() const { return AcnDyn<Int>::one(n_); }
+    // imag, sqrt2 and inv_sqrt2 throw like AcnDyn's for a too small n.
     AcnDyn<Int> imag() const { return AcnDyn<Int>::imag(n_); }
     AcnDyn<Int> sqrt2() const { return AcnDyn<Int>::sqrt2(n_); }
     AcnDyn<Int> inv_sqrt2() const { return AcnDyn<Int>::inv_sqrt2(n_); }
