@@ -52,6 +52,17 @@ set_tests_properties(require_abort PROPERTIES
     PASS_REGULAR_EXPRESSION "acn: ACN_REQUIRE abort path[\r\n]+caught SIGABRT"
     FAIL_REGULAR_EXPRESSION "ACN_REQUIRE returned")
 
+# ACN_ASSERT with -DNDEBUG -DACN_DEBUG=1 (in every build type): ACN_DEBUG
+# alone decides whether it runs. Plain executable; see assert_abort.cpp.
+add_executable(assert_abort assert_abort.cpp)
+target_link_libraries(assert_abort PRIVATE acn::acn)
+target_compile_definitions(assert_abort PRIVATE NDEBUG ACN_DEBUG=1)
+target_compile_options(assert_abort PRIVATE ${ACN_TEST_WARNINGS})
+add_test(NAME assert_abort COMMAND assert_abort)
+set_tests_properties(assert_abort PROPERTIES
+    PASS_REGULAR_EXPRESSION "assert_abort\\.cpp:[0-9]+: main: Assertion `holds && \"ACN_ASSERT abort path\"' failed\\.[\r\n]+caught SIGABRT"
+    FAIL_REGULAR_EXPRESSION "ACN_ASSERT returned")
+
 if(ACN_WITH_GMP)
     acn_add_test(test_bigint)
     acn_add_test(test_overflow)

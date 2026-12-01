@@ -40,3 +40,16 @@ TEST_CASE("ACN_REQUIRE throws the requested exception with the message", "[confi
     REQUIRE_THROWS_AS(require_positive<std::length_error>(opaque_zero), std::length_error);
     REQUIRE_THROWS_WITH(require_positive<std::invalid_argument>(opaque_zero), "acn: x must be positive");
 }
+
+// ACN_DEBUG defaults to !NDEBUG, and ACN_ASSERT follows ACN_DEBUG alone
+// (assert_abort.cpp checks -DNDEBUG -DACN_DEBUG=1).
+TEST_CASE("ACN_ASSERT evaluates its condition iff ACN_DEBUG is set", "[config]") {
+#if defined(NDEBUG)
+    STATIC_REQUIRE(ACN_DEBUG == 0);
+#else
+    STATIC_REQUIRE(ACN_DEBUG == 1);
+#endif
+    evaluations = 0;
+    ACN_ASSERT(count_evaluation(true));
+    REQUIRE(evaluations == (ACN_DEBUG ? 1 : 0));
+}
