@@ -13,6 +13,11 @@
 // (a widened copy, allocated for n > kInlineN), so it runs out of line and
 // each widened operand counts in stats::Counters::widen_calls.
 //
+// For n < 4, R_n has no sqrt(2): a sum of two nonzero values whose k differ
+// by an odd amount, such as 1 + 1/sqrt(2), is computed at n = 4, the
+// smallest precision that has sqrt(2). (Acn<N, Int> with N < 4 cannot
+// change its precision and raises std::domain_error instead.)
+//
 // DESIGN.md §11 open question 1 is answered here the way PLAN.md §5.1
 // commits to: NumberContext is a thin factory that fixes n for the values
 // it creates, so ordinary construction/copy/assignment of AcnDyn itself
@@ -490,10 +495,10 @@ public:
     /// safe if d aliases a or b.
     friend void fma_into(AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
         ACN_STAT_INC(fma_count);
-        if (d.n_ == a.n_ && b.n_ == a.n_) [[likely]]
+        if (d.n_ == a.n_ && b.n_ == a.n_ && (a.n_ >= 4 || !fma_needs_sqrt2(d, a, b))) [[likely]]
             fma_same_precision(d, a, b);
         else
-            fma_at(d, a, b, std::max(d.n_, std::max(a.n_, b.n_)));
+            fma_at(d, a, b, fma_precision(d, a, b));
     }
 
     /// Ring embedding R_n -> R_target_n (n | target_n); a ring homomorphism.
@@ -573,7 +578,7 @@ private:
                     value = value.shift_left(1);
         }
         if (delta % 2 != 0) {
-            ACN_ASSERT(n >= 4);  // checked by the caller (require_even_gap)
+            ACN_ASSERT(n >= 4);  // see sum_needs_sqrt2
             auto rotated = detail::scratch_span<Int, detail::ScratchTag::Sqrt2Rotated>(n);
             auto scratch = detail::scratch_span<Int, detail::ScratchTag::Sqrt2Scratch>(n);
             ring::mul_by_sqrt2<Int>(rotated, std::span<const Int>(coeffs), scratch);
@@ -582,14 +587,33 @@ private:
         }
     }
 
-    // For n < 4 an odd alignment raises std::domain_error: the sum is not
-    // representable at that precision (see Acn<N,Int>::apply_sqrt2_power).
-    // The callers check it once, before anything is shifted; one of the two
-    // distances is 0.
-    static void require_even_gap(u32 n, long long distance_a, long long distance_b) {
-        ACN_REQUIRE(n >= 4 || ((distance_a | distance_b) & 1) == 0, std::domain_error,
-                    "acn: sum not representable at n < 4 (scale exponents differ by an odd amount; "
-                    "widen to n >= 4)");
+    // Whether a + b needs sqrt(2), given precisions below 4. There a
+    // nonzero value's k keeps its parity: canonicalize only divides out 2s,
+    // and widening from n = 1 to 2 copies k. A sum of nonzero terms whose
+    // k differ by an odd amount is x + y*sqrt(2) with x, y in Q(i) both
+    // nonzero, which no (c, k) at n < 4 denotes (see
+    // Acn<N,Int>::apply_sqrt2_power), so add, sub and fma_into compute it
+    // at n = 4 (sum_precision, fma_precision).
+    static bool sum_needs_sqrt2(const AcnDyn& a, const AcnDyn& b) {
+        return ((a.k_ ^ b.k_) & 1) != 0 && !a.is_zero() && !b.is_zero();
+    }
+
+    // The same for d + a*b: the product's k is a.k + b.k, and a product of
+    // nonzero values is nonzero.
+    static bool fma_needs_sqrt2(const AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
+        return ((d.k_ ^ a.k_ ^ b.k_) & 1) != 0 && !d.is_zero() && !a.is_zero() && !b.is_zero();
+    }
+
+    // The precision a + b and d + a*b are computed at: the largest operand
+    // precision, or 4 if that is below 4 and the sum needs sqrt(2).
+    static u32 sum_precision(const AcnDyn& a, const AcnDyn& b) {
+        const u32 n = std::max(a.n_, b.n_);
+        return n < 4 && sum_needs_sqrt2(a, b) ? 4 : n;
+    }
+
+    static u32 fma_precision(const AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
+        const u32 n = std::max(d.n_, std::max(a.n_, b.n_));
+        return n < 4 && fma_needs_sqrt2(d, a, b) ? 4 : n;
     }
 
     // d = src, or d = -src: the result of an add/sub with a zero operand.
@@ -614,10 +638,10 @@ private:
     // same-precision body below, or the out-of-line widening path. Neither
     // calls back into this, so the hot path inlines as before.
     static void align_and_combine(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, bool subtract) {
-        if (a.n_ == b.n_) [[likely]]
+        if (a.n_ == b.n_ && (a.n_ >= 4 || !sum_needs_sqrt2(a, b))) [[likely]]
             combine_same_precision(d, a, b, subtract);
         else
-            combine_at(d, a, b, subtract, std::max(a.n_, b.n_));
+            combine_at(d, a, b, subtract, sum_precision(a, b));
     }
 
     // x at precision n >= x.n_: x itself, or x widened into storage.
@@ -628,10 +652,11 @@ private:
     }
 
     // add/sub, mul_into and fma_into at precision n, for operands of
-    // different precisions (n is the largest of them): each operand below n
-    // is widened first. The widened operands are copies, so d may alias a
-    // or b as usual. fma_into's accumulator d is widened in place, after a
-    // and b have been read.
+    // different precisions (n is the largest of them), or for a sum below
+    // n = 4 that needs sqrt(2) (n = 4): each operand below n is widened
+    // first. The widened operands are copies, so d may alias a or b as
+    // usual. fma_into's accumulator d is widened in place, after a and b
+    // have been read.
     ACN_COLD static void combine_at(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, bool subtract, u32 n) {
         std::optional<AcnDyn> wide_a, wide_b;
         combine_same_precision(d, at_precision(a, n, wide_a), at_precision(b, n, wide_b), subtract);
@@ -701,7 +726,6 @@ private:
         const long long distance_b = detail::scale_exp_distance(target_k, b.k_);
         ACN_STAT_INC(scale_alignment_calls);
         ACN_STAT_ADD(scale_alignment_total_distance, distance_a + distance_b);
-        require_even_gap(n, distance_a, distance_b);
         apply_sqrt2_power(ca, distance_a);
         apply_sqrt2_power(cb, distance_b);
 
@@ -772,7 +796,6 @@ private:
         ScaleExp target_k = std::max(d.k_, product_k);
         const long long distance_d = detail::scale_exp_distance(target_k, d.k_);
         const long long distance_product = detail::scale_exp_distance(target_k, product_k);
-        require_even_gap(n, distance_d, distance_product);
         apply_sqrt2_power(dc, distance_d);
         apply_sqrt2_power(product, distance_product);
 
