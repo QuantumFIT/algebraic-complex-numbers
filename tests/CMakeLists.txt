@@ -148,6 +148,27 @@ if(ACN_STATS)
     acn_add_test(test_stats)
 endif()
 
+# acn as a dependency of another CMake project (#26), both ways README.md
+# describes: add_subdirectory, and find_package after cmake --install (see
+# consumer/run.cmake). The second needs this build's install rules.
+set(acn_consumer_modes subdirectory)
+if(ACN_INSTALL)
+    list(APPEND acn_consumer_modes package)
+endif()
+foreach(mode IN LISTS acn_consumer_modes)
+    add_test(NAME cmake_consumer_${mode}
+        COMMAND ${CMAKE_COMMAND}
+            "-DMODE=${mode}"
+            "-DACN_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+            "-DACN_BINARY_DIR=${PROJECT_BINARY_DIR}"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/consumer-${mode}"
+            "-DGENERATOR=${CMAKE_GENERATOR}"
+            "-DCXX_COMPILER=${CMAKE_CXX_COMPILER}"
+            "-DBUILD_TYPE=$<CONFIG>"
+            "-DACN_WITH_GMP=${ACN_WITH_GMP}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/consumer/run.cmake")
+endforeach()
+
 # Every public header compiles on its own (PLAN.md §0, #24). One generated
 # TU per header includes it first, and twice (#pragma once), then the
 # usage in self_contained/<name>.inc if there is one: including a header
