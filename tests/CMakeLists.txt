@@ -25,6 +25,16 @@ acn_add_test(test_matrix)
 acn_add_test(test_gates)
 acn_add_test(test_circuits)
 acn_add_test(test_echelon)
+acn_add_test(test_scale_exp)
+
+# The same scale-exponent tests with a 64-bit ScaleExp. A separate
+# executable: ACN_SCALE_EXP_64 changes every type, so it must not be mixed
+# with other acn TUs in one program (test_main.cpp includes only Catch2).
+add_executable(test_scale_exp64 test_scale_exp.cpp)
+target_link_libraries(test_scale_exp64 PRIVATE acn::acn Catch2::Catch2 acn_test_main)
+target_compile_definitions(test_scale_exp64 PRIVATE ACN_SCALE_EXP_64)
+target_compile_options(test_scale_exp64 PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+catch_discover_tests(test_scale_exp64 TEST_SUFFIX " (ScaleExp=i64)")
 
 # ACN_REQUIRE's no-exceptions path: prints the message and aborts. Plain
 # executable (no Catch2, which needs exceptions); see require_abort.cpp.
