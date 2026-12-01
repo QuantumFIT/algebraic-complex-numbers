@@ -192,11 +192,35 @@ public:
         return true;
     }
 
-    /// True iff this value is a unit (+-omega^j * sqrt(2)^m).
-    // Units are +-omega^j * sqrt(2)^m (DESIGN.md §5.3): exactly one
-    // coefficient nonzero, with value +-1. k is unconstrained (sqrt(2) is a
-    // unit, so any power of it composes with any rotation).
+    /// True iff this value is a unit, i.e. has an inverse (see
+    /// divide_by_unit). O(N) if at most one coefficient is nonzero (as for
+    /// +-omega^j * sqrt(2)^m), O(N^3) otherwise.
+    // A value is a unit iff the field norm of its numerator is +-2^e
+    // (ring::is_unit_norm). Besides the monomials +-omega^j * sqrt(2)^m
+    // that includes 1 + sqrt(2), 1 + omega + omega^2 at N = 4, and 1 + i at
+    // N = 2. A numerator c * omega^j has norm +-c^N, and c is odd in
+    // canonical form, so it is a unit iff c == +-1: no norm needed. The
+    // norm of any other value can overflow a Checked backend; the flag is
+    // set then, and the answer is meaningless.
     bool is_unit() const {
+        std::size_t nonzero = 0;
+        for (const auto& value : c_)
+            if (!value.is_zero())
+                ++nonzero;
+        if (nonzero <= 1)
+            return is_monomial_unit();
+        std::array<Int, N> cofactor{};
+        std::array<Int, N> image{};
+        std::array<Int, N> product{};
+        return ring::is_unit_norm(ring::field_norm<Int>(coeff_span(), cofactor, image, product));
+    }
+
+    /// True iff this value is +-omega^j * sqrt(2)^m, the units that
+    /// divide_by_unit inverts without arithmetic. O(N).
+    // Exactly one coefficient nonzero, with value +-1 (DESIGN.md §5.3). k
+    // is unconstrained (sqrt(2) is a unit, so any power of it composes with
+    // any rotation).
+    bool is_monomial_unit() const {
         bool seen_nonzero = false;
         for (std::size_t j = 0; j < N; ++j) {
             if (c_[j].is_zero())

@@ -389,9 +389,25 @@ public:
         return true;
     }
 
-    /// True iff this value is a unit (+-omega^j * sqrt(2)^m).
+    /// True iff this value is a unit, i.e. has an inverse (see
+    /// divide_by_unit). O(n) if at most one coefficient is nonzero (as for
+    /// +-omega^j * sqrt(2)^m), O(n^3) otherwise.
     // See Acn<N,Int>::is_unit for the reasoning.
     bool is_unit() const {
+        u32 nonzero = 0;
+        for (u32 j = 0; j < n_; ++j)
+            if (!c_[j].is_zero())
+                ++nonzero;
+        if (nonzero <= 1)
+            return is_monomial_unit();
+        std::vector<Int> cofactor(n_), image(n_), product(n_);
+        return ring::is_unit_norm(ring::field_norm<Int>(coeff_span(), cofactor, image, product));
+    }
+
+    /// True iff this value is +-omega^j * sqrt(2)^m, the units that
+    /// divide_by_unit inverts without arithmetic. O(n).
+    // See Acn<N,Int>::is_monomial_unit for the reasoning.
+    bool is_monomial_unit() const {
         bool seen_nonzero = false;
         for (u32 j = 0; j < n_; ++j) {
             if (c_[j].is_zero())

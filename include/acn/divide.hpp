@@ -1,11 +1,12 @@
 #pragma once
 
 // Division is not total in R_n[1/sqrt(2)] (DESIGN.md §5.3): the API is
-// explicit about it. divide_by_unit is the total, cheap fast path DD
-// callers should actually use; divide_exact is the general (and much more
+// explicit about it. divide_by_unit divides by a unit and raises for
+// anything else; it is cheap for the units +-omega^j * sqrt(2)^m that DD
+// callers should actually use. divide_exact is the general (and much more
 // expensive) test-and-divide, implemented via the field norm rather than
 // any general-field-arithmetic machinery — no Frac<Acn> wrapper here, per
-// DESIGN.md §5.3/§1.1.
+// DESIGN.md §5.3/§1.1. divide_by_unit uses the same norm for other units.
 //
 // Works identically for Acn<N,Int> and AcnDyn<Int> (both expose coeffs(),
 // scale_exp(), int_type, mul_omega(), scale(), from_coeffs()). AcnDyn
@@ -13,7 +14,10 @@
 // AcnDyn's other binary operations.
 
 #include <concepts>
+#include <cstddef>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "acn/config.hpp"
@@ -33,14 +37,63 @@ concept RuntimePrecision = requires(const AcnT& x, u32 n) {
     { x.widen(n) } -> std::same_as<AcnT>;
 };
 
+// Division by a nonzero b through its field norm N(b), a rational integer
+// (ring::field_norm): b * cofactor == N(b), so a / b == a * cofactor /
+// N(b). N(b) need not divide a * cofactor coefficientwise even when b
+// divides a: sqrt(2)^2 == 2, so a factor of 2 in the norm can be moved
+// into k (an extra sqrt(2)-power reduction) instead. Split N(b) =
+// 2^power_of_two * odd_part; only odd_part has to divide the coefficients
+// of a * cofactor, and power_of_two feeds into the result's k.
+template <class Int>
+struct NormDivisor {
+    std::vector<Int> cofactor;
+    Int odd_part;
+    int power_of_two = 0;
+
+    explicit NormDivisor(std::span<const Int> b) : cofactor(b.size()) {
+        std::vector<Int> image(b.size()), product(b.size());
+        odd_part = ring::field_norm<Int>(b, cofactor, image, product);
+        if (odd_part.is_zero())
+            return;  // impossible for b != 0, short of an overflow: the caller checks
+        while (odd_part.is_even()) {
+            odd_part = odd_part.halve_exact();
+            ++power_of_two;
+        }
+    }
+
+    // N(b) == +-2^e: b is a unit, so it divides every value.
+    bool is_unit() const { return odd_part == Int(1) || odd_part == Int(-1); }
+
+    // a / b, where b's scale exponent is b_k; nullopt if b does not divide
+    // a. Requires a nonzero odd_part.
+    template <class AcnT>
+    std::optional<AcnT> divide(const AcnT& a, ScaleExp b_k) const {
+        std::vector<Int> quotient(cofactor.size());
+        ring::mul<Int>(quotient, a.coeffs(), std::span<const Int>(cofactor));
+        for (auto& value : quotient) {
+            auto q = value.divide_exact(odd_part);
+            if (!q)
+                return std::nullopt;
+            value = *q;
+        }
+        // a.k - b.k + 2e. The difference is taken in i128, so only the
+        // final k is range-checked (std::overflow_error).
+        const i128 k_difference = static_cast<i128>(a.scale_exp()) - b_k;
+        return AcnT::from_coeffs(quotient, scale_exp_add(k_difference, 2LL * power_of_two));
+    }
+};
+
 }  // namespace detail
 
-/// a / u for a unit u; total, never fails (undefined if u isn't a unit --
-/// check is_unit() first).
-// a / u for a unit u = +-omega^j * sqrt(2)^m. Total (never fails) as long
-// as u actually is a unit — check is_unit() first if that isn't already
-// known. Implemented as the inverse of u applied directly: negate if the
-// sign is -1, un-rotate by j, un-scale by m.
+/// a / u for a unit u (see is_unit()); std::invalid_argument if u is not
+/// a unit. O(n) for u = +-omega^j * sqrt(2)^m, O(n^3) for other units.
+// A monomial unit u = +-omega^j * sqrt(2)^m is inverted directly: negate
+// if the sign is -1, un-rotate by j, un-scale by m. Any other unit, such
+// as 1 + sqrt(2), goes through its field norm like divide_exact: N(u) is
+// +-2^e, so the division is always exact. Once Int's overflow flag is set,
+// u or its norm may be wrong, so a divisor that looks like a non-unit
+// raises nothing; the result is then as meaningless as everything else
+// computed since the overflow, and the caller redoes it with a wider Int.
 template <class AcnT>
 AcnT divide_by_unit(const AcnT& a, const AcnT& u) {
     if constexpr (detail::RuntimePrecision<AcnT>) {
@@ -52,26 +105,37 @@ AcnT divide_by_unit(const AcnT& a, const AcnT& u) {
     }
     using Int = typename AcnT::int_type;
     auto uc = u.coeffs();
-    long long unit_index = -1;
-    Int sign{};
+    std::size_t nonzero = 0;
+    std::size_t unit_index = 0;
     for (std::size_t j = 0; j < uc.size(); ++j) {
         if (!uc[j].is_zero()) {
-            unit_index = static_cast<long long>(j);
-            sign = uc[j];
-            break;
+            ++nonzero;
+            unit_index = j;
         }
     }
-    ACN_ASSERT(unit_index >= 0);  // u must be nonzero (and, per contract, a unit)
 
-    AcnT result = (sign == Int(-1)) ? -a : a;
-    result = result.mul_omega(-unit_index);
-    // u == sign*omega^unit_index * sqrt2^m, and since u's canonical numerator
-    // is exactly the monomial sign*omega^unit_index, the (c,k)~c/sqrt2^k
-    // convention gives u.scale_exp() == -m. So u^-1's sqrt2^-m factor equals
-    // sqrt2^(u.scale_exp()); scale(d) multiplies the value by sqrt2^d, so this
-    // is scale(u.scale_exp()) -- NOT scale(-u.scale_exp()), which was the bug.
-    result = result.scale(u.scale_exp());
-    return result;
+    if (nonzero == 1 && (uc[unit_index] == Int(1) || uc[unit_index] == Int(-1))) {
+        AcnT result = (uc[unit_index] == Int(-1)) ? -a : a;
+        result = result.mul_omega(-static_cast<long long>(unit_index));
+        // u == sign*omega^unit_index * sqrt2^m, and since u's canonical
+        // numerator is exactly the monomial sign*omega^unit_index, the
+        // (c,k)~c/sqrt2^k convention gives u.scale_exp() == -m. So u^-1's
+        // sqrt2^-m factor equals sqrt2^(u.scale_exp()); scale(d) multiplies
+        // the value by sqrt2^d, so this is scale(u.scale_exp()) -- NOT
+        // scale(-u.scale_exp()), which was the bug.
+        return result.scale(u.scale_exp());
+    }
+
+    // Zero is not a unit, and neither is c * omega^j with c != +-1: c is
+    // odd in canonical form, and N(u) == +-c^n.
+    if (nonzero > 1) {
+        const detail::NormDivisor<Int> divisor(uc);
+        if (divisor.is_unit())
+            return *divisor.divide(a, u.scale_exp());  // +-1 divides every coefficient
+    }
+    // Not a unit, or an overflow made u or its norm wrong (see above).
+    ACN_REQUIRE(Int::overflow_seen(), std::invalid_argument, "acn: divide_by_unit needs a unit divisor");
+    return a;
 }
 
 /// a / b via the field norm; nullopt if b doesn't evenly divide a (or
@@ -82,7 +146,8 @@ AcnT divide_by_unit(const AcnT& a, const AcnT& u) {
 // field norm N(b) = product over all such automorphisms sigma_j of
 // sigma_j(b) is a rational integer, and a/b = a * (product over sigma_j,
 // j!=1) / N(b), which is exact in the ring iff every coefficient of the
-// numerator product divides N(b) evenly. O(n) automorphisms, each an O(n)
+// numerator product divides N(b) evenly, up to the power of two that moves
+// into k (detail::NormDivisor). O(n) automorphisms, each an O(n)
 // substitution combined via O(n) ring multiplications, so O(n^3) total —
 // deliberately not the innermost loop (DESIGN.md §5.3 says as much).
 template <class AcnT>
@@ -98,65 +163,14 @@ std::optional<AcnT> divide_exact(const AcnT& a, const AcnT& b) {
     if (b.is_zero())
         return std::nullopt;
 
-    auto a_coeffs = a.coeffs();
-    auto b_coeffs = b.coeffs();
-    ACN_ASSERT(a_coeffs.size() == b_coeffs.size());
+    ACN_ASSERT(a.coeffs().size() == b.coeffs().size());
     if (a.is_zero())
         return a;  // 0 / b == 0, whose k is 0 whatever b's k is
-    const std::size_t n = b_coeffs.size();
-    const long long two_n = static_cast<long long>(2 * n);
 
-    std::vector<Int> u_b(b_coeffs.begin(), b_coeffs.end());
-    std::vector<Int> co_norm(n, Int{});
-    co_norm[0] = Int(1);  // multiplicative identity: the empty product
-
-    std::vector<Int> automorphism_image(n), product_scratch(n);
-    for (long long j = 3; j < two_n; j += 2) {
-        ring::apply_automorphism<Int>(automorphism_image, u_b, j);
-        ring::mul<Int>(product_scratch, co_norm, std::span<const Int>(automorphism_image));
-        co_norm = product_scratch;
-    }
-
-    std::vector<Int> norm_vec(n);
-    ring::mul<Int>(norm_vec, std::span<const Int>(u_b), std::span<const Int>(co_norm));
-    // The field norm always lands in Z; a nonzero non-c_0 coefficient here
-    // would mean a bug upstream (ring.hpp's automorphism/mul, or the field
-    // theory assumption that n is a power of two), not a user error.
-    for (std::size_t j = 1; j < n; ++j)
-        ACN_ASSERT(norm_vec[j].is_zero());
-
-    if (norm_vec[0].is_zero())
+    const detail::NormDivisor<Int> divisor(b.coeffs());
+    if (divisor.odd_part.is_zero())
         return std::nullopt;  // shouldn't happen since b != 0, but stay defensive
-
-    // norm_vec[0] need not evenly divide the numerator's coordinates even
-    // when b genuinely divides a: sqrt(2)^2 == 2, so a factor of 2 in the
-    // norm can be absorbed by moving it into k (an extra sqrt2-power
-    // reduction) rather than requiring it to divide out coordinatewise.
-    // Split norm = 2^e * odd_part; only odd_part needs to divide the
-    // numerator's coordinates directly, and e feeds into the result's k.
-    Int norm = norm_vec[0];
-    int power_of_two = 0;
-    while (norm.is_even()) {
-        norm = norm.halve_exact();
-        ++power_of_two;
-    }
-
-    std::vector<Int> numerator(n);
-    ring::mul<Int>(numerator, a_coeffs, std::span<const Int>(co_norm));
-
-    std::vector<Int> quotient(n);
-    for (std::size_t j = 0; j < n; ++j) {
-        auto q = numerator[j].divide_exact(norm);
-        if (!q)
-            return std::nullopt;
-        quotient[j] = *q;
-    }
-
-    // a.k - b.k + 2e. The difference is taken in i128, so only the final k
-    // is range-checked (std::overflow_error).
-    const i128 k_difference = static_cast<i128>(a.scale_exp()) - b.scale_exp();
-    ScaleExp result_k = detail::scale_exp_add(k_difference, 2LL * power_of_two);
-    return AcnT::from_coeffs(quotient, result_k);
+    return divisor.divide(a, b.scale_exp());
 }
 
 }  // namespace acn
