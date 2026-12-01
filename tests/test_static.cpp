@@ -134,6 +134,34 @@ TEST_CASE("equality matches byte-representation and hash agreement", "[static]")
     REQUIRE(seen_hashes_via_std_hash.size() == 1);
 }
 
+// L7 (#33): hash_value started with mix64(mix64(k) ^ mix64(c_0)), which is
+// symmetric in k and c_0 and collapses to mix64(0) when k == c_0: 0,
+// 1/sqrt2 and -sqrt2 collided, and all 20000 values (j + w)/sqrt2^j had one
+// hash, which made inserting them into an unordered_set take seconds.
+TEST_CASE("hash_value is not symmetric in k and c_0", "[static][hash]") {
+    const Acn4 zero = Acn4::zero(), half_root = Acn4::inv_sqrt2(), minus_root = -Acn4::sqrt2();
+    REQUIRE(acn::hash_value(zero) != acn::hash_value(half_root));
+    REQUIRE(acn::hash_value(zero) != acn::hash_value(minus_root));
+    REQUIRE(acn::hash_value(half_root) != acn::hash_value(minus_root));
+    const Acn4 p = Acn4::from_ints({3, -2, -8, -1}, -3), q = Acn4::from_ints({-3, -2, -8, -1}, 3);  // (k, c_0) swapped
+    REQUIRE(p != q);
+    REQUIRE(acn::hash_value(p) != acn::hash_value(q));
+    // Swapping two coefficients does not collide either.
+    REQUIRE(acn::hash_value(Acn4::from_ints({1, 2, 0, 0}, 0)) != acn::hash_value(Acn4::from_ints({2, 1, 0, 0}, 0)));
+
+    constexpr int kCount = 4000;
+    volatile int opaque_count = kCount;
+    std::unordered_set<acn::u64> hashes;
+    std::unordered_set<Acn4> values;
+    for (int j = 0; j < opaque_count; ++j) {
+        const Acn4 v = Acn4::from_ints({j, 1, 0, 0}, static_cast<ScaleExp>(j));  // (j + w)/sqrt2^j
+        hashes.insert(acn::hash_value(v));
+        values.insert(v);
+    }
+    REQUIRE(hashes.size() == kCount);
+    REQUIRE(values.size() == kCount);
+}
+
 TEST_CASE("fma_into matches naive accumulation", "[static]") {
     std::mt19937_64 rng(41);
     Acn4 acc_naive = Acn4::zero();

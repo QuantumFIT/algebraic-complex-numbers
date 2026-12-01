@@ -4,6 +4,7 @@
 #include <compare>
 #include <random>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -561,6 +562,44 @@ TEST_CASE("AcnDyn n = 2 values whose numerator 1 + i divides compare equal to th
     REQUIRE(one_plus_i < one2);
     REQUIRE((one_plus_i <=> one2) == (root8 <=> Dyn::one(4)));
     REQUIRE(one_plus_i > -one_plus_i.widen(8));
+}
+
+// L7 (#33): == compares AcnDyn values across precisions (#9), so the hash
+// must not depend on the precision either: a value and its widenings hash
+// equally, and an unordered container that mixes precisions keeps one
+// element per value.
+TEST_CASE("AcnDyn hash_value depends only on the value, not on the precision", "[dynamic][hash]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    const std::array<acn::u32, 4> precisions{1, 2, 4, 8};
+    std::mt19937_64 rng(0x4A54);
+    std::uniform_int_distribution<std::size_t> pick(0, precisions.size() - 1);
+    std::unordered_set<Dyn> mixed, at_32;
+    for (int trial = 0; trial < 500; ++trial) {
+        const Dyn x = small_dyn_value(rng, precisions[pick(rng)]);
+        INFO("x = " << x);
+        for (acn::u32 m = x.precision(); m <= 32; m *= 2) {
+            REQUIRE(acn::hash_value(x.widen(m)) == acn::hash_value(x));
+            REQUIRE(std::hash<Dyn>{}(x.widen(m)) == std::hash<Dyn>{}(x));
+            mixed.insert(x.widen(m));
+        }
+        at_32.insert(x.widen(32));
+    }
+    REQUIRE(mixed.size() == at_32.size());
+    for (const Dyn& v : mixed)
+        REQUIRE(at_32.count(v) == 1);
+
+    // 1 + i at n = 2 is sqrt2 * w8 = ((0, 1, 0, 0), k = -1) from n = 4 on.
+    const Dyn one_plus_i = Dyn::from_ints(2, std::array<i64, 2>{1, 1}, 0);
+    const Dyn root8 = Dyn::from_ints(4, std::array<i64, 4>{0, 1, 0, 0}, -1);
+    REQUIRE(acn::hash_value(one_plus_i) == acn::hash_value(root8));
+    REQUIRE(acn::hash_value(Dyn::zero(1)) == acn::hash_value(Dyn::zero(16)));
+
+    // The family that had a single hash (see the Acn<N> test).
+    std::unordered_set<acn::u64> hashes;
+    for (int j = 0; j < 1000; ++j)
+        hashes.insert(acn::hash_value(Dyn::from_ints(4, std::array<i64, 4>{j, 1, 0, 0}, j)));
+    REQUIRE(hashes.size() == 1000);
+    REQUIRE(acn::hash_value(Dyn::zero(4)) != acn::hash_value(Dyn::inv_sqrt2(4)));
 }
 
 // H1 (#8): for n < 4 an odd scale alignment multiplied the operand by

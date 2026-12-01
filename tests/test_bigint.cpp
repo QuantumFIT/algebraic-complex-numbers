@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <random>
 #include <vector>
 
@@ -147,4 +148,30 @@ TEST_CASE("hash_value agrees between equal Checked<i64> and BigInt values only v
     auto a = Acn<4, BigInt>::from_ints({1, 2, 3, 4}, 0);
     auto b = Acn<4, BigInt>::from_ints({1, 2, 3, 4}, 0);
     REQUIRE(acn::hash_value(a) == acn::hash_value(b));
+}
+
+// L7 (#33): see test_static.cpp. BigInt has no hash_component(seed), so
+// hash_value mixes its hash_component() with the position's seed.
+TEST_CASE("BigInt hash_value is not symmetric in k and c_0 and is precision-independent for AcnDyn",
+          "[bigint][hash]") {
+    using A = Acn<4, BigInt>;
+    using D = AcnDyn<BigInt>;
+    REQUIRE(acn::hash_value(A::zero()) != acn::hash_value(A::inv_sqrt2()));
+    REQUIRE(acn::hash_value(A::zero()) != acn::hash_value(-A::sqrt2()));
+    std::vector<acn::u64> hashes;
+    for (int j = 0; j < 500; ++j)
+        hashes.push_back(acn::hash_value(A::from_ints({j, 1, 0, 0}, j)));
+    std::sort(hashes.begin(), hashes.end());
+    REQUIRE(std::adjacent_find(hashes.begin(), hashes.end()) == hashes.end());
+
+    // AcnDyn<BigInt>: equal values hash equally at every precision,
+    // including 1 + i at n = 2, whose canonical form from n = 4 on is
+    // sqrt2 * w8.
+    const D one_plus_i = D::from_ints(2, std::vector<i64>{1, 1}, 0);
+    const D x = D::from_ints(4, std::vector<i64>{1, -2, 3, 5}, 3);
+    for (const D& v : {one_plus_i, x, D::one(1), D::zero(2)})
+        for (acn::u32 m = 4; m <= 32; m *= 2) {
+            REQUIRE(v.widen(m) == v);
+            REQUIRE(acn::hash_value(v.widen(m)) == acn::hash_value(v));
+        }
 }

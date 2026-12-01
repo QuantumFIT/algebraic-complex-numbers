@@ -55,14 +55,15 @@ namespace acn {
 
 namespace detail {
 
-// A canonical AcnDyn value as == and <=> see it across precisions: the
-// canonical form widen() gives it at every precision >= 4, up to the stride
-// of its indices. From n = 1 or n >= 4, widen() is a strided copy that keeps
-// the canonical form, so that is the value's own (c, k). The exception is an
-// n = 2 value (a + b*i)/sqrt2^k with a and b odd: 1 + i = sqrt(2) * omega_8
-// divides it, and widen(4) gives (0, (a + b)/2, 0, (b - a)/2)/sqrt2^(k - 1).
-// That form is computed here without throwing (k - 1 may not fit ScaleExp,
-// hence i128). The view must not outlive c.
+// A canonical AcnDyn value as ==, <=> and hash_value see it across
+// precisions: the canonical form widen() gives it at every precision >= 4,
+// up to the stride of its indices. From n = 1 or n >= 4, widen() is a
+// strided copy that keeps the canonical form, so that is the value's own
+// (c, k). The exception is an n = 2 value (a + b*i)/sqrt2^k with a and b
+// odd: 1 + i = sqrt(2) * omega_8 divides it, and widen(4) gives
+// (0, (a + b)/2, 0, (b - a)/2)/sqrt2^(k - 1). That form is computed here
+// without throwing (k - 1 may not fit ScaleExp, hence i128). The view must
+// not outlive c.
 template <class Int>
 class WidenedView {
 public:
