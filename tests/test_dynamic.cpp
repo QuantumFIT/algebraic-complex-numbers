@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <compare>
 #include <random>
 #include <stdexcept>
@@ -502,27 +503,31 @@ TEST_CASE("AcnDyn mixed-precision operations agree with operations on widened op
         REQUIRE(a == a32);
         REQUIRE(std::is_eq(a <=> a32));
 
-        // Arithmetic: the result has the larger precision. Below 4, a sum
-        // whose k differ by an odd amount needs sqrt(2); see the n < 4 test.
-        const acn::u32 m = std::max(na, nb);
-        if (m < 4)
-            continue;
-        const Dyn wa = a.widen(m), wb = b.widen(m);
+        // Arithmetic: the result has the larger precision m, computed here
+        // at w = max(m, 4), where every sum is representable. Below 4 a sum
+        // of nonzero terms whose k differ by an odd amount needs sqrt(2)
+        // (H1, #8) and has precision 4.
+        const acn::u32 m = std::max(na, nb), w = std::max(m, 4u);
+        const Dyn wa = a.widen(w), wb = b.widen(w);
+        const bool sum_needs_root = !a.is_zero() && !b.is_zero() && (a.scale_exp() - b.scale_exp()) % 2 != 0;
+        const acn::u32 sum_precision = m < 4 && sum_needs_root ? 4 : m;
         const Dyn sum = a + b, difference = a - b, product = a * b;
-        REQUIRE(sum.precision() == m);
+        REQUIRE(sum.precision() == sum_precision);
         REQUIRE(sum == wa + wb);
-        REQUIRE(difference.precision() == m);
+        REQUIRE(difference.precision() == sum_precision);
         REQUIRE(difference == wa - wb);
         REQUIRE(product.precision() == m);
         REQUIRE(product == wa * wb);
 
         const Dyn d0 = small_dyn_value(rng, nd);
-        const acn::u32 md = std::max(m, nd);
+        const acn::u32 md = std::max(m, nd), wd = std::max(md, 4u);
+        const bool fma_needs_root = !d0.is_zero() && !a.is_zero() && !b.is_zero() &&
+                                    (d0.scale_exp() - a.scale_exp() - b.scale_exp()) % 2 != 0;
         Dyn d = d0;
         fma_into(d, a, b);
-        Dyn expected = d0.widen(md);
-        fma_into(expected, a.widen(md), b.widen(md));
-        REQUIRE(d.precision() == md);
+        Dyn expected = d0.widen(wd);
+        fma_into(expected, a.widen(wd), b.widen(wd));
+        REQUIRE(d.precision() == (md < 4 && fma_needs_root ? 4 : md));
         REQUIRE(d == expected);
         REQUIRE(d == d0 + a * b);
 
@@ -560,10 +565,9 @@ TEST_CASE("AcnDyn n = 2 values whose numerator 1 + i divides compare equal to th
 
 // H1 (#8): for n < 4 an odd scale alignment multiplied the operand by
 // 1 - i (n = 2) or 0 (n = 1) in Release: 1 + 1/sqrt2 came out as
-// 1.41 - 0.71i. Such a sum is not representable at n < 4 and raises
-// std::domain_error, like Acn<N>'s.
-TEST_CASE("AcnDyn n < 4: a sum of terms whose k differ by an odd amount raises domain_error",
-          "[dynamic]") {
+// 1.41 - 0.71i. Such a sum is not representable at n < 4, so it is
+// computed at n = 4, the smallest precision with sqrt(2).
+TEST_CASE("AcnDyn n < 4: a sum of terms whose k differ by an odd amount is computed at n = 4", "[dynamic]") {
     using Dyn = AcnDyn<CheckedI64>;
     const acn::u32 n = GENERATE(1u, 2u);
     volatile acn::ScaleExp opaque_one = 1;
@@ -571,19 +575,39 @@ TEST_CASE("AcnDyn n < 4: a sum of terms whose k differ by an odd amount raises d
     unit[0] = 1;
     const Dyn half_root = Dyn::from_ints(n, unit, opaque_one);  // 1/sqrt2
     const Dyn one = Dyn::one(n);
+    const Dyn one4 = Dyn::one(4), half_root4 = Dyn::inv_sqrt2(4);
     CheckedI64::clear_overflow();
 
-    REQUIRE_THROWS_AS(one + half_root, std::domain_error);
-    REQUIRE_THROWS_AS(half_root - one, std::domain_error);
+    const Dyn sum = one + half_root;
+    REQUIRE(sum.precision() == 4);
+    REQUIRE(sum == one4 + half_root4);
+    REQUIRE(sum.to_complex().real() == Approx(1.0 + 1.0 / std::sqrt(2.0)));
+    REQUIRE(half_root - one == half_root4 - one4);
+    REQUIRE((half_root - one).precision() == 4);
     Dyn d = one;
-    REQUIRE_THROWS_AS(fma_into(d, half_root, one), std::domain_error);
-    REQUIRE(d == one);  // nothing was written
+    fma_into(d, half_root, one);  // 1 + 1/sqrt2
+    REQUIRE(d.precision() == 4);
+    REQUIRE(d == sum);
+    d = half_root;
+    fma_into(d, one, one);  // d aliases neither, but its k is the odd one
+    REQUIRE(d == sum);
+    d = one;
+    fma_into(d, d, half_root);  // d aliases a: 1 + 1/sqrt2
+    REQUIRE(d == sum);
 
-    // A zero operand and an even k gap are fine.
+    // With n = 1 and n = 2 mixed, too, and with sqrt2 itself (k = -1).
+    const Dyn root = Dyn::from_ints(n, unit, -opaque_one);
+    REQUIRE(Dyn::one(1) + root == one4 + Dyn::sqrt2(4));
+    REQUIRE(root - Dyn::imag(2) == Dyn::sqrt2(4) - Dyn::imag(4));
+
+    // A zero operand and an even k gap stay at n.
     REQUIRE(Dyn::zero(n) + half_root == half_root);
+    REQUIRE((Dyn::zero(n) + half_root).precision() == n);
+    d = one;
     fma_into(d, half_root, half_root);  // 1 + 1/2
     std::vector<i64> three(n, 0);
     three[0] = 3;
+    REQUIRE(d.precision() == n);
     REQUIRE(d == Dyn::from_ints(n, three, 2));
     REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
