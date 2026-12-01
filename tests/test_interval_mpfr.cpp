@@ -1,0 +1,298 @@
+// C2 (#7), H6 (#13): to_interval() must enclose the exact value. A
+// randomized check against an MPFR reference (only built when MPFR is
+// found).
+//
+// With w = e^(i*pi/n), pairing conjugate roots writes both components of
+// (sum_j c_j w^j) over the Q-basis cos(pi*m/n), 0 <= m < n/2, of the real
+// subfield (sin(pi*j/n) = cos(pi*(n/2 - j)/n)):
+//   Re = sum_m a_m cos(pi*m/n),  a_0 = c_0,     a_m = c_m - c_(n-m)
+//   Im = sum_m b_m cos(pi*m/n),  b_0 = c_(n/2), b_m = c_(n/2-m) + c_(n/2+m)
+// So a component is exactly zero iff its integer coefficients all are,
+// and is otherwise evaluated to kPrecision bits; scaled by 1/sqrt2^k.
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <random>
+#include <span>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+#include <gmp.h>
+#include <mpfr.h>
+
+#include <catch2/catch.hpp>
+
+#include "acn/acn.hpp"
+
+using acn::Acn;
+using acn::AcnDyn;
+using acn::CheckedI64;
+using acn::i64;
+using acn::Interval;
+
+namespace {
+
+constexpr mpfr_prec_t kPrecision = 2048;
+
+class Mpfr {
+public:
+    Mpfr() { mpfr_init2(value_, kPrecision); }
+    Mpfr(const Mpfr&) = delete;
+    Mpfr& operator=(const Mpfr&) = delete;
+    ~Mpfr() { mpfr_clear(value_); }
+    mpfr_ptr get() { return value_; }
+    mpfr_srcptr get() const { return value_; }
+
+private:
+    mpfr_t value_;
+};
+
+class Mpz {
+public:
+    Mpz() { mpz_init(value_); }
+    Mpz(const Mpz& other) { mpz_init_set(value_, other.value_); }
+    Mpz& operator=(const Mpz&) = delete;
+    ~Mpz() { mpz_clear(value_); }
+    mpz_ptr get() { return value_; }
+    mpz_srcptr get() const { return value_; }
+
+private:
+    mpz_t value_;
+};
+
+// cos(pi*m/n) for 0 <= m < n/2, computed once per n.
+const std::vector<Mpfr>& cos_basis(std::size_t n) {
+    static std::vector<std::vector<Mpfr>> cache(64);
+    std::vector<Mpfr>& basis = cache[static_cast<std::size_t>(std::countr_zero(n))];
+    if (basis.empty() && n >= 2) {
+        basis = std::vector<Mpfr>(n / 2);
+        Mpfr pi;
+        mpfr_const_pi(pi.get(), MPFR_RNDN);
+        for (std::size_t m = 0; m < n / 2; ++m) {
+            Mpfr angle;
+            mpfr_mul_ui(angle.get(), pi.get(), static_cast<unsigned long>(m), MPFR_RNDN);
+            mpfr_div_ui(angle.get(), angle.get(), static_cast<unsigned long>(n), MPFR_RNDN);
+            mpfr_cos(basis[m].get(), angle.get(), MPFR_RNDN);
+        }
+    }
+    return basis;
+}
+
+template <class Int>
+Mpz to_mpz(const Int& value) {
+    Mpz result;
+    if constexpr (std::is_same_v<Int, CheckedI64>)
+        mpz_set_si(result.get(), static_cast<long>(value.value()));
+    else
+        mpz_set_str(result.get(), value.to_string().c_str(), 10);
+    return result;
+}
+
+// A component sum_m coeff[m] cos(pi*m/n) / sqrt2^k: exactly zero, or a
+// kPrecision-bit approximation.
+struct Component {
+    bool zero = true;
+    Mpfr value;
+};
+
+void evaluate(Component& out, const std::vector<Mpz>& coeff, std::size_t n, long long k) {
+    out.zero = true;
+    for (const Mpz& c : coeff)
+        if (mpz_sgn(c.get()) != 0)
+            out.zero = false;
+    mpfr_set_zero(out.value.get(), 1);
+    if (out.zero)
+        return;
+    const std::vector<Mpfr>& basis = cos_basis(n);
+    Mpfr term;
+    for (std::size_t m = 0; m < coeff.size(); ++m) {
+        if (mpz_sgn(coeff[m].get()) == 0)
+            continue;
+        if (n == 1)
+            mpfr_set_z(term.get(), coeff[m].get(), MPFR_RNDN);  // cos(0)
+        else
+            mpfr_mul_z(term.get(), basis[m].get(), coeff[m].get(), MPFR_RNDN);
+        mpfr_add(out.value.get(), out.value.get(), term.get(), MPFR_RNDN);
+    }
+    // 1/sqrt2^k = 2^-(k >> 1) / sqrt2^(k & 1)
+    mpfr_mul_2si(out.value.get(), out.value.get(), static_cast<long>(-(k >> 1)), MPFR_RNDN);
+    if ((k & 1) != 0) {
+        Mpfr root;
+        mpfr_set_ui(root.get(), 2, MPFR_RNDN);
+        mpfr_sqrt(root.get(), root.get(), MPFR_RNDN);
+        mpfr_div(out.value.get(), out.value.get(), root.get(), MPFR_RNDN);
+    }
+}
+
+bool encloses(const Interval<double>& iv, const Component& exact) {
+    if (std::isnan(iv.lo) || std::isnan(iv.hi) || iv.hi < iv.lo)
+        return false;
+    if (exact.zero)
+        return iv.contains(0.0);
+    return mpfr_cmp_d(exact.value.get(), iv.lo) >= 0 && mpfr_cmp_d(exact.value.get(), iv.hi) <= 0;
+}
+
+std::string describe(std::span<const std::string> coeffs, long long k) {
+    std::string text = "(";
+    for (std::size_t j = 0; j < coeffs.size(); ++j)
+        text += (j ? ", " : "") + coeffs[j];
+    return text + ")/sqrt2^" + std::to_string(k);
+}
+
+// Checks to_interval(x) against the reference value of x's own (c, k).
+template <class AcnT>
+void check_encloses(const AcnT& x) {
+    auto c = x.coeffs();
+    const std::size_t n = c.size();
+    const long long k = x.scale_exp();
+    std::vector<Mpz> c_mpz;
+    std::vector<std::string> text;
+    for (const auto& v : c) {
+        c_mpz.push_back(to_mpz(v));
+        text.push_back(v.to_string());
+    }
+    std::vector<Mpz> a(n == 1 ? 1 : n / 2);
+    std::vector<Mpz> b(n == 1 ? 1 : n / 2);
+    if (n == 1) {
+        mpz_set(a[0].get(), c_mpz[0].get());  // Im = 0: b stays 0
+    } else {
+        mpz_set(a[0].get(), c_mpz[0].get());
+        mpz_set(b[0].get(), c_mpz[n / 2].get());
+        for (std::size_t m = 1; m < n / 2; ++m) {
+            mpz_sub(a[m].get(), c_mpz[m].get(), c_mpz[n - m].get());
+            mpz_add(b[m].get(), c_mpz[n / 2 - m].get(), c_mpz[n / 2 + m].get());
+        }
+    }
+    Component re;
+    Component im;
+    evaluate(re, a, n, k);
+    evaluate(im, b, n, k);
+
+    const acn::ComplexInterval iv = acn::to_interval(x);
+    INFO("value " << describe(text, k) << "  re=[" << iv.re.lo << ", " << iv.re.hi << "] im=[" << iv.im.lo << ", "
+                  << iv.im.hi << "]");
+    REQUIRE(encloses(iv.re, re));
+    REQUIRE(encloses(iv.im, im));
+}
+
+std::mt19937_64& rng() {
+    static std::mt19937_64 generator(20261201);
+    return generator;
+}
+
+i64 uniform(i64 lo, i64 hi) { return std::uniform_int_distribution<i64>(lo, hi)(rng()); }
+
+// Coefficients dense, sparse or one to three terms; then possibly made
+// purely imaginary (a = 0) or real (b = 0), so that a zero component must
+// be enclosed.
+template <class Int, class Draw>
+std::vector<Int> random_coeffs(std::size_t n, Draw draw) {
+    std::vector<Int> c(n, Int(0));
+    const i64 density = uniform(0, 2);
+    if (density == 2) {
+        for (i64 terms = uniform(1, 3); terms > 0; --terms)
+            c[static_cast<std::size_t>(uniform(0, static_cast<i64>(n) - 1))] = draw();
+    } else {
+        for (std::size_t j = 0; j < n; ++j)
+            if (density == 0 || uniform(0, 2) == 0)
+                c[j] = draw();
+    }
+    const i64 symmetry = n >= 2 ? uniform(0, 2) : 0;
+    if (symmetry == 1) {  // purely imaginary: c_0 = 0, c_(n-j) = c_j
+        c[0] = Int(0);
+        for (std::size_t j = 1; j < n / 2; ++j)
+            c[n - j] = c[j];
+    } else if (symmetry == 2) {  // real: c_(n/2) = 0, c_(n-j) = -c_j
+        c[n / 2] = Int(0);
+        for (std::size_t j = 1; j < n / 2; ++j)
+            c[n - j] = -c[j];
+    }
+    return c;
+}
+
+i64 random_k() { return uniform(0, 3) == 0 ? uniform(-2100, 2100) : uniform(-60, 60); }
+
+template <std::size_t N>
+void fuzz_checked(int trials) {
+    for (int t = 0; t < trials; ++t) {
+        const i64 bound = uniform(0, 1) ? 1000 : (i64(1) << 61);
+        auto c = random_coeffs<i64>(N, [&] { return uniform(-bound, bound); });
+        std::array<i64, N> coeffs{};
+        for (std::size_t j = 0; j < N; ++j)
+            coeffs[j] = c[j];
+        check_encloses(Acn<N, CheckedI64>::from_ints(coeffs, static_cast<acn::ScaleExp>(random_k())));
+    }
+}
+
+}  // namespace
+
+TEST_CASE("to_interval encloses the MPFR value of random Acn<N, CheckedI64>", "[interval][mpfr]") {
+    fuzz_checked<1>(100);
+    fuzz_checked<2>(200);
+    fuzz_checked<4>(600);
+    fuzz_checked<8>(300);
+    fuzz_checked<16>(300);
+    fuzz_checked<32>(150);
+}
+
+TEST_CASE("to_interval encloses the MPFR value of random AcnDyn<CheckedI64>", "[interval][mpfr][dynamic]") {
+    for (acn::u32 n : {64u, 128u, 256u})
+        for (int t = 0; t < 60; ++t) {
+            const i64 bound = uniform(0, 1) ? 1000 : (i64(1) << 61);
+            auto c = random_coeffs<i64>(n, [&] { return uniform(-bound, bound); });
+            check_encloses(AcnDyn<CheckedI64>::from_ints(n, std::span<const i64>(c), static_cast<acn::ScaleExp>(random_k())));
+        }
+}
+
+#if defined(ACN_WITH_GMP)
+
+using acn::BigInt;
+
+namespace {
+
+// Up to ~1340-bit coefficients, so some exceed DBL_MAX.
+BigInt random_big() {
+    return BigInt(uniform(-(i64(1) << 40), i64(1) << 40)).shift_left(static_cast<int>(uniform(0, 1300))) +
+           BigInt(uniform(-1000, 1000));
+}
+
+// Scales around where sqrt2^-k leaves the double range, and beyond.
+i64 random_big_k() {
+    switch (uniform(0, 3)) {
+    case 0:
+        return uniform(2140, 2160);
+    case 1:
+        return uniform(2160, 2400);
+    case 2:
+        return uniform(-2200, -2000);
+    default:
+        return uniform(-3000, 3000);
+    }
+}
+
+template <std::size_t N>
+void fuzz_big(int trials) {
+    for (int t = 0; t < trials; ++t) {
+        auto c = random_coeffs<BigInt>(N, random_big);
+        check_encloses(Acn<N, BigInt>::from_coeffs(std::span<const BigInt>(c), static_cast<acn::ScaleExp>(random_big_k())));
+    }
+}
+
+}  // namespace
+
+TEST_CASE("to_interval encloses the MPFR value of random Acn<N, BigInt> with huge coefficients and k",
+          "[interval][mpfr][bigint]") {
+    fuzz_big<2>(100);
+    fuzz_big<4>(300);
+    fuzz_big<8>(100);
+    fuzz_big<16>(60);
+    for (int t = 0; t < 30; ++t) {
+        auto c = random_coeffs<BigInt>(32, random_big);
+        check_encloses(AcnDyn<BigInt>::from_coeffs(32, std::span<const BigInt>(c), static_cast<acn::ScaleExp>(random_big_k())));
+    }
+}
+
+#endif

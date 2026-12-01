@@ -13,10 +13,10 @@
 // That single-ULP margin is enough to cover round-to-nearest's own <=0.5
 // ULP error; two extra sources need their own accounting, handled where
 // they're introduced:
-//   - std::cos/std::sin are not guaranteed correctly rounded by the
-//     standard (unlike the required-correctly-rounded arithmetic
-//     operators), so the root table widens by a larger fixed margin
-//     (kLibmUlpMargin) instead of one ULP.
+//   - the roots cos/sin(pi*j/n) come from libm, which the standard does not
+//     require to be correctly rounded, at a rounded angle. The root table
+//     (approx.hpp) reduces the angle exactly to the first octant and widens
+//     by a larger margin (kRootUlpMargin), whose bound is derived there.
 //   - converting an exact Int coefficient to double (Int::to_double()) can
 //     lose precision for BigInt coefficients wider than 53 bits. GMP's
 //     mpz_get_d truncates rather than rounds, but truncating mantissa bits
@@ -35,6 +35,7 @@
 #include <limits>
 #include <numbers>
 
+#include "acn/approx.hpp"
 #include "acn/types.hpp"
 
 namespace acn {
@@ -79,14 +80,21 @@ public:
 
     friend Interval operator-(const Interval& a, const Interval& b) { return a + (-b); }
 
+    // The bounds of a*b are the extreme products of the bounds. A product
+    // 0 * +-inf is taken as 0: an infinite bound only says the (finite)
+    // value is unbounded, and IEEE's NaN would compare false with
+    // everything and turn the result into [NaN, NaN].
     friend Interval operator*(const Interval& a, const Interval& b) {
-        T candidates[4] = {a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi};
-        T lo_val = *std::min_element(candidates, candidates + 4);
-        T hi_val = *std::max_element(candidates, candidates + 4);
-        return Interval(round_down(lo_val), round_up(hi_val));
+        const T p0 = bound_product(a.lo, b.lo);
+        const T p1 = bound_product(a.lo, b.hi);
+        const T p2 = bound_product(a.hi, b.lo);
+        const T p3 = bound_product(a.hi, b.hi);
+        return Interval(round_down(std::min({p0, p1, p2, p3})), round_up(std::max({p0, p1, p2, p3})));
     }
 
 private:
+    static T bound_product(T x, T y) { return (x == T(0) || y == T(0)) ? T(0) : x * y; }
+
     static T round_down(T v) { return std::nextafter(v, -std::numeric_limits<T>::infinity()); }
     static T round_up(T v) { return std::nextafter(v, std::numeric_limits<T>::infinity()); }
 };
@@ -99,9 +107,7 @@ struct ComplexInterval {
 
 namespace interval_detail {
 
-// libm's cos/sin are typically accurate to <1 ULP in practice but the
-// standard gives no correct-rounding guarantee; a few ULPs of margin is a
-// conservative, cheap way to not depend on that.
+// A few ULPs of margin around the constants sqrt(2) and 1/sqrt(2).
 inline constexpr int kLibmUlpMargin = 4;
 
 inline Interval<double> interval_pow(Interval<double> base, unsigned long long exponent) {
@@ -142,6 +148,7 @@ template <class AcnT>
 ComplexInterval to_interval(const AcnT& value) {
     auto c = value.coeffs();
     const std::size_t n = c.size();
+    const detail::RootEntry* roots = detail::root_table(n);
 
     Interval<double> re_sum = Interval<double>::exact(0.0);
     Interval<double> im_sum = Interval<double>::exact(0.0);
@@ -150,11 +157,8 @@ ComplexInterval to_interval(const AcnT& value) {
         if (c[j].is_zero())
             continue;
         Interval<double> coeff = Interval<double>::rounded(c[j].to_double());
-        double angle = std::numbers::pi * static_cast<double>(j) / static_cast<double>(n);
-        Interval<double> cos_iv = Interval<double>::rounded(std::cos(angle), interval_detail::kLibmUlpMargin);
-        Interval<double> sin_iv = Interval<double>::rounded(std::sin(angle), interval_detail::kLibmUlpMargin);
-        re_sum = re_sum + coeff * cos_iv;
-        im_sum = im_sum + coeff * sin_iv;
+        re_sum = re_sum + coeff * Interval<double>(roots[j].cos.lo, roots[j].cos.hi);
+        im_sum = im_sum + coeff * Interval<double>(roots[j].sin.lo, roots[j].sin.hi);
     }
 
     Interval<double> factor = interval_detail::sqrt2_power_interval(value.scale_exp());
