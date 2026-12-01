@@ -1,3 +1,4 @@
+#include <limits>
 #include <random>
 
 #include <catch2/catch.hpp>
@@ -40,6 +41,44 @@ TEST_CASE("repeated squaring overflows i64 at a known step, flagged and not sile
     }
 
     REQUIRE(overflow_hit);
+    CheckedI64::clear_overflow();
+}
+
+// C1 (#6): fma_into aligns the raw, uncanonicalized product, so a product
+// coefficient of exactly -2^63 reaches Checked<i64>::shift_left. Its overflow
+// check used to be compiled away at -O1 and above (Release returned a wrong
+// value with the flag clear).
+TEST_CASE("fma_into flags an INT64_MIN product coefficient that alignment scales up", "[overflow]") {
+    const i64 p = i64(1) << 62;
+    SECTION("(-2^62 + w)(2 + w) has c0 = -2^63") {
+        Acn4Checked a = Acn4Checked::from_ints({-p, 1, 0, 0}, 0);
+        Acn4Checked b = Acn4Checked::from_ints({2, 1, 0, 0}, 0);
+        Acn4Checked acc = Acn4Checked::from_ints({1, 0, 0, 0}, 2);  // 1/2
+        CheckedI64::clear_overflow();
+        fma_into(acc, a, b);  // exact c0 = 1 - 2^64 does not fit
+        REQUIRE(CheckedI64::overflow_seen());
+    }
+    SECTION("(1 + w)(-2^62 - 1, 2^62, -2^62 + 1, 2^62 - 1) = (-2^63, -1, 1, 0)") {
+        Acn4Checked a = Acn4Checked::from_ints({1, 1, 0, 0}, 0);
+        Acn4Checked b = Acn4Checked::from_ints({-p - 1, p, -p + 1, p - 1}, 0);
+        Acn4Checked acc = Acn4Checked::from_ints({1, 0, 0, 0}, 2);
+        CheckedI64::clear_overflow();
+        fma_into(acc, a, b);
+        REQUIRE(CheckedI64::overflow_seen());
+    }
+    CheckedI64::clear_overflow();
+}
+
+// C1 (#6): with N < 4 canonicalize has no sqrt(2) probe, so a canonical
+// value can hold INT64_MIN and a plain + aligns it.
+TEST_CASE("N=2: (INT64_MIN + i) + 1/2 flags the alignment shift", "[overflow]") {
+    using Acn2Checked = Acn<2, CheckedI64>;
+    Acn2Checked x = Acn2Checked::from_ints({std::numeric_limits<i64>::min(), 1}, 0);
+    Acn2Checked half = Acn2Checked::from_ints({1, 0}, 2);
+    CheckedI64::clear_overflow();
+    Acn2Checked sum = x + half;
+    (void)sum;
+    REQUIRE(CheckedI64::overflow_seen());
     CheckedI64::clear_overflow();
 }
 
