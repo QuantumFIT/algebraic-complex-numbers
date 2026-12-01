@@ -196,6 +196,15 @@ public:
 
     u64 hash_component() const { return mix64(static_cast<u64>(word_)); }
 
+    // hash_value's term for this coefficient: hash_component() mixed with
+    // the seed of its position, in one mix64 for a word of up to 64 bits.
+    u64 hash_component(u64 seed) const {
+        if constexpr (sizeof(Word) <= sizeof(u64))
+            return mix64(static_cast<u64>(word_) ^ seed);
+        else
+            return mix64(hash_component() ^ seed);
+    }
+
     // Decimal text conversion for format.hpp. Written against plain +/-/%
     // on Word rather than std::to_chars/from_chars so it also works for
     // Word == i128, which those standard facilities don't support.
