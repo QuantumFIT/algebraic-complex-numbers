@@ -31,7 +31,9 @@ class BigInt {
 public:
     using word_type = i64;
 
-    BigInt() { mpz_init(value_); }
+    // mpz_init does not allocate (GMP >= 6.2) and GMP aborts rather than
+    // throws, so zero is noexcept, as IntBackend requires.
+    BigInt() noexcept { mpz_init(value_); }
     BigInt(i64 v) { mpz_init_set_si(value_, v); }
 
     BigInt(const BigInt& other) { mpz_init_set(value_, other.value_); }
