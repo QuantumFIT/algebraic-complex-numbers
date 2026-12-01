@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "acn/approx.hpp"
 #include "acn/canonical.hpp"
 #include "acn/concepts.hpp"
 #include "acn/config.hpp"
@@ -297,11 +298,10 @@ public:
     /// Heuristic (rounded) double-precision approximation; not sound --
     /// use to_interval() for soundness-critical comparisons.
     std::complex<double> to_complex() const {
+        const detail::RootEntry* roots = detail::root_table(N);
         std::complex<double> sum(0.0, 0.0);
-        for (std::size_t j = 0; j < N; ++j) {
-            double angle = std::numbers::pi * static_cast<double>(j) / static_cast<double>(N);
-            sum += c_[j].to_double() * std::complex<double>(std::cos(angle), std::sin(angle));
-        }
+        for (std::size_t j = 0; j < N; ++j)
+            sum += c_[j].to_double() * std::complex<double>(roots[j].cos.estimate, roots[j].sin.estimate);
         double factor = std::pow(1.0 / std::numbers::sqrt2, static_cast<double>(k_));
         return sum * factor;
     }

@@ -1,7 +1,11 @@
 #include <cmath>
 #include <complex>
+#include <limits>
 #include <numbers>
 #include <random>
+#include <stdexcept>
+#include <thread>
+#include <vector>
 
 #include <catch2/catch.hpp>
 
@@ -146,6 +150,128 @@ TEST_CASE("to_interval agrees between Acn<N> and AcnDyn", "[interval][dynamic]")
     }
 }
 
+// C2 (#7): the roots were cos/sin(fl(pi*j/n)) widened by 4 ulps, which
+// did not cover the rounding of the angle itself. cos(fl(pi)/2) is
+// 6.1e-17, so Re(i) came out as [6.1e-17, 6.1e-17] and a large
+// i-coefficient shifted Re, even past 0.
+TEST_CASE("to_interval's real part of a multiple of i contains 0", "[interval]") {
+    volatile i64 one = 1;  // keeps the Release build from folding the values
+    REQUIRE(to_interval(Acn<2, CheckedI64>::from_ints({0, one}, 0)).re.contains(0.0));
+    REQUIRE(to_interval(Acn4::from_ints({0, 0, one, 0}, 0)).re.contains(0.0));
+    REQUIRE(to_interval(Acn8::imag()).re.contains(0.0));
+    REQUIRE(to_interval(Acn16::imag()).re.contains(0.0));
+    REQUIRE(to_interval(AcnDyn<CheckedI64>::imag(256)).re.contains(0.0));
+
+    // <1|S H|0> = i/sqrt2.
+    acn::Matrix<Acn4> psi(2, 1);
+    psi.at(0, 0) = Acn4::from_ints({one, 0, 0, 0}, 0);
+    auto out = acn::gates::S<4>() * (acn::gates::H<4>() * psi);
+    REQUIRE(to_interval(out.at(1, 0)).re.contains(0.0));
+
+    // Was [282.4, 282.4] = (2^62 - 1) * 6.1e-17.
+    REQUIRE(to_interval(Acn4::from_ints({0, 0, (one << 62) - 1, 0}, 0)).re.contains(0.0));
+}
+
+TEST_CASE("to_interval gets the sign of Re right next to a large i-coefficient", "[interval]") {
+    volatile i64 c0 = 1393;
+    // Re = 1393 - 1970/sqrt2 = -0.000359; the shift by 2^50 * 6.1e-17 made
+    // the old interval [0.0686, 0.0686].
+    auto iv = to_interval(Acn4::from_ints({c0, 0, i64(1) << 50, 1970}, 0));
+    const long double exact = 1393.0L - 1970.0L / std::sqrt(2.0L);
+    REQUIRE(iv.re.hi < 0.0);
+    REQUIRE(iv.re.contains(static_cast<double>(exact)));
+}
+
+TEST_CASE("to_interval encloses roots whose angle rounding exceeded the old margin", "[interval]") {
+    // Im(omega^15) at N = 16 is sin(15pi/16) = sin(pi/16).
+    const long double sin_pi_16 = std::sqrt(2.0L - std::sqrt(2.0L + std::sqrt(2.0L))) / 2;
+    auto iv = to_interval(Acn16::omega(15));
+    REQUIRE(iv.im.contains(static_cast<double>(sin_pi_16)));
+    REQUIRE(iv.re.contains(static_cast<double>(-std::sqrt(1.0L - sin_pi_16 * sin_pi_16))));
+
+    // omega - omega^255 = 2cos(pi/256) at n = 256 is real.
+    using Dyn = AcnDyn<CheckedI64>;
+    REQUIRE(to_interval(Dyn::omega(256, 1) - Dyn::omega(256, 255)).im.contains(0.0));
+}
+
+TEST_CASE("to_complex uses exact roots for 1 and i", "[interval]") {
+    volatile i64 one = 1;
+    const auto i = Acn4::from_ints({0, 0, one, 0}, 0).to_complex();
+    REQUIRE(i.real() == 0.0);
+    REQUIRE(i.imag() == 1.0);
+    const auto minus_i = AcnDyn<CheckedI64>::omega(8, 12).to_complex();
+    REQUIRE(minus_i.real() == 0.0);
+    REQUIRE(minus_i.imag() == -1.0);
+}
+
+// The root table of a precision is built on first use and shared: threads
+// that race to build it must all get the same table.
+TEST_CASE("to_interval agrees across threads that first use a precision together", "[interval][dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    constexpr int kThreads = 8;
+    const std::array<acn::u32, 3> precisions{512, 1024, 2048};  // used nowhere else in this file
+    std::vector<std::vector<acn::ComplexInterval>> results(kThreads);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t)
+        threads.emplace_back([&results, &precisions, t] {
+            for (acn::u32 n : precisions)
+                for (long long j : {1LL, n / 2 + 1LL, n - 1LL})
+                    results[static_cast<std::size_t>(t)].push_back(to_interval(Dyn::omega(n, j)));
+        });
+    for (std::thread& thread : threads)
+        thread.join();
+    for (const auto& result : results) {
+        REQUIRE(result.size() == results[0].size());
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            REQUIRE(result[i].re.lo == results[0][i].re.lo);
+            REQUIRE(result[i].re.hi == results[0][i].re.hi);
+            REQUIRE(result[i].im.lo == results[0][i].im.lo);
+            REQUIRE(result[i].im.hi == results[0][i].im.hi);
+        }
+    }
+}
+
+TEST_CASE("to_complex and to_interval reject a precision that is not a power of two", "[interval][dynamic]") {
+    REQUIRE_THROWS_AS(AcnDyn<CheckedI64>::one(3).to_complex(), std::invalid_argument);
+    REQUIRE_THROWS_AS(to_interval(AcnDyn<CheckedI64>::one(12)), std::invalid_argument);
+}
+
+// H6 (#13): a bound product 0 * inf is NaN in IEEE arithmetic; when it
+// was the first candidate, min/max_element returned NaN, i.e. [NaN, NaN].
+TEST_CASE("Interval multiplication takes 0 * inf as 0", "[interval]") {
+    using I = acn::Interval<double>;
+    volatile double inf_v = std::numeric_limits<double>::infinity();
+    const double inf = inf_v;
+    const I a(-inf, 1.0);
+    const I b(0.0, 1.0);
+    for (const I& p : {a * b, b * a}) {
+        REQUIRE(p.lo == -inf);
+        REQUIRE(p.hi >= 1.0);
+        REQUIRE(p.hi < 2.0);
+    }
+
+    // Every combination of signs, zeros and infinities: the product of any
+    // two finite members of the operands lies in the result.
+    const std::vector<double> bounds = {-inf, -2.0, -0.5, -0.0, 0.0, 0.5, 2.0, inf};
+    const std::vector<double> probes = {-3.0, -2.0, -0.5, 0.0, 0.5, 2.0, 3.0};
+    for (double a_lo : bounds)
+        for (double a_hi : bounds)
+            for (double b_lo : bounds)
+                for (double b_hi : bounds) {
+                    if (a_hi < a_lo || b_hi < b_lo)
+                        continue;
+                    const I x(a_lo, a_hi);
+                    const I y(b_lo, b_hi);
+                    const I p = x * y;
+                    REQUIRE_FALSE(std::isnan(p.lo));
+                    REQUIRE_FALSE(std::isnan(p.hi));
+                    for (double s : probes)
+                        for (double t : probes)
+                            if (x.contains(s) && y.contains(t))
+                                REQUIRE(p.contains(s * t));
+                }
+}
+
 #if defined(ACN_WITH_GMP)
 
 #include "acn/bigint.hpp"
@@ -173,6 +299,24 @@ TEST_CASE("to_interval contains the oracle value for BigInt coefficients beyond 
     // few bits.
     REQUIRE(std::abs(iv.re.lo - expected_re) < std::abs(expected_re) * 1e-9);
     REQUIRE(std::abs(iv.re.hi - expected_re) < std::abs(expected_re) * 1e-9);
+}
+
+// H6: a coefficient beyond DBL_MAX converts to [DBL_MAX, inf]; at k = 2148
+// the scale's lower bound was +0, and inf * 0 made both parts [NaN, NaN].
+TEST_CASE("to_interval of a BigInt value at k = 2148 has no NaN bound", "[interval][bigint]") {
+    const BigInt h = BigInt(1).shift_left(1074) + BigInt(1);  // (2^1074 + 1) / sqrt2^2148 = 1 + 2^-1074
+    for (const BigInt& c0 : {h, -h}) {
+        std::array<BigInt, 4> coeffs{c0, BigInt(0), BigInt(0), BigInt(0)};
+        auto x = Acn<4, BigInt>::from_coeffs(std::span<const BigInt>(coeffs), 2148);
+        REQUIRE(x.scale_exp() == 2148);
+        auto iv = to_interval(x);
+        REQUIRE_FALSE(std::isnan(iv.re.lo));
+        REQUIRE_FALSE(std::isnan(iv.re.hi));
+        REQUIRE_FALSE(std::isnan(iv.im.lo));
+        REQUIRE_FALSE(std::isnan(iv.im.hi));
+        REQUIRE(iv.im.contains(0.0));
+        REQUIRE(iv.re.contains(c0 == h ? 1.0 : -1.0));
+    }
 }
 
 #endif

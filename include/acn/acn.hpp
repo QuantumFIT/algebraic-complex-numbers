@@ -2,6 +2,7 @@
 
 #include "acn/acn_dynamic.hpp"
 #include "acn/acn_static.hpp"
+#include "acn/approx.hpp"
 #include "acn/canonical.hpp"
 #include "acn/concepts.hpp"
 #include "acn/config.hpp"
