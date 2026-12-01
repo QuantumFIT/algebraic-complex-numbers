@@ -297,14 +297,7 @@ public:
 
     /// Heuristic (rounded) double-precision approximation; not sound --
     /// use to_interval() for soundness-critical comparisons.
-    std::complex<double> to_complex() const {
-        const detail::RootEntry* roots = detail::root_table(N);
-        std::complex<double> sum(0.0, 0.0);
-        for (std::size_t j = 0; j < N; ++j)
-            sum += c_[j].to_double() * std::complex<double>(roots[j].cos.estimate, roots[j].sin.estimate);
-        double factor = std::pow(1.0 / std::numbers::sqrt2, static_cast<double>(k_));
-        return sum * factor;
-    }
+    std::complex<double> to_complex() const { return detail::approximate(coeff_span(), k_); }
 
     /// d = a + b, allocation-free. Performance API; see class docs.
     friend void add_into(Acn& d, const Acn& a, const Acn& b) {

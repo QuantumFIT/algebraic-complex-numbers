@@ -5,6 +5,7 @@
 #include <limits>
 #include <numbers>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -287,6 +288,41 @@ TEST_CASE("Interval multiplication takes 0 * inf as 0", "[interval]") {
                 }
 }
 
+// M7 (#20): to_complex() multiplied the coefficient sum by
+// pow(1/sqrt2, k) and to_interval() by an interval power of sqrt2: values
+// of moderate size came out as NaN, +-inf, 0 or [-inf, inf], and 2^-1000
+// was 800 ulps off.
+TEST_CASE("to_complex and to_interval scale 1/sqrt2^2000 exactly", "[interval]") {
+    volatile i64 one = 1;
+    const std::array<i64, 4> c{one, 0, 0, 0};
+    for (const auto& z : {Acn4::from_ints(c, 2000).to_complex(), AcnDyn<CheckedI64>::from_ints(4, c, 2000).to_complex()})
+        REQUIRE(z == std::complex<double>(0x1p-1000, 0.0));  // was 0x1.ffffffffff9c3p-1001
+    auto iv = to_interval(Acn4::from_ints(c, 2000));
+    REQUIRE(iv.re.contains(0x1p-1000));
+    REQUIRE(iv.re.hi - iv.re.lo < 0x1p-1045);
+}
+
+TEST_CASE("to_complex and to_interval of a Checked<i64> value near DBL_MAX are finite", "[interval]") {
+    // (sqrt2 - 1)^7 * sqrt2^2050 = (169 sqrt2 - 239) * 2^1025 ~ 7.52e305:
+    // pow(1/sqrt2, -2050) alone overflowed to inf. The reference is
+    // 2^1025 / (239 + 169 sqrt2), the same number ((169 sqrt2)^2 - 239^2 =
+    // 1): 2^1025 itself overflows where long double is binary64, and
+    // 169 sqrt2 - 239 loses 17 bits to cancellation.
+    const Acn4 s = Acn4::sqrt2() - Acn4::one();
+    Acn4 u = Acn4::one();
+    for (int i = 0; i < 7; ++i)
+        u = u * s;
+    const Acn4 x = u.scale(2050);
+    const double exact = static_cast<double>(std::ldexp(1.0L / (239.0L + 169.0L * std::sqrt(2.0L)), 1025));
+    const auto z = x.to_complex();
+    REQUIRE(std::abs(z.real() / exact - 1.0) < 1e-9);
+    REQUIRE(z.imag() == 0.0);
+    const auto iv = to_interval(x);
+    REQUIRE(iv.re.contains(exact));
+    REQUIRE(iv.re.hi - iv.re.lo < 1e-9 * exact);
+    REQUIRE(iv.im.contains(0.0));
+}
+
 #if defined(ACN_WITH_GMP)
 
 #include "acn/bigint.hpp"
@@ -332,6 +368,47 @@ TEST_CASE("to_interval of a BigInt value at k = 2148 has no NaN bound", "[interv
         REQUIRE(iv.im.contains(0.0));
         REQUIRE(iv.re.contains(c0 == h ? 1.0 : -1.0));
     }
+}
+
+// M7: coefficients beyond DBL_MAX converted to inf before the scale was
+// applied: NaN from to_complex, [-inf, inf] or a useless bound from
+// to_interval, though the values are near 1.
+TEST_CASE("to_complex and to_interval of BigInt values with coefficients beyond DBL_MAX", "[interval][bigint]") {
+    const BigInt h = BigInt(1).shift_left(1100) + BigInt(1);
+    // (2^1100 + 1)(1 + 2i) / sqrt2^2200 = (1 + 2^-1100)(1 + 2i)
+    const std::array<BigInt, 4> c{h, BigInt(0), BigInt(2) * h, BigInt(0)};
+    const auto x = Acn<4, BigInt>::from_coeffs(std::span<const BigInt>(c), 2200);
+    const auto x_dyn = AcnDyn<BigInt>::from_coeffs(4, std::span<const BigInt>(c), 2200);
+    REQUIRE(x.scale_exp() == 2200);
+    REQUIRE(x.to_complex() == std::complex<double>(1.0, 2.0));
+    REQUIRE(x_dyn.to_complex() == std::complex<double>(1.0, 2.0));
+    for (const acn::ComplexInterval& iv : {to_interval(x), to_interval(x_dyn)}) {
+        REQUIRE(iv.re.lo <= 1.0);  // the exact 1 + 2^-1100 lies between 1 and the next double
+        REQUIRE(iv.re.hi > 1.0);
+        REQUIRE(iv.re.hi - iv.re.lo < 1e-14);
+        REQUIRE(iv.im.lo <= 2.0);
+        REQUIRE(iv.im.hi > 2.0);
+        REQUIRE(iv.im.hi - iv.im.lo < 1e-14);
+    }
+    std::ostringstream out;
+    out << x;
+    REQUIRE(out.str().substr(out.str().find("  # ")) == "  # ~1+2i");
+
+    // (2^1000 + 1) / sqrt2^2160 = 2^-80 + 2^-1080: was 0.
+    const std::array<BigInt, 4> d{BigInt(1).shift_left(1000) + BigInt(1), BigInt(0), BigInt(0), BigInt(0)};
+    const auto y = Acn<4, BigInt>::from_coeffs(std::span<const BigInt>(d), 2160);
+    REQUIRE(y.to_complex() == std::complex<double>(0x1p-80, 0.0));
+    const auto iv = to_interval(y);
+    REQUIRE(iv.re.lo <= 0x1p-80);
+    REQUIRE(iv.re.hi > 0x1p-80);
+    REQUIRE(iv.re.hi - iv.re.lo < 0x1p-120);
+
+    // H6's (2^1074 + 1) / sqrt2^2148 = 1 + 2^-1074, now tight.
+    const std::array<BigInt, 4> e{BigInt(1).shift_left(1074) + BigInt(1), BigInt(0), BigInt(0), BigInt(0)};
+    const auto one = to_interval(Acn<4, BigInt>::from_coeffs(std::span<const BigInt>(e), 2148));
+    REQUIRE(one.re.lo <= 1.0);
+    REQUIRE(one.re.hi > 1.0);
+    REQUIRE(one.re.hi - one.re.lo < 1e-14);
 }
 
 #endif

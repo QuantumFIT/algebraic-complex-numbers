@@ -63,6 +63,18 @@ TEST_CASE("BigInt shift_left matches multiplication by a power of two", "[bigint
     REQUIRE(BigInt(3).shift_left(4) == BigInt(48));
 }
 
+TEST_CASE("BigInt bit_length counts the bits of the magnitude", "[bigint]") {
+    REQUIRE(BigInt(0).bit_length() == 1);  // mpz_sizeinbase's convention
+    REQUIRE(BigInt(1).bit_length() == 1);
+    REQUIRE(BigInt(-5).bit_length() == 3);
+    for (int e : {1, 62, 63, 64, 65, 127, 128, 1000}) {
+        const BigInt p = BigInt(1).shift_left(e);
+        REQUIRE(p.bit_length() == static_cast<std::size_t>(e) + 1);
+        REQUIRE((p - BigInt(1)).bit_length() == static_cast<std::size_t>(e));
+        REQUIRE((-p).bit_length() == static_cast<std::size_t>(e) + 1);
+    }
+}
+
 TEST_CASE("BigInt ordering and equality", "[bigint]") {
     REQUIRE(BigInt(3) == BigInt(3));
     REQUIRE(BigInt(3) != BigInt(4));

@@ -17,10 +17,15 @@
 //     require to be correctly rounded, at a rounded angle. The root table
 //     (approx.hpp) reduces the angle exactly to the first octant and widens
 //     by a larger margin (kRootUlpMargin), whose bound is derived there.
-//   - converting an exact Int coefficient to double (Int::to_double()) can
-//     lose precision for BigInt coefficients wider than 53 bits. It rounds
-//     to nearest like the arithmetic operators, so the same one-ULP margin
-//     covers it.
+//   - converting an exact Int coefficient c_j, scaled by 2^-shift, to
+//     double can lose precision for BigInt coefficients wider than 53
+//     bits. It rounds to nearest like the arithmetic operators, or is
+//     within one ULP if the result is subnormal (approx.hpp), so the same
+//     one-ULP margin covers it.
+// The scale 1/sqrt2^k is applied last, as an exact power of two (stepped
+// outward only if the result leaves the normal range) and, for odd k, one
+// multiply by the correctly rounded 1/sqrt2, so a value of moderate size
+// never meets an intermediate overflow or underflow.
 //
 // Deviation from PLAN.md's std::complex<Interval<double>> sketch: returns
 // a small ComplexInterval{re, im} struct instead. std::complex<T> is only
@@ -106,34 +111,18 @@ struct ComplexInterval {
 
 namespace interval_detail {
 
-// A few ULPs of margin around the constants sqrt(2) and 1/sqrt(2).
-inline constexpr int kLibmUlpMargin = 4;
-
-inline Interval<double> interval_pow(Interval<double> base, unsigned long long exponent) {
-    Interval<double> result = Interval<double>::exact(1.0);
-    Interval<double> power = base;
-    while (exponent > 0) {
-        if (exponent & 1)
-            result = result * power;
-        power = power * power;
-        exponent >>= 1;
-    }
-    return result;
-}
-
-// sqrt2^k as an interval, k of either sign, computed by repeated interval
-// multiplication of a directly-bounded sqrt(2) (or 1/sqrt(2)) rather than
-// std::pow, so every intermediate rounding step is accounted for instead
-// of trusting pow()'s own error bound.
-inline Interval<double> sqrt2_power_interval(ScaleExp k) {
-    if (k == 0)
-        return Interval<double>::exact(1.0);
-    Interval<double> sqrt2 = Interval<double>::rounded(std::numbers::sqrt2, kLibmUlpMargin);
-    Interval<double> inv_sqrt2 = Interval<double>::rounded(1.0 / std::numbers::sqrt2, kLibmUlpMargin);
-    // value = sqrt2^(-k) (DESIGN.md's (c,k) ~ c/sqrt2^k convention). |k| is
-    // taken in unsigned arithmetic: -k does not fit for the minimum k.
-    const unsigned long long k_bits = static_cast<unsigned long long>(k);
-    return k > 0 ? interval_pow(inv_sqrt2, k_bits) : interval_pow(sqrt2, 0ULL - k_bits);
+// x * 2^e, rounded outward. std::ldexp is exact unless the result leaves
+// the normal range (overflow, or gradual underflow); only then is a bound
+// stepped outward, though not across 0, which scaling cannot cross.
+inline Interval<double> times_pow2(const Interval<double>& x, int e) {
+    const double inf = std::numeric_limits<double>::infinity();
+    double lo = std::ldexp(x.lo, e);
+    double hi = std::ldexp(x.hi, e);
+    if (x.lo != 0.0 && !std::isnormal(lo))
+        lo = x.lo > 0.0 ? std::max(std::nextafter(lo, -inf), 0.0) : std::nextafter(lo, -inf);
+    if (x.hi != 0.0 && !std::isnormal(hi))
+        hi = x.hi < 0.0 ? std::min(std::nextafter(hi, inf), 0.0) : std::nextafter(hi, inf);
+    return Interval<double>(lo, hi);
 }
 
 }  // namespace interval_detail
@@ -142,12 +131,14 @@ inline Interval<double> sqrt2_power_interval(ScaleExp k) {
 /// the exact value is always contained in the returned bounds.
 // Sound complex-interval evaluation of any AcnT exposing coeffs() (a span
 // of Int with is_zero()/to_double()) and scale_exp(). Works identically
-// for Acn<N,Int> and AcnDyn<Int>.
+// for Acn<N,Int> and AcnDyn<Int>. value = 2^shift * sum_j (c_j * 2^-shift)
+// * omega^j / sqrt2^k, the scale applied last (see approx.hpp).
 template <class AcnT>
 ComplexInterval to_interval(const AcnT& value) {
     auto c = value.coeffs();
     const std::size_t n = c.size();
     const detail::RootEntry* roots = detail::root_table(n);
+    const long long shift = detail::coefficient_shift(c);
 
     Interval<double> re_sum = Interval<double>::exact(0.0);
     Interval<double> im_sum = Interval<double>::exact(0.0);
@@ -155,13 +146,19 @@ ComplexInterval to_interval(const AcnT& value) {
     for (std::size_t j = 0; j < n; ++j) {
         if (c[j].is_zero())
             continue;
-        Interval<double> coeff = Interval<double>::rounded(c[j].to_double());
+        Interval<double> coeff = Interval<double>::rounded(detail::scaled_to_double(c[j], shift));
         re_sum = re_sum + coeff * Interval<double>(roots[j].cos.lo, roots[j].cos.hi);
         im_sum = im_sum + coeff * Interval<double>(roots[j].sin.lo, roots[j].sin.hi);
     }
 
-    Interval<double> factor = interval_detail::sqrt2_power_interval(value.scale_exp());
-    return ComplexInterval{re_sum * factor, im_sum * factor};
+    const detail::ScaleFactor scale = detail::scale_factor(shift, value.scale_exp());
+    if (scale.odd) {
+        const Interval<double> inv_sqrt2 = Interval<double>::rounded(std::numbers::sqrt2 / 2);
+        re_sum = re_sum * inv_sqrt2;
+        im_sum = im_sum * inv_sqrt2;
+    }
+    return ComplexInterval{interval_detail::times_pow2(re_sum, scale.exponent),
+                           interval_detail::times_pow2(im_sum, scale.exponent)};
 }
 
 }  // namespace acn

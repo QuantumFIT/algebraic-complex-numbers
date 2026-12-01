@@ -1,7 +1,8 @@
 #pragma once
 
 // Machinery shared by to_complex() (acn_static.hpp, acn_dynamic.hpp) and
-// to_interval() (interval.hpp): the roots omega^j = e^(i*pi*j/n), 0 <= j < n.
+// to_interval() (interval.hpp): the roots omega^j = e^(i*pi*j/n), 0 <= j < n,
+// and the scale 1/sqrt2^k.
 //
 // root_table(n) builds the table of a precision n on first use and keeps it
 // for the lifetime of the process. An entry holds libm's estimate of cos
@@ -31,15 +32,20 @@
 //   - A nextafter step moves a double x by at least 2^-53*|x|, so
 //     kRootUlpMargin = 4 steps on each side enclose the exact value.
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <complex>
+#include <concepts>
 #include <cstddef>
 #include <limits>
 #include <numbers>
+#include <span>
 #include <stdexcept>
 
 #include "acn/config.hpp"
+#include "acn/types.hpp"
 
 namespace acn::detail {
 
@@ -122,6 +128,90 @@ inline const RootEntry* root_table(std::size_t n) {
     if (table == nullptr) [[unlikely]]
         table = publish_root_table(slot, n);
     return table;
+}
+
+// The scale. The coefficients are summed in double as c_j * 2^-shift, and
+// the sum is multiplied by 2^shift / sqrt2^k only at the end, as
+// 2^(shift - q) * (1/sqrt2)^r with k = 2q + r: an exact power of two and at
+// most one rounded multiply. A value of moderate size then neither
+// overflows nor underflows on the way, however wide its coefficients or
+// large |k| (coefficients beyond DBL_MAX, or pow(1/sqrt2, k), made inf, 0
+// or NaN of values near 1).
+//
+// shift is 0 unless a coefficient is wider than kSummandBits bits, which
+// only a BigInt can be; then the widest is brought down to kSummandBits
+// bits, so the sum of n < 2^62 terms stays below 2^1023.
+inline constexpr long long kSummandBits = 960;
+
+// A backend whose values can exceed the double range (BigInt).
+template <class Int>
+concept WideIntBackend = requires(const Int& x, long& exp) {
+    { x.bit_length() } -> std::convertible_to<std::size_t>;
+    { x.to_double_2exp(exp) } -> std::same_as<double>;
+};
+
+template <class Int>
+long long coefficient_shift(std::span<const Int> c) {
+    if constexpr (WideIntBackend<Int>) {
+        std::size_t bits = 0;
+        for (const Int& x : c)
+            bits = std::max(bits, x.bit_length());
+        return bits > kSummandBits ? static_cast<long long>(bits) - kSummandBits : 0;
+    } else {
+        return 0;  // a machine word has at most 128 bits
+    }
+}
+
+// An exponent for std::ldexp. Any |e| beyond 2200 takes every nonzero
+// double below 2^1024 to 0 or inf anyway.
+inline int clamp_exponent(long long e) { return static_cast<int>(std::clamp<long long>(e, -2200, 2200)); }
+
+// c * 2^-shift, rounded to nearest; within one ulp if that is subnormal
+// (rounded to 53 bits first, then by std::ldexp).
+template <class Int>
+double scaled_to_double(const Int& c, long long shift) {
+    if constexpr (WideIntBackend<Int>) {
+        if (shift != 0) {
+            long exp = 0;
+            const double mantissa = c.to_double_2exp(exp);
+            return std::ldexp(mantissa, clamp_exponent(exp - shift));
+        }
+    }
+    return c.to_double();
+}
+
+// 2^shift / sqrt2^k = 2^exponent * (odd ? 1/sqrt2 : 1).
+struct ScaleFactor {
+    int exponent;
+    bool odd;
+};
+
+// q = k >> 1 is floor(k/2), an arithmetic shift: k is never negated, so the
+// minimum k is fine.
+inline ScaleFactor scale_factor(long long shift, ScaleExp k) {
+    return {clamp_exponent(shift - (static_cast<long long>(k) >> 1)), (k & 1) != 0};
+}
+
+/// to_complex() of sum_j c_j omega^j / sqrt2^k.
+template <class Int>
+std::complex<double> approximate(std::span<const Int> c, ScaleExp k) {
+    const RootEntry* roots = root_table(c.size());
+    const long long shift = coefficient_shift(c);
+    double re = 0.0;
+    double im = 0.0;
+    for (std::size_t j = 0; j < c.size(); ++j) {
+        if (c[j].is_zero())
+            continue;
+        const double x = scaled_to_double(c[j], shift);
+        re += x * roots[j].cos.estimate;
+        im += x * roots[j].sin.estimate;
+    }
+    const ScaleFactor scale = scale_factor(shift, k);
+    if (scale.odd) {
+        re *= std::numbers::sqrt2 / 2;
+        im *= std::numbers::sqrt2 / 2;
+    }
+    return {std::ldexp(re, scale.exponent), std::ldexp(im, scale.exponent)};
 }
 
 }  // namespace acn::detail
