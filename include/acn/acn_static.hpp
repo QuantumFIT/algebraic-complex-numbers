@@ -9,6 +9,10 @@
 //
 // Operators are convenience; the _into forms are the performance API and
 // are what the library's own internals (matrix, echelon) use.
+//
+// For N < 4, R_N has no sqrt(2): a sum of two nonzero values whose k
+// differ by an odd amount, such as 1 + 1/sqrt(2), is not representable,
+// and +, -, add_into, sub_into and fma_into raise std::domain_error for it.
 
 #include <algorithm>
 #include <array>
@@ -20,6 +24,7 @@
 #include <numbers>
 #include <optional>
 #include <span>
+#include <stdexcept>
 
 #include "acn/canonical.hpp"
 #include "acn/config.hpp"
@@ -400,25 +405,35 @@ private:
 
     // Multiplies coefficients by sqrt(2)^delta, delta >= 0, staying in R_n.
     // Even part is a plain shift; an odd remainder costs one mul_by_sqrt2.
+    // For N < 4 an odd delta raises std::domain_error, before anything is
+    // shifted: R_N has no sqrt(2) there, and canonicalize only divides out
+    // 2s, so a nonzero value's k keeps its parity. The callers align two
+    // nonzero terms (zero takes no part), and if their k differ by an odd
+    // amount the sum is x + y*sqrt(2) with x, y in Q(i) both nonzero, which
+    // no (c, k) at N < 4 denotes. The callers align copies, so their
+    // destination is left unchanged.
     static void apply_sqrt2_power(std::array<Int, N>& coeffs, long long delta) {
         if (delta == 0)
             return;
         ACN_ASSERT(delta > 0);
+        if constexpr (N < 4)
+            ACN_REQUIRE(delta % 2 == 0, std::domain_error,
+                        "acn: sum not representable at N < 4 (scale exponents differ by an odd amount; "
+                        "widen to N >= 4)");
         long long even_steps = delta / 2;
         if (even_steps > 0) {
             for (auto& value : coeffs)
                 for (long long i = 0; i < even_steps; ++i)
                     value = value.shift_left(1);
         }
-        if (delta % 2 != 0) {
-            ACN_ASSERT(N >= 4);
-            std::array<Int, N> rotated{};
-            std::array<Int, N> scratch{};
-            if constexpr (N >= 4) {
+        if constexpr (N >= 4) {
+            if (delta % 2 != 0) {
+                std::array<Int, N> rotated{};
+                std::array<Int, N> scratch{};
                 ring::mul_by_sqrt2<Int>(std::span<Int>(rotated), std::span<const Int>(coeffs),
                                          std::span<Int>(scratch));
+                coeffs = rotated;
             }
-            coeffs = rotated;
         }
     }
 

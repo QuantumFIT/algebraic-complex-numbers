@@ -26,6 +26,7 @@
 #include <numbers>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "acn/canonical.hpp"
@@ -441,8 +442,11 @@ public:
         for (u32 i = 0; i < n; ++i)
             dc[i] = d.c_[i];
         ScaleExp target_k = std::max(d.k_, product_k);
-        apply_sqrt2_power(dc, detail::scale_exp_distance(target_k, d.k_));
-        apply_sqrt2_power(product, detail::scale_exp_distance(target_k, product_k));
+        const long long distance_d = detail::scale_exp_distance(target_k, d.k_);
+        const long long distance_product = detail::scale_exp_distance(target_k, product_k);
+        require_even_gap(n, distance_d, distance_product);
+        apply_sqrt2_power(dc, distance_d);
+        apply_sqrt2_power(product, distance_product);
 
         ring::add<Int>(d.coeff_span(), std::span<const Int>(dc), std::span<const Int>(product));
         d.k_ = target_k;
@@ -495,13 +499,23 @@ private:
                     value = value.shift_left(1);
         }
         if (delta % 2 != 0) {
-            ACN_ASSERT(n >= 4);
+            ACN_ASSERT(n >= 4);  // checked by the caller (require_even_gap)
             auto rotated = detail::scratch_span<Int, detail::ScratchTag::Sqrt2Rotated>(n);
             auto scratch = detail::scratch_span<Int, detail::ScratchTag::Sqrt2Scratch>(n);
             ring::mul_by_sqrt2<Int>(rotated, std::span<const Int>(coeffs), scratch);
             for (std::size_t j = 0; j < n; ++j)
                 coeffs[j] = rotated[j];
         }
+    }
+
+    // For n < 4 an odd alignment raises std::domain_error: the sum is not
+    // representable at that precision (see Acn<N,Int>::apply_sqrt2_power).
+    // The callers check it once, before anything is shifted; one of the two
+    // distances is 0.
+    static void require_even_gap(u32 n, long long distance_a, long long distance_b) {
+        ACN_REQUIRE(n >= 4 || ((distance_a | distance_b) & 1) == 0, std::domain_error,
+                    "acn: sum not representable at n < 4 (scale exponents differ by an odd amount; "
+                    "widen to n >= 4)");
     }
 
     // d = src, or d = -src: the result of an add/sub with a zero operand.
@@ -546,6 +560,7 @@ private:
         const long long distance_b = detail::scale_exp_distance(target_k, b.k_);
         ACN_STAT_INC(scale_alignment_calls);
         ACN_STAT_ADD(scale_alignment_total_distance, distance_a + distance_b);
+        require_even_gap(n, distance_a, distance_b);
         apply_sqrt2_power(ca, distance_a);
         apply_sqrt2_power(cb, distance_b);
 
