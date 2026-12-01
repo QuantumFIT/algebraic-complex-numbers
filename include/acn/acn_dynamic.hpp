@@ -50,6 +50,8 @@
 #include "acn/canonical.hpp"
 #include "acn/concepts.hpp"
 #include "acn/config.hpp"
+#include "acn/hash_mix.hpp"
+#include "acn/int_backend.hpp"
 #include "acn/ring.hpp"
 #include "acn/scale_exp.hpp"
 #include "acn/scratch.hpp"
@@ -97,7 +99,7 @@ private:
 /// Acn<N,Int> with n chosen at construction. n is a power of two in
 /// [1, kMaxPrecision]; n <= kInlineN is inline (no allocation). A
 /// moved-from value is zero() (zero at precision 1).
-template <IntBackend Int>
+template <IntBackend Int = CheckedI64>
 class AcnDyn {
 public:
     static constexpr u32 kInlineN = 8;
@@ -868,6 +870,20 @@ private:
     }
 };
 
+/// Hashes a's value: equal values hash equally whatever their precision
+/// (like ==); a must already be canonical. Declared with the class, like
+/// hash_value(const Acn&); hash.hpp adds std::hash.
+template <class Int>
+u64 hash_value(const AcnDyn<Int>& a) {
+    auto c = a.coeffs();
+    if (c.size() == 2 && !c[0].is_even() && !c[1].is_even()) [[unlikely]] {
+        // Its canonical form from n = 4 on differs (see detail::WidenedView).
+        const detail::WidenedView<Int> wide(c, a.scale_exp());
+        return detail::hash_spread(static_cast<u64>(wide.scale_exp()), wide, wide.precision());
+    }
+    return detail::hash_spread(static_cast<u64>(a.scale_exp()), c, c.size());
+}
+
 /// Thin factory fixing the precision n for the AcnDyn<Int> values it
 /// creates. Not yet arena-backed (each AcnDyn still owns its own
 /// storage) -- see PROGRESS.md.
@@ -875,7 +891,7 @@ private:
 // commits to context-owned precision as the primary model; the bump
 // allocator / arena it also describes is not implemented yet (each AcnDyn
 // still owns its own storage) — see PROGRESS.md.
-template <IntBackend Int>
+template <IntBackend Int = CheckedI64>
 class NumberContext {
     u32 n_;
 

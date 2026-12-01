@@ -56,6 +56,10 @@ concept IntBackend =
         { T::clear_overflow() };
     };
 
+// The free functions it requires are found by argument-dependent lookup
+// and are declared with each type (hash_value and the _into forms next to
+// Acn and AcnDyn), so whether a type models the concept does not depend
+// on which other acn headers are included, or in which order.
 template <class T>
 concept AlgebraicComplex = requires(T a, T b, T& d, long long j, ScaleExp s) {
     { T::zero() } -> std::same_as<T>;
