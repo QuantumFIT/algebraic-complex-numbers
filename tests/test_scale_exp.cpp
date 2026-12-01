@@ -6,8 +6,12 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 #include <catch2/catch.hpp>
 
@@ -40,6 +44,46 @@ Dyn make_dyn(std::array<i64, 4> c, ScaleExp k) { return Dyn::from_ints(4, c, opa
 // 1 / sqrt2^k: canonical for every k.
 Acn4 unit_at(ScaleExp k) { return make({1, 0, 0, 0}, k); }
 Dyn dyn_unit_at(ScaleExp k) { return make_dyn({1, 0, 0, 0}, k); }
+
+// The decimal text of k + delta, which need not fit in ScaleExp (or i64).
+std::string k_text(ScaleExp k, int delta) {
+    const acn::i128 value = static_cast<acn::i128>(k) + delta;
+    acn::u128 magnitude = value < 0 ? acn::u128(0) - static_cast<acn::u128>(value) : static_cast<acn::u128>(value);
+    std::string digits;
+    do {
+        digits.insert(digits.begin(), static_cast<char>('0' + static_cast<int>(magnitude % 10)));
+        magnitude /= 10;
+    } while (magnitude != 0);
+    return value < 0 ? "-" + digits : digits;
+}
+
+// The text form of (c, k + delta), not necessarily canonical.
+std::string text_form(const std::array<i64, 4>& c, ScaleExp k, int delta) {
+    std::string text = "(";
+    for (std::size_t j = 0; j < 4; ++j)
+        text += (j ? ", " : "") + std::to_string(c[j]);
+    return text + ")/sqrt2^" + k_text(k, delta);
+}
+
+// The binary form of (c, k), written out here so that it can encode a
+// (c, k) that is not canonical: varint(4), zigzag-varint(k), then each
+// coefficient's decimal text after its varint length.
+std::vector<std::uint8_t> binary_form(const std::array<i64, 4>& c, i64 k) {
+    std::vector<std::uint8_t> out;
+    auto varint = [&out](std::uint64_t v) {
+        for (; v >= 0x80; v >>= 7)
+            out.push_back(static_cast<std::uint8_t>(v | 0x80));
+        out.push_back(static_cast<std::uint8_t>(v));
+    };
+    varint(4);
+    varint((static_cast<std::uint64_t>(k) << 1) ^ static_cast<std::uint64_t>(k >> 63));
+    for (i64 x : c) {
+        const std::string digits = std::to_string(x);
+        varint(digits.size());
+        out.insert(out.end(), digits.begin(), digits.end());
+    }
+    return out;
+}
 
 }  // namespace
 
@@ -208,4 +252,76 @@ TEST_CASE("to_complex and to_interval saturate at the ends of ScaleExp", "[scale
     REQUIRE(tiny.re.lo == 0.0);
     REQUIRE(tiny.re.hi > 0.0);
     REQUIRE(tiny.im.contains(0.0));
+}
+
+// H4 (#11): the decoders truncated a k outside ScaleExp, and an encoding
+// whose own k is in range raised std::overflow_error when canonicalizing
+// took k below the minimum, e.g. (2, 0, 0, 0)/sqrt2^min. Both are nullopt.
+TEST_CASE("the decoders reject a k outside ScaleExp as given or after canonicalizing", "[scale_exp][format]") {
+    const std::array<i64, 4> unit{1, 0, 0, 0};
+    REQUIRE(*acn::parse<4, CheckedI64>(text_form(unit, kMaxK, 0)) == unit_at(kMaxK));
+    REQUIRE(*acn::parse_dyn<CheckedI64>(text_form(unit, kMinK, 0)) == dyn_unit_at(kMinK));
+    REQUIRE(*acn::deserialize<4, CheckedI64>(acn::serialize(unit_at(kMinK))) == unit_at(kMinK));
+    REQUIRE(*acn::deserialize_dyn<CheckedI64>(acn::serialize_dyn(dyn_unit_at(kMaxK))) == dyn_unit_at(kMaxK));
+    for (const auto& [k, delta] : {std::pair{kMaxK, 1}, std::pair{kMinK, -1}, std::pair{kMaxK, 1000}}) {
+        INFO("k = " << k_text(k, delta));
+        REQUIRE_FALSE(acn::parse<4, CheckedI64>(text_form(unit, k, delta)).has_value());
+        REQUIRE_FALSE(acn::parse_dyn<CheckedI64>(text_form(unit, k, delta)).has_value());
+        if constexpr (sizeof(ScaleExp) < sizeof(i64)) {  // a zigzag varint holds any i64
+            REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(binary_form(unit, i64{k} + delta)).has_value());
+            REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(binary_form(unit, i64{k} + delta)).has_value());
+        }
+    }
+
+    // c / sqrt2^(min + delta), canonicalized: 2 = sqrt2^2 lowers k by 2,
+    // sqrt2 = w - w^3 by 1, 2 sqrt2 by 3; sqrt2 divides c iff c0 = c2 and
+    // c1 = c3 (mod 2).
+    const struct {
+        std::array<i64, 4> c;
+        int delta;
+        bool fits;
+    } cases[] = {
+        {{2, 0, 0, 0}, 0, false},  {{2, 0, 0, 0}, 1, false},   {{2, 0, 0, 0}, 2, true},
+        {{0, 1, 0, -1}, 0, false}, {{0, 1, 0, -1}, 1, true},   {{4, 0, 0, 0}, 3, false},
+        {{4, 0, 0, 0}, 4, true},   {{0, 2, 0, -2}, 2, false},  {{0, 2, 0, -2}, 3, true},
+        {{6, -2, 4, 8}, 1, false}, {{6, -2, 4, 8}, 2, true},   {{-3, 5, 7, 1}, 0, false},
+        {{-3, 5, 7, 1}, 1, true},  {{-3, 5, 7, 2}, 0, true},   {{1, 0, 0, 0}, 0, true},
+        {{1, 1, 0, 0}, 0, true},   {{0, 0, 0, 0}, 0, true},
+    };
+    for (const auto& c : cases) {
+        INFO("(" << c.c[0] << ", " << c.c[1] << ", " << c.c[2] << ", " << c.c[3] << ")/sqrt2^(min + " << c.delta << ")");
+        const std::string text = text_form(c.c, kMinK, c.delta);
+        const std::vector<std::uint8_t> bytes = binary_form(c.c, i64{kMinK} + c.delta);
+        std::optional<Acn4> parsed, deserialized;
+        std::optional<Dyn> parsed_dyn, deserialized_dyn;
+        REQUIRE_NOTHROW(parsed = acn::parse<4, CheckedI64>(text));
+        REQUIRE_NOTHROW(parsed_dyn = acn::parse_dyn<CheckedI64>(text));
+        REQUIRE_NOTHROW(deserialized = acn::deserialize<4, CheckedI64>(bytes));
+        REQUIRE_NOTHROW(deserialized_dyn = acn::deserialize_dyn<CheckedI64>(bytes));
+        REQUIRE(parsed.has_value() == c.fits);
+        REQUIRE(parsed_dyn.has_value() == c.fits);
+        REQUIRE(deserialized.has_value() == c.fits);
+        REQUIRE(deserialized_dyn.has_value() == c.fits);
+        if (c.fits) {
+            const Acn4 expected = make(c.c, kMinK + c.delta);
+            REQUIRE(*parsed == expected);
+            REQUIRE(*deserialized == expected);
+            REQUIRE(*parsed_dyn == make_dyn(c.c, kMinK + c.delta));
+            REQUIRE(*deserialized_dyn == make_dyn(c.c, kMinK + c.delta));
+        }
+    }
+
+#if defined(ACN_WITH_GMP)
+    // A BigInt coefficient can share far more trailing zeros: 2^100 lowers
+    // k by 200, and 2^100 * sqrt2 by 201.
+    using Big4 = Acn<4, acn::BigInt>;
+    const std::string p100 = acn::BigInt(1).shift_left(100).to_string();
+    auto big_text = [&](const std::string& coeffs, int delta) { return "(" + coeffs + ")/sqrt2^" + k_text(kMinK, delta); };
+    const Big4 big_unit = Big4::from_ints({1, 0, 0, 0}, opaque(kMinK));
+    REQUIRE(*acn::parse<4, acn::BigInt>(big_text(p100 + ", 0, 0, 0", 200)) == big_unit);
+    REQUIRE_FALSE(acn::parse<4, acn::BigInt>(big_text(p100 + ", 0, 0, 0", 199)).has_value());
+    REQUIRE(*acn::parse_dyn<acn::BigInt>(big_text("0, " + p100 + ", 0, -" + p100, 201)) ==
+            AcnDyn<acn::BigInt>::from_ints(4, std::array<i64, 4>{1, 0, 0, 0}, opaque(kMinK)));
+    REQUIRE_FALSE(acn::parse_dyn<acn::BigInt>(big_text("0, " + p100 + ", 0, -" + p100, 200)).has_value());
+#endif
 }

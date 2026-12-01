@@ -3,7 +3,8 @@
 // PLAN.md §7.4: a readable canonical text form plus a round-tripping parser,
 // and a binary serialization for caching verification results. Works for
 // any Int backend that supplies to_string()/parse() (Checked<Word>,
-// BigInt), so it's usable with Acn<N,Int> and AcnDyn<Int> alike.
+// BigInt), so it's usable with Acn<N,Int> and AcnDyn<Int> alike. parse()
+// must accept exactly the decimal integers -?[0-9]+, as theirs do.
 //
 // Text form: "(c0, c1, ..., c_{n-1})/sqrt2^k", optionally followed by a
 // "  # ~a+bi" numeric-approximation comment that operator<< appends and
@@ -17,13 +18,17 @@
 //
 // The decoders take untrusted input: malformed input is nullopt rather than
 // an exception, and the binary decoders allocate only in proportion to the
-// input, whatever sizes it claims.
+// input, whatever sizes it claims. A k outside ScaleExp's range, as given
+// or after canonicalizing, is nullopt too. A well-formed coefficient that a
+// Checked<Word> backend cannot hold is nullopt and sets its overflow flag,
+// so a driver can retry with BigInt; malformed input never sets the flag.
 
 #include <array>
 #include <cctype>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <ostream>
 #include <span>
@@ -34,6 +39,7 @@
 
 #include "acn/acn_dynamic.hpp"
 #include "acn/acn_static.hpp"
+#include "acn/config.hpp"
 #include "acn/types.hpp"
 
 namespace acn {
@@ -48,13 +54,18 @@ inline void write_varint(std::vector<std::uint8_t>& out, std::uint64_t v) {
     out.push_back(static_cast<std::uint8_t>(v));
 }
 
+// Fails on truncated input and on a value beyond 64 bits: the 10th byte
+// holds bit 63 only, so it must be 0 or 1 (its other bits used to be
+// dropped, and with them the value's high bits).
 inline bool read_varint(const std::vector<std::uint8_t>& in, std::size_t& pos, std::uint64_t& out) {
     out = 0;
     int shift = 0;
     while (true) {
-        if (pos >= in.size() || shift > 63)
+        if (pos >= in.size())
             return false;
         std::uint8_t byte = in[pos++];
+        if (shift == 63 && byte > 1)
+            return false;
         out |= static_cast<std::uint64_t>(byte & 0x7f) << shift;
         if ((byte & 0x80) == 0)
             return true;
@@ -71,6 +82,29 @@ inline bool read_zigzag(const std::vector<std::uint8_t>& in, std::size_t& pos, s
     if (!read_varint(in, pos, raw))
         return false;
     out = static_cast<std::int64_t>(raw >> 1) ^ -static_cast<std::int64_t>(raw & 1);
+    return true;
+}
+
+// A zigzag-varint k; fails if it is outside ScaleExp's range (it used to be
+// truncated, so 2^32 decoded as 0).
+inline bool read_scale_exp(const std::vector<std::uint8_t>& in, std::size_t& pos, ScaleExp& out) {
+    std::int64_t k = 0;
+    if (!read_zigzag(in, pos, k) || !std::in_range<ScaleExp>(k))
+        return false;
+    out = static_cast<ScaleExp>(k);
+    return true;
+}
+
+// The coefficient syntax of both forms, -?[0-9]+: exactly what
+// Checked<Word>::parse and BigInt::parse accept, so the decoders leave it
+// to Int::parse except where parse_coefficients() fails.
+constexpr bool is_decimal(std::string_view text) {
+    std::size_t i = !text.empty() && text.front() == '-' ? 1 : 0;
+    if (i == text.size())
+        return false;
+    for (; i < text.size(); ++i)
+        if (text[i] < '0' || text[i] > '9')
+            return false;
     return true;
 }
 
@@ -97,19 +131,84 @@ inline bool well_formed_coefficients(const std::vector<std::uint8_t>& in, std::s
     return pos == in.size();
 }
 
-// Parses the coefficient texts that well_formed_coefficients() accepted
-// into out; false if Int::parse rejects one.
-template <class Int>
-bool parse_coefficients(const std::vector<std::uint8_t>& in, std::size_t pos, std::span<Int> out) {
-    std::string_view text;
-    for (auto& coeff : out) {
+// The coefficient texts that well_formed_coefficients() accepted, from pos
+// on, one per call: a next_text for parse_coefficients().
+inline auto text_reader(const std::vector<std::uint8_t>& in, std::size_t pos) {
+    return [&in, pos]() mutable {
+        std::string_view text;
         read_text(in, pos, text);  // cannot fail: checked by well_formed_coefficients()
-        auto v = Int::parse(text);
-        if (!v)
+        return text;
+    };
+}
+
+// The coefficient tokens of the text form, one per call.
+template <class Tokens>
+auto token_reader(const Tokens& tokens) {
+    return [&tokens, j = std::size_t{0}]() mutable { return std::string_view(tokens[j++]); };
+}
+
+// Clears Int's overflow flag if one of the next count coefficient texts is
+// malformed; see parse_coefficients().
+template <class Int, class NextText>
+ACN_COLD void unflag_if_malformed(std::size_t count, NextText& next_text) {
+    for (; count > 0; --count)
+        if (!is_decimal(next_text())) {
+            Int::clear_overflow();
+            return;
+        }
+}
+
+// Parses out.size() coefficient texts, each from next_text(), into out;
+// false if Int::parse rejects one. It rejects a malformed text, and with
+// the overflow flag a well-formed number it cannot hold. A malformed input
+// must not leave the flag set, even if it also holds such a number: after
+// that failure the remaining texts are checked too, off the hot path, and
+// the flag (clear before) is cleared again if one of them is malformed.
+template <class Int, class NextText>
+bool parse_coefficients(std::span<Int> out, NextText next_text) {
+    const bool flagged_before = Int::overflow_seen();
+    for (std::size_t j = 0; j < out.size(); ++j) {
+        auto v = Int::parse(next_text());
+        if (!v) {
+            if (!flagged_before && Int::overflow_seen())
+                unflag_if_malformed<Int>(out.size() - j - 1, next_text);
             return false;
-        coeff = std::move(*v);
+        }
+        out[j] = std::move(*v);
     }
     return true;
+}
+
+// Value::from_coeffs(c, k) for decoded (c, k), or nullopt if the value's
+// canonical k is outside ScaleExp's range. Canonicalizing lowers k by
+// 2t + s, t the trailing zero bits all coefficients share and s <= 1, so it
+// can leave the range for an encoding that is not canonical although its
+// own k is in it: (2, 0, 0, 0)/sqrt2^k is 1/sqrt2^(k - 2), and from_coeffs
+// raises std::overflow_error for it at the minimum k.
+template <class Value, class Int>
+std::optional<Value> decoded_value(std::span<const Int> c, ScaleExp k) {
+    int shared_ctz = -1;
+    for (const auto& coeff : c) {
+        if (coeff.is_zero())
+            continue;
+        const int t = coeff.ctz();
+        if (shared_ctz < 0 || t < shared_ctz)
+            shared_ctz = t;
+        if (shared_ctz == 0)
+            break;
+    }
+    ScaleExp lowest;
+    if (shared_ctz < 0 || !__builtin_sub_overflow(k, 2LL * shared_ctz + 1, &lowest))
+        return Value::from_coeffs(c, k);
+    // Rare: k is within 2t + 1 of the minimum. Canonicalize at the maximum k
+    // instead, which a lowering by at most 2t + 1 < 2^32 cannot take out of
+    // range, and then move the canonical value to its actual k.
+    constexpr ScaleExp kMaxK = std::numeric_limits<ScaleExp>::max();
+    const Value at_max = Value::from_coeffs(c, kMaxK);
+    ScaleExp canonical_k;
+    if (__builtin_sub_overflow(k, static_cast<long long>(kMaxK) - at_max.scale_exp(), &canonical_k))
+        return std::nullopt;
+    return Value::from_coeffs(at_max.coeffs(), canonical_k);
 }
 
 struct ParsedFields {
@@ -157,19 +256,10 @@ inline std::optional<ParsedFields> parse_fields(std::string_view text) {
         return std::nullopt;
     i += marker.size();
 
-    std::size_t start = i;
-    if (i < text.size() && text[i] == '-')
-        ++i;
-    while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i])))
-        ++i;
-    if (i == start || (i == start + 1 && text[start] == '-'))
+    // k is -?[0-9]+ within ScaleExp's range: from_chars reports anything
+    // larger as out of range (it used to be truncated, so 2^32 parsed as 0).
+    if (std::from_chars(text.data() + i, text.data() + text.size(), result.k).ec != std::errc())
         return std::nullopt;
-
-    long long k_val = 0;
-    auto [ptr, ec] = std::from_chars(text.data() + start, text.data() + i, k_val);
-    if (ec != std::errc() || ptr != text.data() + i)
-        return std::nullopt;
-    result.k = static_cast<ScaleExp>(k_val);
     return result;
 }
 
@@ -214,13 +304,9 @@ std::optional<Acn<N, Int>> parse(std::string_view text) {
     if (!fields || fields->coeff_tokens.size() != N)
         return std::nullopt;
     std::array<Int, N> coeffs{};
-    for (std::size_t j = 0; j < N; ++j) {
-        auto v = Int::parse(fields->coeff_tokens[j]);
-        if (!v)
-            return std::nullopt;
-        coeffs[j] = *v;
-    }
-    return Acn<N, Int>::from_coeffs(std::span<const Int>(coeffs), fields->k);
+    if (!format_detail::parse_coefficients<Int>(std::span<Int>(coeffs), format_detail::token_reader(fields->coeff_tokens)))
+        return std::nullopt;
+    return format_detail::decoded_value<Acn<N, Int>, Int>(std::span<const Int>(coeffs), fields->k);
 }
 
 /// Inverse of operator<< for AcnDyn; nullopt on malformed text.
@@ -230,13 +316,9 @@ std::optional<AcnDyn<Int>> parse_dyn(std::string_view text) {
     if (!fields)
         return std::nullopt;
     std::vector<Int> coeffs(fields->coeff_tokens.size());
-    for (std::size_t j = 0; j < coeffs.size(); ++j) {
-        auto v = Int::parse(fields->coeff_tokens[j]);
-        if (!v)
-            return std::nullopt;
-        coeffs[j] = *v;
-    }
-    return AcnDyn<Int>::from_coeffs(std::span<const Int>(coeffs), fields->k);
+    if (!format_detail::parse_coefficients<Int>(std::span<Int>(coeffs), format_detail::token_reader(fields->coeff_tokens)))
+        return std::nullopt;
+    return format_detail::decoded_value<AcnDyn<Int>, Int>(std::span<const Int>(coeffs), fields->k);
 }
 
 /// Binary encoding: varint(N), zigzag-varint(k), varint-prefixed decimal
@@ -263,13 +345,13 @@ std::optional<Acn<N, Int>> deserialize(const std::vector<std::uint8_t>& bytes) {
     std::uint64_t n = 0;
     if (!format_detail::read_varint(bytes, pos, n) || n != N)
         return std::nullopt;
-    std::int64_t k = 0;
-    if (!format_detail::read_zigzag(bytes, pos, k) || !format_detail::well_formed_coefficients(bytes, pos, N))
+    ScaleExp k = 0;
+    if (!format_detail::read_scale_exp(bytes, pos, k) || !format_detail::well_formed_coefficients(bytes, pos, N))
         return std::nullopt;
     std::array<Int, N> coeffs{};
-    if (!format_detail::parse_coefficients<Int>(bytes, pos, std::span<Int>(coeffs)))
+    if (!format_detail::parse_coefficients<Int>(std::span<Int>(coeffs), format_detail::text_reader(bytes, pos)))
         return std::nullopt;
-    return Acn<N, Int>::from_coeffs(std::span<const Int>(coeffs), static_cast<ScaleExp>(k));
+    return format_detail::decoded_value<Acn<N, Int>, Int>(std::span<const Int>(coeffs), k);
 }
 
 /// Binary encoding for AcnDyn; see serialize()/deserialize_dyn().
@@ -296,13 +378,13 @@ std::optional<AcnDyn<Int>> deserialize_dyn(const std::vector<std::uint8_t>& byte
     std::uint64_t n = 0;
     if (!format_detail::read_varint(bytes, pos, n))
         return std::nullopt;
-    std::int64_t k = 0;
-    if (!format_detail::read_zigzag(bytes, pos, k) || !format_detail::well_formed_coefficients(bytes, pos, n))
+    ScaleExp k = 0;
+    if (!format_detail::read_scale_exp(bytes, pos, k) || !format_detail::well_formed_coefficients(bytes, pos, n))
         return std::nullopt;
     std::vector<Int> coeffs(static_cast<std::size_t>(n));
-    if (!format_detail::parse_coefficients<Int>(bytes, pos, std::span<Int>(coeffs)))
+    if (!format_detail::parse_coefficients<Int>(std::span<Int>(coeffs), format_detail::text_reader(bytes, pos)))
         return std::nullopt;
-    return AcnDyn<Int>::from_coeffs(std::span<const Int>(coeffs), static_cast<ScaleExp>(k));
+    return format_detail::decoded_value<AcnDyn<Int>, Int>(std::span<const Int>(coeffs), k);
 }
 
 }  // namespace acn
