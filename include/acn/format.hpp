@@ -14,6 +14,10 @@
 // varint-prefixed decimal-ASCII string (reusing Int::to_string()/parse()
 // rather than a machine-word-width encoding, since BigInt coefficients are
 // not bounded to a fixed width).
+//
+// The decoders take untrusted input: malformed input is nullopt rather than
+// an exception, and the binary decoders allocate only in proportion to the
+// input, whatever sizes it claims.
 
 #include <array>
 #include <cctype>
@@ -25,6 +29,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "acn/acn_dynamic.hpp"
@@ -66,6 +71,44 @@ inline bool read_zigzag(const std::vector<std::uint8_t>& in, std::size_t& pos, s
     if (!read_varint(in, pos, raw))
         return false;
     out = static_cast<std::int64_t>(raw >> 1) ^ -static_cast<std::int64_t>(raw & 1);
+    return true;
+}
+
+// The next varint-prefixed coefficient text, as a view into in. The length
+// is checked against what is left, not as pos + len, which can wrap.
+inline bool read_text(const std::vector<std::uint8_t>& in, std::size_t& pos, std::string_view& text) {
+    std::uint64_t len = 0;
+    if (!read_varint(in, pos, len) || len > in.size() - pos)
+        return false;
+    text = std::string_view(reinterpret_cast<const char*>(in.data()) + pos, static_cast<std::size_t>(len));
+    pos += static_cast<std::size_t>(len);
+    return true;
+}
+
+// Whether the rest of in, from pos on, is exactly n coefficient texts.
+// Checked before anything is allocated for the coefficients: each text
+// takes at least one byte, so an n that the input cannot hold (a few bytes
+// claiming n = 2^40) fails within in.size() steps.
+inline bool well_formed_coefficients(const std::vector<std::uint8_t>& in, std::size_t pos, std::uint64_t n) {
+    std::string_view text;
+    for (std::uint64_t j = 0; j < n; ++j)
+        if (!read_text(in, pos, text))
+            return false;
+    return pos == in.size();
+}
+
+// Parses the coefficient texts that well_formed_coefficients() accepted
+// into out; false if Int::parse rejects one.
+template <class Int>
+bool parse_coefficients(const std::vector<std::uint8_t>& in, std::size_t pos, std::span<Int> out) {
+    std::string_view text;
+    for (auto& coeff : out) {
+        read_text(in, pos, text);  // cannot fail: checked by well_formed_coefficients()
+        auto v = Int::parse(text);
+        if (!v)
+            return false;
+        coeff = std::move(*v);
+    }
     return true;
 }
 
@@ -212,7 +255,8 @@ std::vector<std::uint8_t> serialize(const Acn<N, Int>& value) {
     return out;
 }
 
-/// Inverse of serialize(); nullopt on truncated/malformed/mismatched-N input.
+/// Inverse of serialize(); nullopt on truncated/malformed/mismatched-N
+/// input, including bytes after the last coefficient.
 template <std::size_t N, class Int>
 std::optional<Acn<N, Int>> deserialize(const std::vector<std::uint8_t>& bytes) {
     std::size_t pos = 0;
@@ -220,23 +264,11 @@ std::optional<Acn<N, Int>> deserialize(const std::vector<std::uint8_t>& bytes) {
     if (!format_detail::read_varint(bytes, pos, n) || n != N)
         return std::nullopt;
     std::int64_t k = 0;
-    if (!format_detail::read_zigzag(bytes, pos, k))
+    if (!format_detail::read_zigzag(bytes, pos, k) || !format_detail::well_formed_coefficients(bytes, pos, N))
         return std::nullopt;
     std::array<Int, N> coeffs{};
-    for (std::size_t j = 0; j < N; ++j) {
-        std::uint64_t len = 0;
-        if (!format_detail::read_varint(bytes, pos, len))
-            return std::nullopt;
-        if (pos + len > bytes.size())
-            return std::nullopt;
-        std::string text(bytes.begin() + static_cast<std::ptrdiff_t>(pos),
-                          bytes.begin() + static_cast<std::ptrdiff_t>(pos + len));
-        pos += len;
-        auto v = Int::parse(text);
-        if (!v)
-            return std::nullopt;
-        coeffs[j] = *v;
-    }
+    if (!format_detail::parse_coefficients<Int>(bytes, pos, std::span<Int>(coeffs)))
+        return std::nullopt;
     return Acn<N, Int>::from_coeffs(std::span<const Int>(coeffs), static_cast<ScaleExp>(k));
 }
 
@@ -255,7 +287,9 @@ std::vector<std::uint8_t> serialize_dyn(const AcnDyn<Int>& value) {
     return out;
 }
 
-/// Inverse of serialize_dyn(); nullopt on truncated/malformed input.
+/// Inverse of serialize_dyn(); nullopt on truncated/malformed input,
+/// including bytes after the last coefficient. Allocates only for the
+/// coefficients the input holds, never for the n it claims.
 template <class Int>
 std::optional<AcnDyn<Int>> deserialize_dyn(const std::vector<std::uint8_t>& bytes) {
     std::size_t pos = 0;
@@ -263,23 +297,11 @@ std::optional<AcnDyn<Int>> deserialize_dyn(const std::vector<std::uint8_t>& byte
     if (!format_detail::read_varint(bytes, pos, n))
         return std::nullopt;
     std::int64_t k = 0;
-    if (!format_detail::read_zigzag(bytes, pos, k))
+    if (!format_detail::read_zigzag(bytes, pos, k) || !format_detail::well_formed_coefficients(bytes, pos, n))
         return std::nullopt;
     std::vector<Int> coeffs(static_cast<std::size_t>(n));
-    for (std::size_t j = 0; j < coeffs.size(); ++j) {
-        std::uint64_t len = 0;
-        if (!format_detail::read_varint(bytes, pos, len))
-            return std::nullopt;
-        if (pos + len > bytes.size())
-            return std::nullopt;
-        std::string text(bytes.begin() + static_cast<std::ptrdiff_t>(pos),
-                          bytes.begin() + static_cast<std::ptrdiff_t>(pos + len));
-        pos += len;
-        auto v = Int::parse(text);
-        if (!v)
-            return std::nullopt;
-        coeffs[j] = *v;
-    }
+    if (!format_detail::parse_coefficients<Int>(bytes, pos, std::span<Int>(coeffs)))
+        return std::nullopt;
     return AcnDyn<Int>::from_coeffs(std::span<const Int>(coeffs), static_cast<ScaleExp>(k));
 }
 

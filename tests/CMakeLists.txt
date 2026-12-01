@@ -28,6 +28,8 @@ acn_add_test(test_dynamic)
 acn_add_test(test_convert)
 acn_add_test(test_divide)
 acn_add_test(test_format)
+# Replaces the global operator new to bound the decoders' allocations.
+acn_add_test(test_format_untrusted)
 acn_add_test(test_interval)
 # test_interval builds the shared root table from several threads at once.
 find_package(Threads REQUIRED)
