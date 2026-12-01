@@ -165,6 +165,16 @@ TEST_CASE("is_integer at the ends of ScaleExp", "[scale_exp]") {
     REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
 
+// M4 (#17): narrow<2> from N >= 4 can return k + 1 (1 + i widens to
+// (omega_8, k = -1)), and that k is range-checked like every other.
+TEST_CASE("narrow<2> raises std::overflow_error when k + 1 leaves ScaleExp", "[scale_exp]") {
+    using Acn2 = Acn<2, CheckedI64>;
+    REQUIRE(make({0, 1, 0, 0}, kMaxK - 1).narrow<2>() == Acn2::from_ints({1, 1}, kMaxK));
+    REQUIRE(make({0, 1, 0, 0}, kMinK).narrow<2>() == Acn2::from_ints({1, 1}, kMinK + 1));
+    REQUIRE_THROWS_AS(make({0, 1, 0, 0}, kMaxK).narrow<2>(), std::overflow_error);
+    REQUIRE_THROWS_AS(make_dyn({0, 1, 0, 0}, kMaxK).narrow(2), std::overflow_error);
+}
+
 // L11 (#37): sqrt2_power_interval negated k, which is UB for the minimum
 // 64-bit k; Release returned [1, 1] for 1/sqrt2^min = 2^(2^62).
 TEST_CASE("to_interval encloses 1/sqrt2^k at the minimum k", "[scale_exp][interval]") {

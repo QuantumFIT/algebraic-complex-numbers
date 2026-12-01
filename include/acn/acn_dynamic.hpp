@@ -481,16 +481,19 @@ public:
         return AcnDyn::from_coeffs(target_n, dst, k_);
     }
 
-    /// Inverse of widen(); nullopt if not in R_target_n's image.
-    // n_ must be a multiple of target_n. Succeeds iff every coefficient
-    // outside the sublattice (index not a multiple of n_/target_n) is zero.
+    /// Inverse of widen(): the value at precision target_n, or nullopt if it
+    /// is not in widen's image (not representable at target_n).
+    // n_ must be a multiple of target_n. A value in the image has every
+    // coefficient outside the sublattice (index not a multiple of
+    // n_/target_n) zero, except from n_ >= 4 to target_n = 2 (see
+    // Acn<N,Int>::narrow_off_sublattice).
     std::optional<AcnDyn> narrow(u32 target_n) const {
         ACN_ASSERT(n_ % target_n == 0);
         ACN_STAT_INC(narrow_calls);
         u32 stride = n_ / target_n;
         for (u32 j = 0; j < n_; ++j)
             if (j % stride != 0 && !c_[j].is_zero())
-                return std::nullopt;
+                return narrow_off_sublattice(target_n);
         std::vector<Int> dst(target_n, Int{});
         for (u32 j = 0; j < target_n; ++j)
             dst[j] = c_[j * stride];
@@ -498,6 +501,22 @@ public:
     }
 
 private:
+    // See Acn<N,Int>::narrow_off_sublattice: only a value narrowed from
+    // n_ >= 4 to 2 can be in widen's image with its numerator off the
+    // sublattice, as v / sqrt(2) for v = (a - b, a + b) in Z[i], where a
+    // and b are its coefficients at indices n_/4 and 3n_/4.
+    std::optional<AcnDyn> narrow_off_sublattice(u32 target_n) const {
+        if (target_n != 2 || n_ < 4)
+            return std::nullopt;
+        const u32 q = n_ / 4;
+        for (u32 j = 0; j < n_; ++j)
+            if (j != q && j != 3 * q && !c_[j].is_zero())
+                return std::nullopt;
+        const ScaleExp k = detail::scale_exp_add(k_, 1);
+        const std::array<Int, 2> v{c_[q] - c_[3 * q], c_[q] + c_[3 * q]};
+        return AcnDyn::from_coeffs(2, std::span<const Int>(v), k);
+    }
+
     // Multiplies coefficients by sqrt(2)^delta, delta >= 0, staying in R_n.
     // `coeffs` is mutated in place (via the Sqrt2Rotated/Sqrt2Scratch
     // scratch slots) rather than reassigned wholesale, since it's now a
