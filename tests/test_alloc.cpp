@@ -1,0 +1,162 @@
+// AcnDyn under a counting, fault-injecting global operator new. A separate
+// executable: the replacement operator new and delete below apply to the
+// whole program.
+
+#include <cstddef>
+#include <cstdlib>
+#include <new>
+#include <vector>
+
+#include <catch2/catch.hpp>
+
+#include "acn/acn.hpp"
+
+namespace {
+
+// When fail_countdown is k >= 0, the (k+1)-th allocation from now throws
+// std::bad_alloc and the countdown switches off (-1). Catch2 allocates as
+// well, so tests arm it only around the operation under test.
+long fail_countdown = -1;
+std::size_t allocation_count = 0;
+
+void* counted_allocate(std::size_t size) {
+    if (fail_countdown == 0) {
+        fail_countdown = -1;
+        throw std::bad_alloc();
+    }
+    if (fail_countdown > 0)
+        --fail_countdown;
+    ++allocation_count;
+    if (void* p = std::malloc(size != 0 ? size : 1))
+        return p;
+    throw std::bad_alloc();
+}
+
+}  // namespace
+
+// Every replaceable form that allocates with malloc, so that the sanitizer
+// build sees matching malloc/free pairs.
+void* operator new(std::size_t size) { return counted_allocate(size); }
+void* operator new[](std::size_t size) { return counted_allocate(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return counted_allocate(size);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept { return operator new(size, tag); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
+
+namespace {
+
+using acn::i64;
+using acn::u32;
+using Dyn = acn::AcnDyn<acn::CheckedI64>;
+
+// A value at precision n (an opaque one, so nothing folds) with every
+// coefficient nonzero.
+Dyn sample(u32 n, i64 offset) {
+    volatile i64 opaque = offset;
+    std::vector<i64> c(n);
+    for (u32 j = 0; j < n; ++j)
+        c[j] = opaque + static_cast<i64>(j) + 1;
+    return Dyn::from_ints(n, c, 1);
+}
+
+// Runs op(d) on a copy d of `before`, with its first, second, ...
+// allocation failing in turn, until op completes. After every failure d
+// must still equal `before` at its precision (strong guarantee). Returns
+// the number of failures injected; the caller checks that op allocates at
+// all, so the test means something.
+template <class Op>
+int require_strong_guarantee(const Dyn& before, Op op) {
+    for (int k = 0;; ++k) {
+        Dyn d = before;
+        bool threw = false;
+        fail_countdown = k;
+        try {
+            op(d);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        fail_countdown = -1;
+        if (!threw)
+            return k;
+        CAPTURE(k);
+        REQUIRE(d.precision() == before.precision());
+        REQUIRE(d.scale_exp() == before.scale_exp());
+        REQUIRE(d == before);
+        REQUIRE(d + Dyn::one() == before + Dyn::one());  // still usable
+    }
+}
+
+}  // namespace
+
+// L4 (#30): copy-assignment and the resizes of a destination released the
+// old storage and set the new precision before the allocation, so a
+// std::bad_alloc left c_ == nullptr with n == 32, and the next use
+// crashed. The new storage is now allocated before anything is released.
+TEST_CASE("AcnDyn copy-assignment has the strong exception guarantee", "[dynamic][alloc]") {
+    const Dyn heap32 = sample(32, 3);
+    for (const Dyn& before : {sample(4, 1), sample(16, 2)}) {  // inline, heap
+        CAPTURE(before.precision());
+        const int failures = require_strong_guarantee(before, [&](Dyn& d) { d = heap32; });
+        REQUIRE(failures >= 1);
+        Dyn d = before;
+        d = heap32;
+        REQUIRE(d == heap32);
+    }
+}
+
+TEST_CASE("AcnDyn operations that resize their destination have the strong exception guarantee",
+          "[dynamic][alloc]") {
+    const Dyn a16 = sample(16, 5);
+    const Dyn b16 = sample(16, -9);
+    const Dyn x4 = sample(4, 7);
+    const Dyn zero16 = Dyn::zero(16);
+    for (const Dyn& before : {sample(4, 1), sample(32, 2)}) {  // inline, heap
+        CAPTURE(before.precision());
+        REQUIRE(require_strong_guarantee(before, [&](Dyn& d) { add_into(d, a16, b16); }) >= 1);
+        REQUIRE(require_strong_guarantee(before, [&](Dyn& d) { sub_into(d, a16, b16); }) >= 1);
+        REQUIRE(require_strong_guarantee(before, [&](Dyn& d) { add_into(d, a16, zero16); }) >= 1);
+        REQUIRE(require_strong_guarantee(before, [&](Dyn& d) { sub_into(d, zero16, b16); }) >= 1);
+        REQUIRE(require_strong_guarantee(before, [&](Dyn& d) { mul_into(d, a16, b16); }) >= 1);
+        REQUIRE(require_strong_guarantee(before, [&](Dyn& d) { mul_into(d, x4, b16); }) >= 1);
+    }
+    // d aliasing an operand of lower precision, and fma_into's accumulator,
+    // which widens in place.
+    const Dyn before = sample(4, 1);
+    REQUIRE(require_strong_guarantee(before, [&](Dyn& d) { add_into(d, d, a16); }) >= 1);
+    REQUIRE(require_strong_guarantee(before, [&](Dyn& d) { mul_into(d, d, a16); }) >= 1);
+    REQUIRE(require_strong_guarantee(before, [&](Dyn& d) { fma_into(d, a16, b16); }) >= 1);
+    REQUIRE(require_strong_guarantee(before, [&](Dyn& d) { d += a16; }) >= 1);
+
+    Dyn d = before;
+    add_into(d, a16, b16);
+    REQUIRE(d == a16 + b16);
+    d = before;
+    mul_into(d, x4, b16);
+    REQUIRE(d == x4.widen(16) * b16);
+}
+
+TEST_CASE("AcnDyn copy construction under allocation failure leaves the source intact", "[dynamic][alloc]") {
+    // The sanitizer build's leak check covers the storage of the copy.
+    const Dyn source = sample(32, 4);
+    bool threw = false;
+    fail_countdown = 0;
+    try {
+        Dyn copy(source);
+        (void)copy;
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    fail_countdown = -1;
+    REQUIRE(threw);
+    REQUIRE(source == sample(32, 4));
+}

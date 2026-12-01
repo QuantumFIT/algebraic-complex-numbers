@@ -42,6 +42,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -136,8 +137,9 @@ private:
         c_ = nullptr;
     }
 
+    // Requires that *this holds no storage. n_ is set only once the
+    // storage exists. Int's default constructor (zero) does not throw.
     void allocate_zeroed(u32 n) {
-        n_ = n;
         if (n <= kInlineN) {
             c_ = inline_ptr();
             for (u32 i = 0; i < n; ++i)
@@ -145,14 +147,14 @@ private:
         } else {
             c_ = new Int[n];  // Int's own default constructor already zeros.
         }
+        n_ = n;
     }
 
-    void copy_from(const AcnDyn& other) {
-        allocate_zeroed(other.n_);
-        for (u32 i = 0; i < n_; ++i)
-            c_[i] = other.c_[i];
-        k_ = other.k_;
-    }
+    // Gives *this zeroed storage for n != n_ coefficients, with k_ = 0;
+    // the callers then write the value. Strong guarantee: the new storage
+    // is allocated before the old one is released, so if that throws,
+    // *this is unchanged.
+    void reallocate(u32 n) { *this = AcnDyn(ValidPrecision{}, n); }
 
     // Moves other's value into *this, which holds no storage, and leaves
     // other as zero() (zero at precision 1, k = 0): a canonical value like
@@ -207,18 +209,35 @@ public:
         allocate_zeroed(n);
     }
 
-    AcnDyn(const AcnDyn& other) { copy_from(other); }
+    // Delegates the allocation, so the destructor frees it if a
+    // coefficient copy throws.
+    AcnDyn(const AcnDyn& other) : AcnDyn(ValidPrecision{}, other.n_) {
+        for (u32 i = 0; i < n_; ++i)
+            c_[i] = other.c_[i];
+        k_ = other.k_;
+    }
 
     /// Leaves other as zero() (zero at precision 1, k = 0), whether its
     /// coefficients were inline or on the heap.
     AcnDyn(AcnDyn&& other) noexcept { take(other); }
 
+    /// Strong exception guarantee: if the copy throws (std::bad_alloc),
+    /// *this is unchanged.
+    // At the same precision the coefficients are assigned in place when
+    // that cannot throw (Checked). Otherwise the copy is made first and
+    // then moved in, which does not throw.
     AcnDyn& operator=(const AcnDyn& other) {
         if (this == &other)
             return *this;
-        release();
-        copy_from(other);
-        return *this;
+        if constexpr (std::is_nothrow_copy_assignable_v<Int>) {
+            if (n_ == other.n_) {
+                for (u32 i = 0; i < n_; ++i)
+                    c_[i] = other.c_[i];
+                k_ = other.k_;
+                return *this;
+            }
+        }
+        return *this = AcnDyn(other);
     }
 
     /// Leaves other as zero(), like the move constructor.
@@ -639,10 +658,8 @@ private:
     // Like the full path, it reuses d's storage when the precision already
     // matches. Safe if d aliases src.
     static void assign_operand(AcnDyn& d, const AcnDyn& src, bool negate) {
-        if (d.n_ != src.n_) {
-            d.release();
-            d.allocate_zeroed(src.n_);
-        }
+        if (d.n_ != src.n_)
+            d.reallocate(src.n_);
         if (negate) {
             for (u32 i = 0; i < d.n_; ++i)
                 d.c_[i] = -src.c_[i];
@@ -674,8 +691,8 @@ private:
     // different precisions (n is the largest of them), or for a sum below
     // n = 4 that needs sqrt(2) (n = 4): each operand below n is widened
     // first. The widened operands are copies, so d may alias a or b as
-    // usual. fma_into's accumulator d is widened in place, after a and b
-    // have been read.
+    // usual. fma_into's accumulator d is widened into a copy that replaces
+    // d when the sum is done.
     ACN_COLD static void combine_at(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, bool subtract, u32 n) {
         std::optional<AcnDyn> wide_a, wide_b;
         combine_same_precision(d, at_precision(a, n, wide_a), at_precision(b, n, wide_b), subtract);
@@ -690,9 +707,17 @@ private:
         std::optional<AcnDyn> wide_a, wide_b;
         const AcnDyn& a_at_n = at_precision(a, n, wide_a);
         const AcnDyn& b_at_n = at_precision(b, n, wide_b);
-        if (d.n_ != n)
-            d = d.widen(n);
-        fma_same_precision(d, a_at_n, b_at_n);
+        if (d.n_ == n) {
+            fma_same_precision(d, a_at_n, b_at_n);
+            return;
+        }
+        // d is widened into a copy, which is moved in once the sum is
+        // done, so a throw leaves d unchanged. a_at_n and b_at_n are not d
+        // here: an operand that aliases d has d's precision < n, so it was
+        // widened into a copy too.
+        AcnDyn wide_d = d.widen(n);
+        fma_same_precision(wide_d, a_at_n, b_at_n);
+        d = std::move(wide_d);
     }
 
     // == and <=> on operands of different precisions, and <=> at n = 2:
@@ -748,10 +773,8 @@ private:
         apply_sqrt2_power(ca, distance_a);
         apply_sqrt2_power(cb, distance_b);
 
-        if (d.n_ != n) {
-            d.release();
-            d.allocate_zeroed(n);
-        }
+        if (d.n_ != n)
+            d.reallocate(n);
         if (subtract)
             ring::sub<Int>(d.coeff_span(), std::span<const Int>(ca), std::span<const Int>(cb));
         else
@@ -769,17 +792,13 @@ private:
             // after it.
             auto product = detail::scratch_span<Int, detail::ScratchTag::MulProduct>(n);
             ring::mul<Int>(product, a.coeff_span(), b.coeff_span());
-            if (d.n_ != n) {
-                d.release();
-                d.allocate_zeroed(n);
-            }
+            if (d.n_ != n)
+                d.reallocate(n);
             for (u32 i = 0; i < n; ++i)
                 d.c_[i] = product[i];
         } else {
-            if (d.n_ != n) {
-                d.release();
-                d.allocate_zeroed(n);
-            }
+            if (d.n_ != n)
+                d.reallocate(n);
             ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
         }
         d.k_ = k;
