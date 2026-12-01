@@ -1,5 +1,6 @@
 #include <limits>
 #include <optional>
+#include <random>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -188,6 +189,32 @@ TEST_CASE("Checked<i64>::parse rejects malformed text without flagging", "[int_b
     for (const char* text : {"", "-", "+1", "1-", "12a", "99999999999999999999999999x", " 1"}) {
         INFO(text);
         REQUIRE_FALSE(CheckedI64::parse(text).has_value());
+    }
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
+// L1 (#27): canonicalize's 1/sqrt(2) step halves sums and differences of
+// two coefficients of equal parity. The halves always fit; the sums need
+// not, so half_sum/half_difference must not form them (and must not flag).
+TEST_CASE("Checked<i64> half_sum and half_difference are exact at the limits and never flag",
+          "[int_backend][overflow]") {
+    const i64 p62 = i64(1) << 62;
+    std::vector<i64> values{kMin, kMin + 1, kMin + 2, kMin + 3, -p62 - 1, -p62, -p62 + 1, -3, -2, -1, 0,
+                            1, 2, 3, p62 - 1, p62, p62 + 1, kMax - 3, kMax - 2, kMax - 1, kMax};
+    std::mt19937_64 rng(27);
+    for (int i = 0; i < 100; ++i)
+        values.push_back(static_cast<i64>(rng()));
+    CheckedI64::clear_overflow();
+    for (i64 a : values) {
+        for (i64 b : values) {
+            if (((a ^ b) & 1) != 0)
+                continue;
+            const i64 sum = static_cast<i64>((static_cast<acn::i128>(a) + b) / 2);
+            const i64 difference = static_cast<i64>((static_cast<acn::i128>(a) - b) / 2);
+            INFO(a << ", " << b);
+            REQUIRE(CheckedI64::half_sum(CheckedI64(a), CheckedI64(b)).value() == sum);
+            REQUIRE(CheckedI64::half_difference(CheckedI64(a), CheckedI64(b)).value() == difference);
+        }
     }
     REQUIRE_FALSE(CheckedI64::overflow_seen());
 }

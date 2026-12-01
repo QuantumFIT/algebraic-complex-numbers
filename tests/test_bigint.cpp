@@ -43,6 +43,18 @@ TEST_CASE("BigInt parity, ctz and halving agree with Checked<i64> in range", "[b
     REQUIRE(BigInt(-6).halve_exact() == BigInt(-3));
 }
 
+TEST_CASE("BigInt half_sum and half_difference halve the sum and the difference", "[bigint]") {
+    const BigInt big = BigInt(1).shift_left(100);  // 2^100
+    for (const BigInt& a : {big + BigInt(3), -big - BigInt(1), BigInt(7), BigInt(-5)}) {
+        for (const BigInt& b : {big - BigInt(1), BigInt(1), -big + BigInt(3), BigInt(-9)}) {
+            REQUIRE(BigInt::half_sum(a, b) == (a + b).halve_exact());
+            REQUIRE(BigInt::half_difference(a, b) == (a - b).halve_exact());
+            REQUIRE(BigInt::half_sum(a * BigInt(2), b * BigInt(4)) == a + b * BigInt(2));
+            REQUIRE(BigInt::half_difference(a * BigInt(2), b * BigInt(4)) == a - b * BigInt(2));
+        }
+    }
+}
+
 TEST_CASE("BigInt shift_left matches multiplication by a power of two", "[bigint]") {
     REQUIRE(BigInt(3).shift_left(4) == BigInt(48));
 }
