@@ -150,8 +150,7 @@ public:
     // which is exactly where a width/height swap would corrupt the shape
     // rather than just silently transposing a square result.
     Matrix apply_qubit_permutation(std::span<const std::size_t> perm) const {
-        std::size_t q = perm.size();
-        ACN_ASSERT((std::size_t{1} << q) == rows_);
+        ACN_ASSERT((std::size_t{1} << perm.size()) == rows_);
         ACN_ASSERT(cols_ == 1 || cols_ == rows_);
         Matrix result(rows_, cols_);
         for (std::size_t a = 0; a < rows_; ++a) {
