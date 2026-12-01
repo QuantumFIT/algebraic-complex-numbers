@@ -502,14 +502,7 @@ public:
 
     /// Heuristic (rounded) double-precision approximation; not sound --
     /// use to_interval() for soundness-critical comparisons.
-    std::complex<double> to_complex() const {
-        const detail::RootEntry* roots = detail::root_table(n_);
-        std::complex<double> sum(0.0, 0.0);
-        for (u32 j = 0; j < n_; ++j)
-            sum += c_[j].to_double() * std::complex<double>(roots[j].cos.estimate, roots[j].sin.estimate);
-        double factor = std::pow(1.0 / std::numbers::sqrt2, static_cast<double>(k_));
-        return sum * factor;
-    }
+    std::complex<double> to_complex() const { return detail::approximate(coeff_span(), k_); }
 
     // The _into forms below are allocation-free for operands of one
     // precision n <= kInlineN. For add_into, sub_into and mul_into d is a

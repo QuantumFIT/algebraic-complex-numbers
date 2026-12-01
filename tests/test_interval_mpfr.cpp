@@ -1,4 +1,6 @@
-// C2 (#7), H6 (#13): to_interval() must enclose the exact value. A
+// C2 (#7), H6 (#13): to_interval() must enclose the exact value, and
+// (M7, #20) be tight, and to_complex() close to it, wherever the terms are
+// of moderate size, however wide the coefficients or large |k|. A
 // randomized check against an MPFR reference (only built when MPFR is
 // found).
 //
@@ -13,6 +15,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <complex>
 #include <cstddef>
 #include <random>
 #include <span>
@@ -98,6 +101,17 @@ struct Component {
     Mpfr value;
 };
 
+void divide_by_sqrt2_power(mpfr_ptr x, long long k) {
+    // 1/sqrt2^k = 2^-(k >> 1) / sqrt2^(k & 1)
+    mpfr_mul_2si(x, x, static_cast<long>(-(k >> 1)), MPFR_RNDN);
+    if ((k & 1) != 0) {
+        Mpfr root;
+        mpfr_set_ui(root.get(), 2, MPFR_RNDN);
+        mpfr_sqrt(root.get(), root.get(), MPFR_RNDN);
+        mpfr_div(x, x, root.get(), MPFR_RNDN);
+    }
+}
+
 void evaluate(Component& out, const std::vector<Mpz>& coeff, std::size_t n, long long k) {
     out.zero = true;
     for (const Mpz& c : coeff)
@@ -117,14 +131,7 @@ void evaluate(Component& out, const std::vector<Mpz>& coeff, std::size_t n, long
             mpfr_mul_z(term.get(), basis[m].get(), coeff[m].get(), MPFR_RNDN);
         mpfr_add(out.value.get(), out.value.get(), term.get(), MPFR_RNDN);
     }
-    // 1/sqrt2^k = 2^-(k >> 1) / sqrt2^(k & 1)
-    mpfr_mul_2si(out.value.get(), out.value.get(), static_cast<long>(-(k >> 1)), MPFR_RNDN);
-    if ((k & 1) != 0) {
-        Mpfr root;
-        mpfr_set_ui(root.get(), 2, MPFR_RNDN);
-        mpfr_sqrt(root.get(), root.get(), MPFR_RNDN);
-        mpfr_div(out.value.get(), out.value.get(), root.get(), MPFR_RNDN);
-    }
+    divide_by_sqrt2_power(out.value.get(), k);
 }
 
 bool encloses(const Interval<double>& iv, const Component& exact) {
@@ -135,6 +142,18 @@ bool encloses(const Interval<double>& iv, const Component& exact) {
     return mpfr_cmp_d(exact.value.get(), iv.lo) >= 0 && mpfr_cmp_d(exact.value.get(), iv.hi) <= 0;
 }
 
+// Where the terms are of moderate size, size = sum_j |c_j| / sqrt2^k, the
+// interval is at most 2^-36 * size wide and to_complex's component is
+// within as much of the exact value: the error is a few ulps per term, so
+// cancellation between terms is allowed for.
+bool tight(const Interval<double>& iv, double approx, const Component& exact, const Mpfr& size) {
+    if (mpfr_zero_p(size.get()) || mpfr_get_exp(size.get()) < -900 || mpfr_get_exp(size.get()) > 900)
+        return true;
+    const double tolerance = std::ldexp(mpfr_get_d(size.get(), MPFR_RNDN), -36);
+    const double value = mpfr_get_d(exact.value.get(), MPFR_RNDN);
+    return iv.hi - iv.lo <= tolerance && std::isfinite(approx) && std::abs(approx - value) <= tolerance;
+}
+
 std::string describe(std::span<const std::string> coeffs, long long k) {
     std::string text = "(";
     for (std::size_t j = 0; j < coeffs.size(); ++j)
@@ -142,9 +161,10 @@ std::string describe(std::span<const std::string> coeffs, long long k) {
     return text + ")/sqrt2^" + std::to_string(k);
 }
 
-// Checks to_interval(x) against the reference value of x's own (c, k).
+// Checks to_interval(x) and x.to_complex() against the reference value of
+// x's own (c, k).
 template <class AcnT>
-void check_encloses(const AcnT& x) {
+void check_against_mpfr(const AcnT& x) {
     auto c = x.coeffs();
     const std::size_t n = c.size();
     const long long k = x.scale_exp();
@@ -170,12 +190,24 @@ void check_encloses(const AcnT& x) {
     Component im;
     evaluate(re, a, n, k);
     evaluate(im, b, n, k);
+    Mpz abs_sum;
+    for (const Mpz& v : c_mpz)
+        if (mpz_sgn(v.get()) < 0)
+            mpz_sub(abs_sum.get(), abs_sum.get(), v.get());
+        else
+            mpz_add(abs_sum.get(), abs_sum.get(), v.get());
+    Mpfr size;
+    mpfr_set_z(size.get(), abs_sum.get(), MPFR_RNDN);
+    divide_by_sqrt2_power(size.get(), k);
 
     const acn::ComplexInterval iv = acn::to_interval(x);
+    const std::complex<double> approx = x.to_complex();
     INFO("value " << describe(text, k) << "  re=[" << iv.re.lo << ", " << iv.re.hi << "] im=[" << iv.im.lo << ", "
-                  << iv.im.hi << "]");
+                  << iv.im.hi << "]  to_complex=" << approx);
     REQUIRE(encloses(iv.re, re));
     REQUIRE(encloses(iv.im, im));
+    REQUIRE(tight(iv.re, approx.real(), re, size));
+    REQUIRE(tight(iv.im, approx.imag(), im, size));
 }
 
 std::mt19937_64& rng() {
@@ -223,7 +255,7 @@ void fuzz_checked(int trials) {
         std::array<i64, N> coeffs{};
         for (std::size_t j = 0; j < N; ++j)
             coeffs[j] = c[j];
-        check_encloses(Acn<N, CheckedI64>::from_ints(coeffs, static_cast<acn::ScaleExp>(random_k())));
+        check_against_mpfr(Acn<N, CheckedI64>::from_ints(coeffs, static_cast<acn::ScaleExp>(random_k())));
     }
 }
 
@@ -243,7 +275,7 @@ TEST_CASE("to_interval encloses the MPFR value of random AcnDyn<CheckedI64>", "[
         for (int t = 0; t < 60; ++t) {
             const i64 bound = uniform(0, 1) ? 1000 : (i64(1) << 61);
             auto c = random_coeffs<i64>(n, [&] { return uniform(-bound, bound); });
-            check_encloses(AcnDyn<CheckedI64>::from_ints(n, std::span<const i64>(c), static_cast<acn::ScaleExp>(random_k())));
+            check_against_mpfr(AcnDyn<CheckedI64>::from_ints(n, std::span<const i64>(c), static_cast<acn::ScaleExp>(random_k())));
         }
 }
 
@@ -277,7 +309,7 @@ template <std::size_t N>
 void fuzz_big(int trials) {
     for (int t = 0; t < trials; ++t) {
         auto c = random_coeffs<BigInt>(N, random_big);
-        check_encloses(Acn<N, BigInt>::from_coeffs(std::span<const BigInt>(c), static_cast<acn::ScaleExp>(random_big_k())));
+        check_against_mpfr(Acn<N, BigInt>::from_coeffs(std::span<const BigInt>(c), static_cast<acn::ScaleExp>(random_big_k())));
     }
 }
 
@@ -291,7 +323,7 @@ TEST_CASE("to_interval encloses the MPFR value of random Acn<N, BigInt> with hug
     fuzz_big<16>(60);
     for (int t = 0; t < 30; ++t) {
         auto c = random_coeffs<BigInt>(32, random_big);
-        check_encloses(AcnDyn<BigInt>::from_coeffs(32, std::span<const BigInt>(c), static_cast<acn::ScaleExp>(random_big_k())));
+        check_against_mpfr(AcnDyn<BigInt>::from_coeffs(32, std::span<const BigInt>(c), static_cast<acn::ScaleExp>(random_big_k())));
     }
 }
 

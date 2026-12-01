@@ -4,6 +4,8 @@
 // Built twice: with the default 32-bit ScaleExp and with ACN_SCALE_EXP_64.
 
 #include <array>
+#include <cmath>
+#include <complex>
 #include <limits>
 #include <stdexcept>
 
@@ -181,4 +183,29 @@ TEST_CASE("to_interval encloses 1/sqrt2^k at the minimum k", "[scale_exp][interv
     const acn::ComplexInterval huge = acn::to_interval(unit_at(kMinK));
     REQUIRE(huge.re.hi == std::numeric_limits<double>::infinity());  // exact value > DBL_MAX
     REQUIRE(huge.re.lo > 1.0);
+}
+
+// M7 (#20): to_complex multiplied by pow(1/sqrt2, k), so at the minimum k
+// the imaginary part was 0 * inf = NaN. The scale is now applied last, as
+// a power of two and at most one multiply by 1/sqrt2.
+TEST_CASE("to_complex and to_interval saturate at the ends of ScaleExp", "[scale_exp][interval]") {
+    const double inf = std::numeric_limits<double>::infinity();
+    REQUIRE(unit_at(kMinK).to_complex() == std::complex<double>(inf, 0.0));
+    REQUIRE(dyn_unit_at(kMinK).to_complex() == std::complex<double>(inf, 0.0));
+    REQUIRE(unit_at(kMinK + 1).to_complex() == std::complex<double>(inf, 0.0));
+    REQUIRE(unit_at(kMaxK).to_complex() == std::complex<double>(0.0, 0.0));
+    REQUIRE(dyn_unit_at(kMaxK).to_complex() == std::complex<double>(0.0, 0.0));
+
+    const acn::ComplexInterval huge_odd = acn::to_interval(unit_at(kMinK + 1));
+    REQUIRE(huge_odd.re.hi == inf);
+    REQUIRE(huge_odd.re.lo > 1.0);
+    REQUIRE(huge_odd.im.contains(0.0));
+    REQUIRE_FALSE(std::isnan(huge_odd.im.lo));
+    REQUIRE_FALSE(std::isnan(huge_odd.im.hi));
+
+    // 1/sqrt2^max is positive but below every double.
+    const acn::ComplexInterval tiny = acn::to_interval(dyn_unit_at(kMaxK));
+    REQUIRE(tiny.re.lo == 0.0);
+    REQUIRE(tiny.re.hi > 0.0);
+    REQUIRE(tiny.im.contains(0.0));
 }

@@ -10,6 +10,7 @@
 // Requires ACN_WITH_GMP (the CMake option links GMP and defines this).
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <compare>
 #include <cstddef>
@@ -164,8 +165,15 @@ public:
     // Bit-length of the magnitude (mpz_sizeinbase's own convention: 1 for
     // zero, ignores sign otherwise). Used by echelon.hpp's coefficient-
     // growth regression test to check fraction-free elimination doesn't
-    // blow up exponentially; not needed by any exact-arithmetic path.
-    std::size_t bit_length() const { return mpz_sizeinbase(value_, 2); }
+    // blow up exponentially, and by to_complex()/to_interval() once per
+    // coefficient (approx.hpp), so it is computed inline from the top limb.
+    std::size_t bit_length() const {
+        const std::size_t limbs = mpz_size(value_);
+        if (limbs == 0)
+            return 1;
+        const mp_limb_t top = mpz_getlimbn(value_, static_cast<mp_size_t>(limbs - 1));
+        return (limbs - 1) * GMP_NUMB_BITS + static_cast<std::size_t>(std::bit_width(top));
+    }
 
     // General exact division (used by divide.hpp).
     std::optional<BigInt> divide_exact(const BigInt& divisor) const {
