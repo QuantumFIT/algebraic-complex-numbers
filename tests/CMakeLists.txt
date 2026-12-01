@@ -11,6 +11,7 @@ function(acn_add_test name)
     catch_discover_tests(${name})
 endfunction()
 
+acn_add_test(test_config)
 acn_add_test(test_int_backend)
 acn_add_test(test_ring)
 acn_add_test(test_canonical)
@@ -24,6 +25,16 @@ acn_add_test(test_matrix)
 acn_add_test(test_gates)
 acn_add_test(test_circuits)
 acn_add_test(test_echelon)
+
+# ACN_REQUIRE's no-exceptions path: prints the message and aborts. Plain
+# executable (no Catch2, which needs exceptions); see require_abort.cpp.
+add_executable(require_abort require_abort.cpp)
+target_link_libraries(require_abort PRIVATE acn::acn)
+target_compile_options(require_abort PRIVATE -fno-exceptions -Wall -Wextra -Wpedantic -Wshadow)
+add_test(NAME require_abort COMMAND require_abort)
+set_tests_properties(require_abort PROPERTIES
+    PASS_REGULAR_EXPRESSION "acn: ACN_REQUIRE abort path[\r\n]+caught SIGABRT"
+    FAIL_REGULAR_EXPRESSION "ACN_REQUIRE returned")
 
 if(ACN_WITH_GMP)
     acn_add_test(test_bigint)
