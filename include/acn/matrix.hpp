@@ -34,7 +34,9 @@ class Matrix {
 public:
     Matrix() = default;
 
-    Matrix(std::size_t rows, std::size_t cols) : data_(rows * cols, T::zero()), rows_(rows), cols_(cols) {}
+    /// rows x cols zero matrix; std::length_error if rows * cols overflows.
+    Matrix(std::size_t rows, std::size_t cols)
+        : data_(checked_product(rows, cols), T::zero()), rows_(rows), cols_(cols) {}
 
     /// n x n identity.
     static Matrix identity(std::size_t n) {
@@ -123,9 +125,9 @@ public:
         return result;
     }
 
-    /// Kronecker (tensor) product.
+    /// Kronecker (tensor) product; std::length_error if its shape overflows.
     Matrix kron(const Matrix& other) const {
-        Matrix result(rows_ * other.rows_, cols_ * other.cols_);
+        Matrix result(checked_product(rows_, other.rows_), checked_product(cols_, other.cols_));
         for (std::size_t i = 0; i < rows_; ++i)
             for (std::size_t j = 0; j < cols_; ++j)
                 for (std::size_t k = 0; k < other.rows_; ++k)
@@ -176,6 +178,15 @@ public:
     }
 
 private:
+    // a * b for a shape: a product that wrapped would allocate too few
+    // elements, which at() then indexes out of bounds.
+    static std::size_t checked_product(std::size_t a, std::size_t b) {
+        std::size_t product;
+        ACN_REQUIRE(!__builtin_mul_overflow(a, b, &product), std::length_error,
+                    "acn: matrix size overflows std::size_t");
+        return product;
+    }
+
     // apply_qubit_permutation's preconditions, checked in every build:
     // otherwise a repeated entry silently drops amplitudes, an entry >= q
     // reads a bit that is no qubit (a UB shift from 64 on), and a wrong

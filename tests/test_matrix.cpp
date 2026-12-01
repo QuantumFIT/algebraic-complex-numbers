@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -408,4 +409,29 @@ TEST_CASE("apply_qubit_permutation rejects anything but a permutation of the qub
     Mat scalar(1, 1);
     scalar.at(0, 0) = Acn4::imag();
     REQUIRE(scalar.apply_qubit_permutation(std::span<const std::size_t>()) == scalar);
+}
+
+// L10 (#36): rows * cols wrapped around, so Matrix(2^32, 2^32) held no
+// elements at all and at(5, 7) wrote out of bounds.
+TEST_CASE("Matrix shapes whose element count overflows size_t throw std::length_error", "[matrix]") {
+    // 2^32 on a 64-bit size_t; volatile keeps the shapes runtime values.
+    volatile std::size_t half = std::size_t{1} << (std::numeric_limits<std::size_t>::digits / 2);
+    const std::size_t max = std::numeric_limits<std::size_t>::max();
+    REQUIRE_THROWS_AS(Mat(half, half), std::length_error);
+    REQUIRE_THROWS_AS(Mat(half * 2, half / 2), std::length_error);  // exactly 2^64
+    REQUIRE_THROWS_AS(Mat(max, 2), std::length_error);
+    REQUIRE_THROWS_WITH(Mat(half, half), Catch::Contains("acn: matrix size overflows"));
+
+    // kron multiplies the dimensions; empty operands allocate nothing.
+    const std::size_t top_bit = std::size_t{1} << (std::numeric_limits<std::size_t>::digits - 1);
+    REQUIRE_THROWS_AS(Mat(2, 0).kron(Mat(top_bit, 0)), std::length_error);
+    REQUIRE_THROWS_AS(Mat(0, 2).kron(Mat(0, top_bit)), std::length_error);
+    // So does a product of a tall and a wide empty matrix.
+    REQUIRE_THROWS_AS(Mat(half, 0) * Mat(0, half), std::length_error);
+
+    // Shapes that fit are unchanged, empty ones included (kron's loops run
+    // over the left operand's rows, so that one stays short).
+    REQUIRE(Mat(half, 0).rows() == half);
+    REQUIRE(Mat(1, 0).kron(Mat(top_bit, 0)).rows() == top_bit);
+    REQUIRE(Mat(2, 3).kron(Mat(5, 7)).cols() == 21);
 }
