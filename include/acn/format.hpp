@@ -8,8 +8,10 @@
 //
 // Text form: "(c0, c1, ..., c_{n-1})/sqrt2^k", optionally followed by a
 // "  # ~a+bi" numeric-approximation comment that operator<< appends and
-// parse() ignores (it stops at the closing "^<k>", so the comment is not
-// part of the round-trip contract -- it's for humans reading logs).
+// parse() ignores (only whitespace and a '#' comment may follow k; the
+// comment is not part of the round-trip contract -- it's for humans reading
+// logs, in the stream's locale). The coefficients and k are plain ASCII
+// decimal whatever the stream's locale and flags.
 //
 // Binary form: varint(n), zigzag-varint(k), then per coefficient a
 // varint-prefixed decimal-ASCII string (reusing Int::to_string()/parse()
@@ -26,7 +28,6 @@
 // power of two of at most 2^30); any other is nullopt.
 
 #include <array>
-#include <cctype>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -218,12 +219,26 @@ struct ParsedFields {
     ScaleExp k = 0;
 };
 
-// Parses the "(c0, c1, ..., c_{n-1})/sqrt2^k" prefix of text; anything after
-// the exponent (e.g. an operator<<-appended comment) is ignored. More than
-// max_coeffs coefficients is nullopt, as soon as the next one starts.
+// ASCII whitespace; std::isspace depends on the C locale.
+constexpr bool is_space(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\v' || ch == '\f' || ch == '\r';
+}
+
+// Writes k in plain decimal. Through the stream, k would follow its locale
+// (a grouping numpunct writes 1235 as "1,235") and flags (std::hex,
+// std::showpos), which parse() cannot read back.
+inline void write_scale_exp(std::ostream& os, ScaleExp k) {
+    char digits[24];
+    const char* const end = std::to_chars(digits, digits + sizeof(digits), k).ptr;
+    os.write(digits, end - digits);
+}
+
+// Parses "(c0, c1, ..., c_{n-1})/sqrt2^k", which only whitespace and a '#'
+// comment (as operator<< appends) may follow. More than max_coeffs
+// coefficients is nullopt, as soon as the next one starts.
 inline std::optional<ParsedFields> parse_fields(std::string_view text, std::size_t max_coeffs) {
     std::size_t i = 0;
-    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])))
+    while (i < text.size() && is_space(text[i]))
         ++i;
     if (i >= text.size() || text[i] != '(')
         return std::nullopt;
@@ -260,14 +275,23 @@ inline std::optional<ParsedFields> parse_fields(std::string_view text, std::size
 
     // k is -?[0-9]+ within ScaleExp's range: from_chars reports anything
     // larger as out of range (it used to be truncated, so 2^32 parsed as 0).
-    if (std::from_chars(text.data() + i, text.data() + text.size(), result.k).ec != std::errc())
+    const auto [k_end, ec] = std::from_chars(text.data() + i, text.data() + text.size(), result.k);
+    if (ec != std::errc())
+        return std::nullopt;
+    // A grouped k such as "1,235" (which operator<< wrote under a grouping
+    // locale) must not parse as k = 1, so nothing else may follow.
+    i = static_cast<std::size_t>(k_end - text.data());
+    while (i < text.size() && is_space(text[i]))
+        ++i;
+    if (i < text.size() && text[i] != '#')
         return std::nullopt;
     return result;
 }
 
 }  // namespace format_detail
 
-/// Writes "(c0,...,c_{n-1})/sqrt2^k  # ~a+bi"; round-trips through parse().
+/// Writes "(c0,...,c_{n-1})/sqrt2^k  # ~a+bi"; round-trips through parse()
+/// whatever the stream's locale.
 template <std::size_t N, class Int>
 std::ostream& operator<<(std::ostream& os, const Acn<N, Int>& value) {
     os << '(';
@@ -277,13 +301,15 @@ std::ostream& operator<<(std::ostream& os, const Acn<N, Int>& value) {
             os << ", ";
         os << c[j].to_string();
     }
-    os << ")/sqrt2^" << value.scale_exp();
+    os << ")/sqrt2^";
+    format_detail::write_scale_exp(os, value.scale_exp());
     auto approx = value.to_complex();
     os << "  # ~" << approx.real() << (approx.imag() < 0.0 ? "" : "+") << approx.imag() << 'i';
     return os;
 }
 
-/// Writes "(c0,...,c_{n-1})/sqrt2^k  # ~a+bi"; round-trips through parse_dyn().
+/// Writes "(c0,...,c_{n-1})/sqrt2^k  # ~a+bi"; round-trips through
+/// parse_dyn() whatever the stream's locale.
 template <class Int>
 std::ostream& operator<<(std::ostream& os, const AcnDyn<Int>& value) {
     os << '(';
@@ -293,7 +319,8 @@ std::ostream& operator<<(std::ostream& os, const AcnDyn<Int>& value) {
             os << ", ";
         os << c[j].to_string();
     }
-    os << ")/sqrt2^" << value.scale_exp();
+    os << ")/sqrt2^";
+    format_detail::write_scale_exp(os, value.scale_exp());
     auto approx = value.to_complex();
     os << "  # ~" << approx.real() << (approx.imag() < 0.0 ? "" : "+") << approx.imag() << 'i';
     return os;

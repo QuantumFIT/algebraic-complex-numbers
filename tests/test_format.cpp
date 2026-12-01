@@ -1,8 +1,11 @@
 #include <cstdint>
+#include <ios>
 #include <limits>
+#include <locale>
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -23,6 +26,12 @@ Acn4 random_acn(std::mt19937_64& rng, i64 bound = 20) {
     std::array<i64, 4> coeffs{dist(rng), dist(rng), dist(rng), dist(rng)};
     return Acn4::from_ints(coeffs, 0);
 }
+
+// Groups thousands with ',' like en_US, without needing a system locale.
+struct GroupingPunct : std::numpunct<char> {
+    char do_thousands_sep() const override { return ','; }
+    std::string do_grouping() const override { return "\3"; }
+};
 
 }  // namespace
 
@@ -143,6 +152,51 @@ TEST_CASE("the decoders set the overflow flag only for a well-formed encoding", 
     REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(bytes).has_value());
     REQUIRE(CheckedI64::overflow_seen());
     CheckedI64::clear_overflow();
+}
+
+// M8 (#21): operator<< wrote k through the stream, so a locale that groups
+// digits printed k = 1235 as "1,235", and parse read that as k = 1: a
+// silently different value. std::hex or std::showpos broke it too.
+TEST_CASE("the text form does not depend on the stream's locale or flags", "[format]") {
+    const Acn4 x = Acn4::from_ints({1, 0, 0, 0}, 1235);
+    const auto y = AcnDyn<CheckedI64>::from_ints(4, std::array<i64, 4>{-1234567, 0, 2, 0}, -98765);
+    auto lines = [](const std::ostringstream& out) {
+        const std::string text = out.str();
+        const std::size_t newline = text.find('\n');
+        return std::pair{text.substr(0, newline), text.substr(newline + 1)};
+    };
+    auto value_part = [](const std::string& line) { return line.substr(0, line.find("  #")); };
+
+    std::ostringstream plain, grouped, flagged;
+    plain << x << '\n' << y;
+    grouped.imbue(std::locale(std::locale::classic(), new GroupingPunct));
+    grouped << x << '\n' << y;
+    flagged << std::hex << std::showpos << std::uppercase << x << '\n' << y;
+    const auto [plain_x, plain_y] = lines(plain);
+    REQUIRE(value_part(plain_x) == "(1, 0, 0, 0)/sqrt2^1235");
+    REQUIRE(value_part(plain_y) == "(-1234567, 0, 2, 0)/sqrt2^-98765");
+    for (const std::ostringstream* out : {&grouped, &flagged}) {
+        const auto [text_x, text_y] = lines(*out);
+        INFO(text_x << '\n' << text_y);
+        REQUIRE(value_part(text_x) == value_part(plain_x));
+        REQUIRE(value_part(text_y) == value_part(plain_y));
+        REQUIRE(*acn::parse<4, CheckedI64>(text_x) == x);
+        REQUIRE(*acn::parse_dyn<CheckedI64>(text_y) == y);
+    }
+
+    // What the grouping stream wrote before: rejected, not read as k = 1.
+    REQUIRE_FALSE(acn::parse<4, CheckedI64>("(1, 0, 0, 0)/sqrt2^1,235  # ~1.3001e-186+0i").has_value());
+    const std::string prefix = "(1, 0, 0, 0)/sqrt2^";
+    for (const char* rest : {"1 235", "1.235", "1'235", "-1,235", "5 junk", "5x", "5)", "5,", "5/", "+5"}) {
+        INFO("k text: " << rest);
+        REQUIRE_FALSE(acn::parse<4, CheckedI64>(prefix + rest).has_value());
+        REQUIRE_FALSE(acn::parse_dyn<CheckedI64>(prefix + rest).has_value());
+    }
+    for (const char* rest : {"5", "5  # ~1+0i", "5#", "5\n", "5 \t\r\n", "5 \t # a # b"}) {
+        const std::string text = prefix + rest;
+        INFO("text: " << text);
+        REQUIRE(*acn::parse<4, CheckedI64>(text) == Acn4::from_ints({1, 0, 0, 0}, 5));
+    }
 }
 
 TEST_CASE("operator<< then parse_dyn round-trips for AcnDyn<CheckedI64>", "[format][dynamic]") {
