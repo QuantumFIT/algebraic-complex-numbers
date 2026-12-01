@@ -32,6 +32,9 @@ acn_add_test(test_gates)
 acn_add_test(test_circuits)
 acn_add_test(test_echelon)
 acn_add_test(test_scale_exp)
+# Replaces the global operator new to count allocations and inject
+# std::bad_alloc, so it is its own executable.
+acn_add_test(test_alloc)
 
 # The same scale-exponent tests with a 64-bit ScaleExp. A separate
 # executable: ACN_SCALE_EXP_64 changes every type, so it must not be mixed
