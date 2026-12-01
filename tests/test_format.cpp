@@ -83,6 +83,68 @@ TEST_CASE("parse/deserialize reject an out-of-range Checked<i64> coefficient and
     REQUIRE_FALSE(CheckedI64::overflow_seen());  // malformed is not an overflow
 }
 
+// H4 (#11): k went through static_cast<ScaleExp>, so 1/sqrt2^(2^32)
+// decoded as exactly 1, and read_varint dropped the bits of a 10th byte, so
+// an n of 4 + 2^64 decoded as 4.
+TEST_CASE("the decoders reject a k outside ScaleExp and varints beyond 64 bits", "[format][overflow]") {
+    STATIC_REQUIRE(sizeof(acn::ScaleExp) == 4);  // see test_scale_exp for both widths
+    REQUIRE_FALSE(acn::parse<4, CheckedI64>("(1, 0, 0, 0)/sqrt2^4294967296").has_value());
+    REQUIRE_FALSE(acn::parse_dyn<CheckedI64>("(1, 0, 0, 0)/sqrt2^4294967296").has_value());
+    REQUIRE_FALSE(acn::parse<4, CheckedI64>("(1, 0, 0, 0)/sqrt2^-2147483649").has_value());
+    const std::vector<std::uint8_t> k_2_32{4, 0x80, 0x80, 0x80, 0x80, 0x20, 1, '1', 1, '0', 1, '0', 1, '0'};
+    REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(k_2_32).has_value());
+    REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(k_2_32).has_value());
+
+    const std::vector<std::uint8_t> one{4, 0, 1, '1', 1, '0', 1, '0', 1, '0'};
+    REQUIRE(*acn::deserialize<4, CheckedI64>(one) == Acn4::one());
+    // Each varint of `one` written in 10 bytes: fine while the 10th byte is
+    // 0 or 1, rejected when it carries bits above 2^64 (0x7e and 0x02 were
+    // dropped, leaving n = 4, k = 0 and a first length of 1).
+    const std::vector<std::uint8_t> padding(8, 0x80);
+    auto spread = [&](std::size_t index, std::uint8_t first, std::uint8_t last) {
+        std::vector<std::uint8_t> bytes(one.begin(), one.begin() + static_cast<std::ptrdiff_t>(index));
+        bytes.push_back(first);
+        bytes.insert(bytes.end(), padding.begin(), padding.end());
+        bytes.push_back(last);
+        bytes.insert(bytes.end(), one.begin() + static_cast<std::ptrdiff_t>(index) + 1, one.end());
+        return bytes;
+    };
+    REQUIRE(*acn::deserialize<4, CheckedI64>(spread(0, 0x84, 0x00)) == Acn4::one());
+    REQUIRE(*acn::deserialize_dyn<CheckedI64>(spread(1, 0x80, 0x00)) == AcnDyn<CheckedI64>::one(4));
+    REQUIRE(*acn::deserialize<4, CheckedI64>(spread(2, 0x81, 0x00)) == Acn4::one());
+    for (std::uint8_t last : {0x02, 0x7e, 0x7f, 0x80, 0xff}) {
+        INFO("10th byte " << int(last));
+        REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(spread(0, 0x84, last)).has_value());  // n
+        REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(spread(0, 0x84, last)).has_value());
+        REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(spread(1, 0x80, last)).has_value());  // k
+        REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(spread(2, 0x81, last)).has_value());  // first length
+    }
+}
+
+// H4 (#11): a coefficient was parsed as soon as it was read, so a malformed
+// encoding that also held a number beyond i64 set the overflow flag, telling
+// the driver to retry with BigInt, which then fails as well.
+TEST_CASE("the decoders set the overflow flag only for a well-formed encoding", "[format][overflow]") {
+    CheckedI64::clear_overflow();
+    REQUIRE_FALSE(acn::parse<4, CheckedI64>("(18446744073709551617, x, 0, 0)/sqrt2^0").has_value());
+    REQUIRE_FALSE(acn::parse_dyn<CheckedI64>("(18446744073709551617, 0, 0, 0 )/sqrt2^0").has_value());
+    REQUIRE_FALSE(acn::parse<4, CheckedI64>("(18446744073709551617, 0, 0, 0)/sqrt2^4294967296").has_value());
+
+    std::vector<std::uint8_t> bytes{4, 0};
+    for (std::string digits : {"18446744073709551617", "x", "0", "0"}) {
+        bytes.push_back(static_cast<std::uint8_t>(digits.size()));
+        bytes.insert(bytes.end(), digits.begin(), digits.end());
+    }
+    REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(bytes).has_value());
+    REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(bytes).has_value());
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+
+    bytes[2 + 1 + 20 + 1] = '0';  // the second coefficient: "x" -> "0"
+    REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(bytes).has_value());
+    REQUIRE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
+}
+
 TEST_CASE("operator<< then parse_dyn round-trips for AcnDyn<CheckedI64>", "[format][dynamic]") {
     std::mt19937_64 rng(12);
     std::uniform_int_distribution<i64> dist(-20, 20);
