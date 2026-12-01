@@ -129,6 +129,21 @@ public:
         return Checked(static_cast<Word>(word_ >> (amount < bit_width ? amount : bit_width - 1)));
     }
 
+    // (a + b) / 2 and (a - b) / 2 for a and b of equal parity (canonicalize's
+    // 1/sqrt(2) step). The results always fit in Word but a + b and a - b
+    // may not, so those are never formed: >> is floor division by 2, and
+    // with a = 2h + p, b = 2l + p (p the shared low bit) the results are
+    // h + l + p and h - l. Never flags overflow.
+    static Checked half_sum(Checked a, Checked b) {
+        ACN_ASSERT(((a.word_ ^ b.word_) & 1) == 0);
+        return Checked(static_cast<Word>((a.word_ >> 1) + (b.word_ >> 1) + (a.word_ & 1)));
+    }
+
+    static Checked half_difference(Checked a, Checked b) {
+        ACN_ASSERT(((a.word_ ^ b.word_) & 1) == 0);
+        return Checked(static_cast<Word>((a.word_ >> 1) - (b.word_ >> 1)));
+    }
+
     // Multiplication by 2^amount, amount >= 0, flagging overflow like *.
     // Total: any amount is accepted (a nonzero value shifted by bit_width or
     // more overflows and wraps to 0).

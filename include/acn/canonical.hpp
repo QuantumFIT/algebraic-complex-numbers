@@ -6,9 +6,9 @@
 // at zero; k may go negative.
 
 #include <span>
+#include <utility>
 
 #include "acn/config.hpp"
-#include "acn/ring.hpp"
 #include "acn/scale_exp.hpp"
 #include "acn/stats.hpp"
 #include "acn/types.hpp"
@@ -31,15 +31,58 @@ bool all_even(std::span<const Int> c) {
     return true;
 }
 
+/// True iff sqrt(2) divides u = sum(c[j] * omega^j); requires c.size() >= 4.
+// sqrt(2) | u iff sqrt(2) * u is all even, and in blocks B0..B3 of n/4
+// coefficients sqrt(2) * u is (B1 - B3, B0 + B2, B1 + B3, B2 - B0) (see
+// divide_by_sqrt2). So this is a parity test, with no arithmetic that
+// could overflow: c[j] and c[j + n/2] are both even or both odd for every
+// j < n/2.
+template <class Int>
+bool sqrt2_divides(std::span<const Int> c) {
+    const std::size_t half = c.size() / 2;
+    for (std::size_t j = 0; j < half; ++j)
+        if (c[j].is_even() != c[j + half].is_even())
+            return false;
+    return true;
+}
+
+/// Replaces u = sum(c[j] * omega^j) by u / sqrt(2) in place; requires
+/// c.size() >= 4 and sqrt2_divides(c).
+// u / sqrt(2) = sqrt(2) * u / 2 with sqrt(2) = omega^(n/4) - omega^(3n/4):
+// in blocks of n/4 coefficients, (B0, B1, B2, B3) becomes
+// ((B1 - B3)/2, (B0 + B2)/2, (B1 + B3)/2, (B2 - B0)/2), a butterfly on the
+// equal-parity pairs (B0, B2) and (B1, B3). Each result is half the sum or
+// difference of two coefficients, so it fits wherever they do, and
+// Int::half_sum/half_difference never form the full sum: a fixed-width
+// Int cannot overflow here.
+template <class Int>
+void divide_by_sqrt2(std::span<Int> c) {
+    const std::size_t q = c.size() / 4;
+    for (std::size_t i = 0; i < q; ++i) {
+        Int r0 = Int::half_difference(c[i + q], c[i + 3 * q]);
+        Int r1 = Int::half_sum(c[i], c[i + 2 * q]);
+        Int r2 = Int::half_sum(c[i + q], c[i + 3 * q]);
+        Int r3 = Int::half_difference(c[i + 2 * q], c[i]);
+        c[i] = std::move(r0);
+        c[i + q] = std::move(r1);
+        c[i + 2 * q] = std::move(r2);
+        c[i + 3 * q] = std::move(r3);
+    }
+}
+
 /// Reduces (c, k) to the unique canonical form in place. scratch must
 /// have size 2*c.size() and must not alias c.
 // canonicalize(c, k): in place. `scratch` must have size 2 * c.size() and
-// must not alias c.
+// must not alias c. It is no longer used (the sqrt(2) step works in place)
+// but stays in the signature, so callers are unchanged. Never flags a
+// Checked overflow: the even reduction only shifts right, and the sqrt(2)
+// step is a parity test and divide_by_sqrt2.
 template <class Int>
 void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
     const std::size_t n = c.size();
     ACN_ASSERT(scratch.size() == 2 * n);
     ACN_ASSERT(scratch.data() != c.data());
+    (void)scratch;
     ACN_STAT_INC(canonicalize_calls);
 
     if (all_zero<Int>(c)) {
@@ -69,32 +112,30 @@ void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
     if (n < 4)
         return;  // no omega^(n/4); the bulk-even path above is all there is.
 
-    std::span<Int> candidate = scratch.subspan(0, n);
-    std::span<Int> sqrt2_scratch = scratch.subspan(n, n);
-
-    // Check if there exists a hidden common 1/sqrt(2) factor.
-    ring::mul_by_sqrt2<Int>(candidate, std::span<const Int>(c), sqrt2_scratch);
-    if (all_even<Int>(candidate)) {
-        const ScaleExp reduced_k = detail::scale_exp_sub(k, 1);
-        for (std::size_t j = 0; j < n; ++j)
-            c[j] = candidate[j].halve_exact();
-        k = reduced_k;
-        ACN_STAT_INC(canonicalize_iterations);
-    }
+    // A hidden common 1/sqrt(2) factor. There is at most one: some
+    // coefficient is odd now, so 2 = sqrt(2)^2 does not divide u.
+    if (!sqrt2_divides<Int>(std::span<const Int>(c)))
+        return;
+    const ScaleExp reduced_k = detail::scale_exp_sub(k, 1);
+    divide_by_sqrt2<Int>(c);
+    k = reduced_k;
+    // The step multiplies by sqrt(2) and halves; the parity test that
+    // rejects the other cases multiplies nothing.
+    ACN_STAT_INC(mul_by_sqrt2_calls);
+    ACN_STAT_INC(canonicalize_iterations);
 }
 
 /// True iff (c, k) is already in canonical form.
+// scratch is unused, as in canonicalize.
 template <class Int>
 bool is_canonical(std::span<const Int> c, ScaleExp k, std::span<Int> scratch) {
+    (void)scratch;
     const std::size_t n = c.size();
     if (all_zero<Int>(c))
         return k == 0;
     if (n < 4)
         return !all_even<Int>(c);
-    std::span<Int> candidate = scratch.subspan(0, n);
-    std::span<Int> sqrt2_scratch = scratch.subspan(n, n);
-    ring::mul_by_sqrt2<Int>(candidate, c, sqrt2_scratch);
-    return !all_even<Int>(candidate);
+    return !sqrt2_divides<Int>(c);
 }
 
 }  // namespace acn
