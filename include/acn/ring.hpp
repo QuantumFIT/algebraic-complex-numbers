@@ -171,4 +171,50 @@ void norm2(std::span<Int> out, std::span<const Int> a, std::span<Int> scratch) {
     mul<Int>(out, a, std::span<const Int>(scratch));
 }
 
+/// The field norm N(a), a rational integer, nonzero iff a is. cofactor
+/// receives the product of a's other conjugates: a * cofactor == N(a).
+// For n a power of two, the Galois group of Q(omega) over Q is exactly
+// the odd residues j mod 2n (n of them), and N(a) is the product of all
+// sigma_j(a): a = sigma_1(a) times the cofactor, the product over j = 3,
+// 5, ..., 2n-1. N(a) is coefficient 0 of a * cofactor; the others are
+// zero. image and product are scratch; all spans have size n, and none
+// may alias another. O(n) ring multiplications, so O(n^3): not for the
+// innermost loop. Shared by divide.hpp and is_unit().
+template <class Int>
+Int field_norm(std::span<const Int> a, std::span<Int> cofactor, std::span<Int> image, std::span<Int> product) {
+    const std::size_t n = a.size();
+    ACN_ASSERT(cofactor.size() == n && image.size() == n && product.size() == n);
+    for (auto& value : cofactor)
+        value = Int{};
+    cofactor[0] = Int(1);  // multiplicative identity: the empty product
+    const long long two_n = 2 * static_cast<long long>(n);
+    for (long long j = 3; j < two_n; j += 2) {
+        apply_automorphism<Int>(image, a, j);
+        mul<Int>(product, std::span<const Int>(cofactor), std::span<const Int>(image));
+        for (std::size_t t = 0; t < n; ++t)
+            cofactor[t] = product[t];
+    }
+    mul<Int>(product, a, std::span<const Int>(cofactor));
+    // The field norm always lands in Z; a nonzero non-c_0 coefficient here
+    // would mean a bug in this file (or n not a power of two), not a user
+    // error. A Checked overflow does not trip it: wrapped arithmetic is
+    // exact modulo 2^bits, and the true coefficients are zero.
+    for (std::size_t t = 1; t < n; ++t)
+        ACN_ASSERT(product[t].is_zero());
+    return product[0];
+}
+
+/// True iff norm is +-2^e: the field norm of a unit.
+// Values have powers of sqrt(2) as denominators and nothing else, so 2 is
+// the only prime they invert: a nonzero value is a unit iff the norm of
+// its numerator has no odd prime factor.
+template <class Int>
+bool is_unit_norm(Int norm) {
+    if (norm.is_zero())
+        return false;
+    while (norm.is_even())
+        norm = norm.halve_exact();
+    return norm == Int(1) || norm == Int(-1);
+}
+
 }  // namespace acn::ring

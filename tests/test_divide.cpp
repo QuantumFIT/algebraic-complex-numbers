@@ -1,4 +1,6 @@
 #include <random>
+#include <stdexcept>
+#include <vector>
 
 #include <catch2/catch.hpp>
 
@@ -11,7 +13,9 @@ using acn::divide_by_unit;
 using acn::divide_exact;
 using acn::i64;
 
+using Acn2 = Acn<2, CheckedI64>;
 using Acn4 = Acn<4, CheckedI64>;
+using Dyn = AcnDyn<CheckedI64>;
 
 namespace {
 
@@ -121,4 +125,222 @@ TEST_CASE("divide_exact matches Acn<N> and AcnDyn identically", "[divide][dynami
                 REQUIRE(q_static->coeffs()[j].value() == q_dyn->coeffs()[j].value());
         }
     }
+}
+
+// The units of the ring (#28) are the values whose numerator has field
+// norm +-2^e, not only the monomials +-omega^j * sqrt(2)^m (mwe/L2_is_unit).
+TEST_CASE("is_unit is true for every unit, not only for +-omega^j * sqrt(2)^m", "[divide][unit]") {
+    CheckedI64::clear_overflow();
+    const Acn4 one = Acn4::one();
+    const Acn4 sqrt2 = Acn4::sqrt2();
+    const Acn4 silver = one + sqrt2;  // 1 + sqrt(2)
+    REQUIRE(silver * (sqrt2 - one) == one);
+    REQUIRE(silver.is_unit());
+    REQUIRE((sqrt2 - one).is_unit());
+    REQUIRE(Acn4::from_ints({1, 1, 1, 0}, 0).is_unit());  // 1 + omega + omega^2
+    REQUIRE(Acn4::from_ints({1, -1, 0, 0}, 3).is_unit());  // (1 - omega) / sqrt(2)^3: norm 2
+    REQUIRE(Acn2::from_ints({1, 1}, 0).is_unit());          // 1 + i at N = 2: norm 2
+    REQUIRE(Acn<8, CheckedI64>::from_ints({1, 0, 0, 1, 0, 0, 0, 0}, 0).is_unit());  // 1 + omega^3
+    REQUIRE(Dyn::from_ints(4, std::vector<i64>{1, 1, 1, 0}, 0).is_unit());
+    REQUIRE((Dyn::one(4) + Dyn::sqrt2(4)).is_unit());
+
+    // Not units: each norm has an odd prime factor.
+    REQUIRE_FALSE(Acn4::zero().is_unit());
+    REQUIRE_FALSE((one + one + one).is_unit());                // norm 3^4
+    REQUIRE_FALSE(Acn4::from_ints({1, 2, 0, 0}, 0).is_unit());  // 1 + 2 omega: norm 17
+    REQUIRE_FALSE((one + sqrt2 + sqrt2).is_unit());            // 1 + 2 sqrt(2): norm 7^2
+    REQUIRE_FALSE(Acn2::from_ints({2, 1}, 0).is_unit());        // 2 + i: norm 5
+    REQUIRE_FALSE(Dyn::zero(4).is_unit());
+    REQUIRE_FALSE(Dyn::from_ints(4, std::vector<i64>{1, 2, 0, 0}, 0).is_unit());
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
+TEST_CASE("is_monomial_unit is true exactly for +-omega^j * sqrt(2)^m", "[divide][unit]") {
+    REQUIRE(Acn4::omega(3).scale(-5).is_monomial_unit());
+    REQUIRE((-Acn4::sqrt2()).is_monomial_unit());
+    REQUIRE((Acn4::one() + Acn4::imag()).is_monomial_unit());  // sqrt(2) * omega
+    REQUIRE_FALSE((Acn4::one() + Acn4::sqrt2()).is_monomial_unit());
+    REQUIRE_FALSE((Acn4::one() + Acn4::one() + Acn4::one()).is_monomial_unit());
+    REQUIRE_FALSE(Acn4::zero().is_monomial_unit());
+    REQUIRE(Dyn::omega(4, 5).scale(2).is_monomial_unit());
+    REQUIRE_FALSE((Dyn::one(4) + Dyn::sqrt2(4)).is_monomial_unit());
+}
+
+TEST_CASE("divide_by_unit divides exactly by a unit that is not a monomial", "[divide][unit]") {
+    CheckedI64::clear_overflow();
+    // mwe/L2_is_unit: divide_by_unit(1, 1 + sqrt(2)) returned 1.
+    const Acn4 one = Acn4::one();
+    const Acn4 sqrt2 = Acn4::sqrt2();
+    REQUIRE(divide_by_unit(one, one + sqrt2) == sqrt2 - one);
+
+    const Acn4 cyclotomic = Acn4::from_ints({1, 1, 1, 0}, 0);  // 1 + omega + omega^2
+    const Acn4 a = Acn4::from_ints({3, -1, 4, 1}, 5);
+    const Acn4 quotient = divide_by_unit(a, cyclotomic);
+    REQUIRE(quotient * cyclotomic == a);
+    REQUIRE(divide_exact(a, cyclotomic) == quotient);
+
+    // 1 / (1 + i) == (1 - i) / 2 at N = 2.
+    REQUIRE(divide_by_unit(Acn2::one(), Acn2::from_ints({1, 1}, 0)) == Acn2::from_ints({1, -1}, 2));
+
+    const Dyn dyn_one = Dyn::one(4);
+    REQUIRE(divide_by_unit(dyn_one, dyn_one + Dyn::sqrt2(4)) == Dyn::sqrt2(4) - dyn_one);
+
+    // AcnDyn operands of different precisions are divided at the larger
+    // one (#9), also through the norm: 1 + sqrt(2) at n = 4 and 1 + i at
+    // n = 2 divide an n = 8 value.
+    const Dyn x8 = Dyn::from_ints(8, std::vector<i64>{1, 2, 3, 4, 5, 6, 7, 8}, 3);
+    for (const Dyn& unit : {dyn_one + Dyn::sqrt2(4), Dyn::from_ints(2, std::vector<i64>{1, 1}, 0)}) {
+        REQUIRE(unit.is_unit());
+        const Dyn q = divide_by_unit(x8, unit);
+        REQUIRE(q.precision() == 8);
+        REQUIRE(q * unit == x8);
+        REQUIRE(divide_exact(x8, unit) == q);
+        REQUIRE(divide_by_unit(x8.widen(16), unit) == q);
+    }
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
+TEST_CASE("divide_by_unit raises std::invalid_argument when the divisor is not a unit", "[divide][unit]") {
+    CheckedI64::clear_overflow();
+    const Acn4 a = Acn4::from_ints({3, 1, 4, 1}, 0);
+    const Acn4 three = Acn4::one() + Acn4::one() + Acn4::one();
+    REQUIRE_THROWS_AS(divide_by_unit(a, Acn4::zero()), std::invalid_argument);
+    REQUIRE_THROWS_AS(divide_by_unit(a, three), std::invalid_argument);
+    REQUIRE_THROWS_AS(divide_by_unit(a * three, three), std::invalid_argument);  // even if it divides
+    REQUIRE_THROWS_AS(divide_by_unit(a, Acn4::from_ints({1, 2, 0, 0}, 0)), std::invalid_argument);
+    REQUIRE_THROWS_AS(divide_by_unit(Acn2::one(), Acn2::from_ints({2, 1}, 0)), std::invalid_argument);
+
+    const Dyn dyn_a = Dyn::from_ints(4, std::vector<i64>{3, 1, 4, 1}, 0);
+    REQUIRE_THROWS_AS(divide_by_unit(dyn_a, Dyn::zero(4)), std::invalid_argument);
+    REQUIRE_THROWS_AS(divide_by_unit(dyn_a, Dyn::from_ints(4, std::vector<i64>{3, 0, 0, 0}, 0)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(divide_by_unit(dyn_a, Dyn::from_ints(4, std::vector<i64>{1, 2, 0, 0}, 0)),
+                      std::invalid_argument);
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
+TEST_CASE("divide_by_unit leaves a non-unit divisor to the overflow flag once it is set", "[divide][unit]") {
+    // After an overflow the divisor itself may be wrong, and the caller has
+    // to redo the computation with a wider Int, where a non-unit raises.
+    const Acn4 three = Acn4::one() + Acn4::one() + Acn4::one();
+    CheckedI64::clear_overflow();
+    CheckedI64::mark_overflow();
+    REQUIRE_NOTHROW(divide_by_unit(Acn4::one(), three));
+    REQUIRE_NOTHROW(divide_by_unit(Acn4::one(), Acn4::from_ints({1, 2, 0, 0}, 0)));
+    REQUIRE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
+    REQUIRE_THROWS_AS(divide_by_unit(Acn4::one(), three), std::invalid_argument);
+}
+
+namespace {
+
+// A unit with its inverse, both built by multiplication only, so they are
+// an oracle for is_unit, divide_by_unit and divide_exact, which all go
+// through the field norm.
+template <class A>
+struct UnitAndInverse {
+    A unit;
+    A inverse;
+};
+
+template <class A>
+A omega_sum(long long count, long long step) {
+    A sum = A::zero();
+    for (long long i = 0; i < count; ++i)
+        sum = sum + A::omega(i * step);
+    return sum;
+}
+
+template <std::size_t N, class Int>
+std::vector<UnitAndInverse<Acn<N, Int>>> basic_units() {
+    using A = Acn<N, Int>;
+    constexpr long long two_n = 2 * static_cast<long long>(N);
+    std::vector<UnitAndInverse<A>> units = {
+        {A::omega(1), A::omega(-1)},
+        {-A::omega(3), -A::omega(-3)},
+        {A::one().scale(2), A::one().scale(-2)},  // 2
+        // (1 - omega) * (1 + omega + ... + omega^(N-1)) == 1 - omega^N == 2
+        {A::one() - A::omega(1), omega_sum<A>(static_cast<long long>(N), 1).scale(-2)},
+    };
+    // Cyclotomic units (1 - omega^a) / (1 - omega) = 1 + omega + ... +
+    // omega^(a-1), a odd. With a * b == 1 (mod 2N) the inverse is
+    // (1 - omega^(ab)) / (1 - omega^a) = 1 + omega^a + ... + omega^(a(b-1)).
+    for (long long a = 3; a < two_n; a += 2) {
+        long long b = 1;
+        while ((a * b) % two_n != 1)
+            b += 2;
+        units.push_back({omega_sum<A>(a, 1), omega_sum<A>(b, a)});
+    }
+    if constexpr (N >= 4) {
+        units.push_back({A::sqrt2(), A::inv_sqrt2()});
+        units.push_back({A::one() + A::sqrt2(), A::sqrt2() - A::one()});
+    }
+    return units;
+}
+
+// Random products of the basic units: each is a unit, divides exactly, and
+// times 3 or 1 + 2 omega (norm 3^N, 2^N + 1) is not a unit any more.
+template <std::size_t N, class Int>
+void check_unit_products(std::mt19937_64& rng, int trials, int max_factors) {
+    using A = Acn<N, Int>;
+    using D = AcnDyn<Int>;
+    const auto units = basic_units<N, Int>();
+    std::uniform_int_distribution<std::size_t> pick(0, units.size() - 1);
+    std::uniform_int_distribution<int> factor_count(1, max_factors);
+    std::uniform_int_distribution<i64> coefficient(-4, 4);
+    const auto to_dyn = [](const A& x) { return D::from_coeffs(static_cast<acn::u32>(N), x.coeffs(), x.scale_exp()); };
+
+    std::vector<A> non_unit_factors = {A::one() + A::one() + A::one()};
+    if constexpr (N >= 2)
+        non_unit_factors.push_back(A::one() + A::omega(1) + A::omega(1));
+
+    for (int trial = 0; trial < trials; ++trial) {
+        A unit = A::one();
+        A inverse = A::one();
+        for (int f = factor_count(rng); f > 0; --f) {
+            const auto& factor = units[pick(rng)];
+            unit = unit * factor.unit;
+            inverse = inverse * factor.inverse;
+        }
+        REQUIRE((unit * inverse).is_one());  // the oracle itself
+        std::array<i64, N> coeffs{};
+        for (auto& c : coeffs)
+            c = coefficient(rng);
+        auto k = static_cast<acn::ScaleExp>(coefficient(rng));
+        if constexpr (N < 4)
+            k = 2 * (k / 2);  // no sqrt(2) in the ring: keep a in it
+        const A a = A::from_ints(coeffs, k);
+
+        REQUIRE(unit.is_unit());
+        REQUIRE(inverse.is_unit());
+        REQUIRE(divide_by_unit(a, unit) == a * inverse);
+        REQUIRE(divide_exact(a, unit) == a * inverse);
+        REQUIRE(to_dyn(unit).is_unit());
+        REQUIRE(divide_by_unit(to_dyn(a), to_dyn(unit)) == to_dyn(a * inverse));
+
+        const A non_unit = unit * non_unit_factors[static_cast<std::size_t>(trial) % non_unit_factors.size()];
+        REQUIRE_FALSE(non_unit.is_unit());
+        REQUIRE_FALSE(divide_exact(A::one(), non_unit).has_value());
+        REQUIRE_THROWS_AS(divide_by_unit(a, non_unit), std::invalid_argument);
+        REQUIRE_FALSE(to_dyn(non_unit).is_unit());
+        REQUIRE_THROWS_AS(divide_by_unit(to_dyn(a), to_dyn(non_unit)), std::invalid_argument);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("random products of units are units and divide exactly, checked against their inverses",
+          "[divide][unit]") {
+    std::mt19937_64 rng(505);
+    CheckedI64::clear_overflow();
+    check_unit_products<1, CheckedI64>(rng, 50, 3);
+    check_unit_products<2, CheckedI64>(rng, 100, 3);
+    check_unit_products<4, CheckedI64>(rng, 200, 3);
+    check_unit_products<8, CheckedI64>(rng, 100, 2);
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+#if defined(ACN_WITH_GMP)
+    check_unit_products<4, acn::BigInt>(rng, 100, 4);
+    check_unit_products<8, acn::BigInt>(rng, 100, 3);
+    check_unit_products<16, acn::BigInt>(rng, 40, 3);
+#endif
 }
