@@ -183,4 +183,18 @@ TEST_CASE("the Checked<i64> tier rejects a BigInt-tier value it cannot hold", "[
     REQUIRE_FALSE(acn::try_narrow(big).has_value());
 }
 
+// L8 (#34): BigInt coefficients went through mpz_set_str, which skips
+// whitespace and stops at a NUL, so these decoded where Checked<i64> refused.
+TEST_CASE("the BigInt decoders accept the same coefficient text as Checked<i64>", "[format][bigint]") {
+    REQUIRE_FALSE(acn::parse<4, BigInt>("(1 2, 0, 0, 0)/sqrt2^0").has_value());  // was 12
+    REQUIRE_FALSE(acn::parse_dyn<BigInt>("(1, 0, 0, 0 )/sqrt2^0").has_value());
+    REQUIRE_FALSE(acn::parse<4, CheckedI64>("(1 2, 0, 0, 0)/sqrt2^0").has_value());
+
+    // c0 = "1\0xyz": was 1.
+    const std::vector<std::uint8_t> bytes{4, 0, 5, '1', 0, 'x', 'y', 'z', 1, '0', 1, '0', 1, '0'};
+    REQUIRE_FALSE(acn::deserialize<4, BigInt>(bytes).has_value());
+    REQUIRE_FALSE(acn::deserialize_dyn<BigInt>(bytes).has_value());
+    REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(bytes).has_value());
+}
+
 #endif
