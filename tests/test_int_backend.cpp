@@ -1,3 +1,7 @@
+#include <limits>
+#include <optional>
+#include <vector>
+
 #include <catch2/catch.hpp>
 
 #include "acn/int_backend.hpp"
@@ -49,4 +53,114 @@ TEST_CASE("Checked<i64> ordering and equality", "[int_backend]") {
     REQUIRE(CheckedI64(3) == CheckedI64(3));
     REQUIRE(CheckedI64(3) != CheckedI64(4));
     REQUIRE(CheckedI64(3) < CheckedI64(4));
+}
+
+namespace {
+
+constexpr i64 kMin = std::numeric_limits<i64>::min();
+constexpr i64 kMax = std::numeric_limits<i64>::max();
+
+// x * 2^amount if it fits in i64, else nullopt (computed in i128).
+std::optional<i64> exact_shift_left(i64 x, int amount) {
+    if (x == 0)
+        return 0;
+    if (amount >= 64)
+        return std::nullopt;
+    const acn::i128 product = static_cast<acn::i128>(x) * (static_cast<acn::i128>(1) << amount);
+    if (product < kMin || product > kMax)
+        return std::nullopt;
+    return static_cast<i64>(product);
+}
+
+}  // namespace
+
+// C1 (#6): shift_left negated INT64_MIN to get a magnitude (signed-overflow
+// UB), and at -O1 and above GCC used that to drop the overflow check, so
+// INT64_MIN.shift_left(1) returned 0 with the flag clear. The opaque
+// (volatile) inputs keep the Release build from constant-folding the check.
+TEST_CASE("Checked<i64> shift_left flags exactly the shifts that do not fit, INT64_MIN included",
+          "[int_backend][overflow]") {
+    std::vector<i64> values{0, kMin, kMin + 1, kMin + 2, kMax, kMax - 1};
+    for (int bit = 0; bit < 63; ++bit) {
+        for (i64 delta = -1; delta <= 1; ++delta) {
+            values.push_back((i64(1) << bit) + delta);
+            values.push_back(-(i64(1) << bit) + delta);
+        }
+    }
+    for (i64 value : values) {
+        for (int amount = 0; amount <= 66; ++amount) {
+            volatile i64 opaque = value;
+            CheckedI64::clear_overflow();
+            const CheckedI64 shifted = CheckedI64(opaque).shift_left(amount);
+            const bool flagged = CheckedI64::overflow_seen();
+            const auto expected = exact_shift_left(value, amount);
+            INFO("value " << value << " << " << amount);
+            REQUIRE(flagged == !expected.has_value());
+            if (expected)
+                REQUIRE(shifted.value() == *expected);
+        }
+    }
+    CheckedI64::clear_overflow();
+}
+
+TEST_CASE("Checked<i64> shift_left accepts any amount", "[int_backend][overflow]") {
+    volatile i64 opaque_one = 1;
+    volatile i64 opaque_zero = 0;
+    for (int amount : {64, 65, 127, 1000, std::numeric_limits<int>::max()}) {
+        CheckedI64::clear_overflow();
+        REQUIRE(CheckedI64(opaque_zero).shift_left(amount).value() == 0);
+        REQUIRE_FALSE(CheckedI64::overflow_seen());
+        REQUIRE(CheckedI64(opaque_one).shift_left(amount).value() == 0);  // wraps to 0
+        REQUIRE(CheckedI64::overflow_seen());
+    }
+    CheckedI64::clear_overflow();
+}
+
+TEST_CASE("Checked<i64> negation of INT64_MIN is flagged", "[int_backend][overflow]") {
+    volatile i64 opaque_min = kMin;
+    CheckedI64::clear_overflow();
+    REQUIRE((-CheckedI64(opaque_min)).value() == kMin);  // wraps
+    REQUIRE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
+    REQUIRE((-CheckedI64(opaque_min + 1)).value() == kMax);
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
+TEST_CASE("Checked<i64> divide_exact(INT64_MIN, -1) is flagged instead of trapping", "[int_backend][overflow]") {
+    // A compile-time-constant divisor used to fold to INT64_MIN with the flag
+    // clear; a runtime divisor raised SIGFPE.
+    CheckedI64::clear_overflow();
+    auto folded = CheckedI64(kMin).divide_exact(CheckedI64(-1));
+    REQUIRE(folded.has_value());
+    REQUIRE(CheckedI64::overflow_seen());
+
+    volatile i64 opaque_divisor = -1;
+    CheckedI64::clear_overflow();
+    auto runtime = CheckedI64(kMin).divide_exact(CheckedI64(opaque_divisor));
+    REQUIRE(runtime.has_value());
+    REQUIRE(CheckedI64::overflow_seen());
+
+    CheckedI64::clear_overflow();
+    auto in_range = CheckedI64(kMin + 1).divide_exact(CheckedI64(opaque_divisor));
+    REQUIRE(in_range.has_value());
+    REQUIRE(in_range->value() == kMax);
+    REQUIRE(CheckedI64(-12).divide_exact(CheckedI64(opaque_divisor))->value() == 12);
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
+TEST_CASE("Checked<i64> shift_right accepts any amount (floor division)", "[int_backend]") {
+    REQUIRE(CheckedI64(0).shift_right(64).value() == 0);
+    REQUIRE(CheckedI64(0).shift_right(1000).value() == 0);
+    REQUIRE(CheckedI64(kMin).shift_right(63).value() == -1);
+    REQUIRE(CheckedI64(kMin).shift_right(64).value() == -1);
+    REQUIRE(CheckedI64(-8).shift_right(3).value() == -1);
+    REQUIRE(CheckedI64(8).shift_right(3).value() == 1);
+}
+
+TEST_CASE("Checked<i64>::parse reads INT64_MIN without negating it in i64", "[int_backend]") {
+    CheckedI64::clear_overflow();
+    auto parsed = CheckedI64::parse("-9223372036854775808");
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->value() == kMin);
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
