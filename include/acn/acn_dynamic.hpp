@@ -232,11 +232,18 @@ public:
     // The factories below take a precision n and throw std::invalid_argument
     // unless it is a power of two in [1, kMaxPrecision].
 
-    /// Additive identity at precision n.
-    static AcnDyn zero(u32 n) { return AcnDyn(n); }
+    // zero() and one() default to precision 1. R_1 lies in every R_n, and a
+    // binary operation widens a precision-1 operand to the other operand's
+    // precision, so they are the identities for values of every precision.
+    // That is what generic code written against AlgebraicComplex
+    // (Matrix<AcnDyn>, EchelonBasis<AcnDyn>) needs from T::zero() and
+    // T::one().
 
-    /// Multiplicative identity at precision n.
-    static AcnDyn one(u32 n) {
+    /// Additive identity at precision n (default 1, see above).
+    static AcnDyn zero(u32 n = 1) { return AcnDyn(n); }
+
+    /// Multiplicative identity at precision n (default 1, see above).
+    static AcnDyn one(u32 n = 1) {
         AcnDyn result(n);
         result.c_[0] = Int(1);
         return result;
