@@ -18,10 +18,9 @@
 //     (approx.hpp) reduces the angle exactly to the first octant and widens
 //     by a larger margin (kRootUlpMargin), whose bound is derived there.
 //   - converting an exact Int coefficient to double (Int::to_double()) can
-//     lose precision for BigInt coefficients wider than 53 bits. GMP's
-//     mpz_get_d truncates rather than rounds, but truncating mantissa bits
-//     below the 53rd changes the value by strictly less than the value's
-//     own ULP, so the same one-ULP margin used elsewhere still covers it.
+//     lose precision for BigInt coefficients wider than 53 bits. It rounds
+//     to nearest like the arithmetic operators, so the same one-ULP margin
+//     covers it.
 //
 // Deviation from PLAN.md's std::complex<Interval<double>> sketch: returns
 // a small ComplexInterval{re, im} struct instead. std::complex<T> is only
