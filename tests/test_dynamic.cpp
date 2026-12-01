@@ -1,5 +1,6 @@
 #include <array>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -270,6 +271,36 @@ TEST_CASE("AcnDyn: a zero operand takes no part in the scale alignment of add, s
 
     REQUIRE_FALSE(CheckedI64::overflow_seen());
     CheckedI64::clear_overflow();
+}
+
+// H1 (#8): for n < 4 an odd scale alignment multiplied the operand by
+// 1 - i (n = 2) or 0 (n = 1) in Release: 1 + 1/sqrt2 came out as
+// 1.41 - 0.71i. Such a sum is not representable at n < 4 and raises
+// std::domain_error, like Acn<N>'s.
+TEST_CASE("AcnDyn n < 4: a sum of terms whose k differ by an odd amount raises domain_error",
+          "[dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    const acn::u32 n = GENERATE(1u, 2u);
+    volatile acn::ScaleExp opaque_one = 1;
+    std::vector<i64> unit(n, 0);
+    unit[0] = 1;
+    const Dyn half_root = Dyn::from_ints(n, unit, opaque_one);  // 1/sqrt2
+    const Dyn one = Dyn::one(n);
+    CheckedI64::clear_overflow();
+
+    REQUIRE_THROWS_AS(one + half_root, std::domain_error);
+    REQUIRE_THROWS_AS(half_root - one, std::domain_error);
+    Dyn d = one;
+    REQUIRE_THROWS_AS(fma_into(d, half_root, one), std::domain_error);
+    REQUIRE(d == one);  // nothing was written
+
+    // A zero operand and an even k gap are fine.
+    REQUIRE(Dyn::zero(n) + half_root == half_root);
+    fma_into(d, half_root, half_root);  // 1 + 1/2
+    std::vector<i64> three(n, 0);
+    three[0] = 3;
+    REQUIRE(d == Dyn::from_ints(n, three, 2));
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
 
 TEST_CASE("AcnDyn scratch buffers reach a stable capacity (amortized zero allocation)",
