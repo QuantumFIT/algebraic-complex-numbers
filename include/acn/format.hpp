@@ -22,6 +22,8 @@
 // or after canonicalizing, is nullopt too. A well-formed coefficient that a
 // Checked<Word> backend cannot hold is nullopt and sets its overflow flag,
 // so a driver can retry with BigInt; malformed input never sets the flag.
+// An AcnDyn precision must be valid (AcnDyn<Int>::is_valid_precision: a
+// power of two of at most 2^30); any other is nullopt.
 
 #include <array>
 #include <cctype>
@@ -212,13 +214,14 @@ std::optional<Value> decoded_value(std::span<const Int> c, ScaleExp k) {
 }
 
 struct ParsedFields {
-    std::vector<std::string> coeff_tokens;
+    std::vector<std::string_view> coeff_tokens;  // views into the parsed text
     ScaleExp k = 0;
 };
 
 // Parses the "(c0, c1, ..., c_{n-1})/sqrt2^k" prefix of text; anything after
-// the exponent (e.g. an operator<<-appended comment) is ignored.
-inline std::optional<ParsedFields> parse_fields(std::string_view text) {
+// the exponent (e.g. an operator<<-appended comment) is ignored. More than
+// max_coeffs coefficients is nullopt, as soon as the next one starts.
+inline std::optional<ParsedFields> parse_fields(std::string_view text, std::size_t max_coeffs) {
     std::size_t i = 0;
     while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])))
         ++i;
@@ -227,25 +230,24 @@ inline std::optional<ParsedFields> parse_fields(std::string_view text) {
     ++i;
 
     ParsedFields result;
-    std::string current;
+    std::size_t start = i;
     bool closed = false;
     while (i < text.size()) {
         char ch = text[i];
-        if (ch == ')') {
-            result.coeff_tokens.push_back(current);
+        if (ch == ')' || ch == ',') {
+            if (result.coeff_tokens.size() == max_coeffs)
+                return std::nullopt;
+            result.coeff_tokens.push_back(text.substr(start, i - start));
             ++i;
-            closed = true;
-            break;
-        }
-        if (ch == ',') {
-            result.coeff_tokens.push_back(current);
-            current.clear();
-            ++i;
+            if (ch == ')') {
+                closed = true;
+                break;
+            }
             while (i < text.size() && text[i] == ' ')
                 ++i;
+            start = i;
             continue;
         }
-        current.push_back(ch);
         ++i;
     }
     if (!closed || result.coeff_tokens.empty())
@@ -300,7 +302,7 @@ std::ostream& operator<<(std::ostream& os, const AcnDyn<Int>& value) {
 /// Inverse of operator<<; nullopt on malformed text or wrong precision.
 template <std::size_t N, class Int>
 std::optional<Acn<N, Int>> parse(std::string_view text) {
-    auto fields = format_detail::parse_fields(text);
+    auto fields = format_detail::parse_fields(text, N);
     if (!fields || fields->coeff_tokens.size() != N)
         return std::nullopt;
     std::array<Int, N> coeffs{};
@@ -309,11 +311,12 @@ std::optional<Acn<N, Int>> parse(std::string_view text) {
     return format_detail::decoded_value<Acn<N, Int>, Int>(std::span<const Int>(coeffs), fields->k);
 }
 
-/// Inverse of operator<< for AcnDyn; nullopt on malformed text.
+/// Inverse of operator<< for AcnDyn; nullopt on malformed text, including
+/// a number of coefficients that is not a power of two of at most 2^30.
 template <class Int>
 std::optional<AcnDyn<Int>> parse_dyn(std::string_view text) {
-    auto fields = format_detail::parse_fields(text);
-    if (!fields)
+    auto fields = format_detail::parse_fields(text, AcnDyn<Int>::kMaxPrecision);
+    if (!fields || !AcnDyn<Int>::is_valid_precision(fields->coeff_tokens.size()))
         return std::nullopt;
     std::vector<Int> coeffs(fields->coeff_tokens.size());
     if (!format_detail::parse_coefficients<Int>(std::span<Int>(coeffs), format_detail::token_reader(fields->coeff_tokens)))
@@ -370,13 +373,15 @@ std::vector<std::uint8_t> serialize_dyn(const AcnDyn<Int>& value) {
 }
 
 /// Inverse of serialize_dyn(); nullopt on truncated/malformed input,
-/// including bytes after the last coefficient. Allocates only for the
-/// coefficients the input holds, never for the n it claims.
+/// including bytes after the last coefficient and an n that is not a power
+/// of two of at most 2^30. Allocates only for the coefficients the input
+/// holds, never for the n it claims.
 template <class Int>
 std::optional<AcnDyn<Int>> deserialize_dyn(const std::vector<std::uint8_t>& bytes) {
     std::size_t pos = 0;
     std::uint64_t n = 0;
-    if (!format_detail::read_varint(bytes, pos, n))
+    // Checked before anything else: AcnDyn<Int>::is_valid_precision (#19).
+    if (!format_detail::read_varint(bytes, pos, n) || !AcnDyn<Int>::is_valid_precision(n))
         return std::nullopt;
     ScaleExp k = 0;
     if (!format_detail::read_scale_exp(bytes, pos, k) || !format_detail::well_formed_coefficients(bytes, pos, n))

@@ -161,6 +161,52 @@ TEST_CASE("operator<< then parse_dyn round-trips for AcnDyn<CheckedI64>", "[form
     }
 }
 
+// M6 (#19): the AcnDyn decoders accepted any precision n, but only for a
+// power of two is Z[x]/(x^n + 1) free of zero divisors: at n = 3, (1, -1, 1)
+// is exactly 0 yet decoded as a nonzero value, an n = 5 value changed k when
+// decoded again, and n = 0 became 1.
+TEST_CASE("the AcnDyn decoders accept only power-of-two precisions up to 2^30", "[format][dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    using Bytes = std::vector<std::uint8_t>;
+    REQUIRE_FALSE(acn::parse_dyn<CheckedI64>("(1, -1, 1)/sqrt2^0").has_value());
+    REQUIRE_FALSE(acn::parse_dyn<CheckedI64>("(1, 0, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0)/sqrt2^0").has_value());
+    REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(Bytes{5, 2, 2, '-', '3', 2, '-', '1', 2, '-', '3', 2, '-', '1', 2, '-', '3'})
+                      .has_value());
+    REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(Bytes{0, 0}).has_value());
+    REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(Bytes{3, 0, 1, '1', 1, '0', 1, '0'}).has_value());
+
+    for (acn::u32 n = 1; n <= 64; n *= 2) {
+        INFO("n = " << n);
+        std::vector<i64> coeffs(n, 0);
+        coeffs[0] = 3;
+        coeffs[n - 1] = -1;
+        const Dyn value = Dyn::from_ints(n, coeffs, 5);
+        std::ostringstream out;
+        out << value;
+        REQUIRE(acn::parse_dyn<CheckedI64>(out.str()) == value);
+        REQUIRE(acn::deserialize_dyn<CheckedI64>(acn::serialize_dyn(value)) == value);
+    }
+
+    // A large power of two, as zeros: "(0, 0, ...)".
+    const acn::u32 n = acn::u32{1} << 16;
+    std::string text = "(0";
+    Bytes bytes{0x80, 0x80, 0x04, 0};  // varint(2^16), k = 0
+    for (acn::u32 j = 1; j < n; ++j)
+        text += ", 0";
+    text += ")/sqrt2^0";
+    for (acn::u32 j = 0; j < n; ++j)
+        bytes.insert(bytes.end(), {1, '0'});
+    REQUIRE(acn::parse_dyn<CheckedI64>(text) == Dyn::zero(n));
+    REQUIRE(acn::deserialize_dyn<CheckedI64>(bytes) == Dyn::zero(n));
+
+    // The limit itself (2^30 coefficients take 2 GiB of input or more).
+    STATIC_REQUIRE(Dyn::kMaxPrecision == acn::u32{1} << 30);
+    STATIC_REQUIRE(Dyn::is_valid_precision(std::uint64_t{1} << 30));
+    STATIC_REQUIRE_FALSE(Dyn::is_valid_precision(std::uint64_t{1} << 31));
+    STATIC_REQUIRE_FALSE(Dyn::is_valid_precision(0));
+    STATIC_REQUIRE_FALSE(Dyn::is_valid_precision(12));
+}
+
 TEST_CASE("binary serialize/deserialize round-trips for Acn<4, CheckedI64>", "[format]") {
     std::mt19937_64 rng(13);
     for (int trial = 0; trial < 300; ++trial) {
