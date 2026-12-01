@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <array>
+#include <compare>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -376,6 +378,184 @@ TEST_CASE("AcnDyn: a zero operand takes no part in the scale alignment of add, s
 
     REQUIRE_FALSE(CheckedI64::overflow_seen());
     CheckedI64::clear_overflow();
+}
+
+// H2 (#9): operands of different precisions were only asserted equal. In
+// Release one(4) + imag(16) returned 1, one(4) == 1 + w^5 (n = 16) was
+// true while the reverse was false, imag(16) * one(4) read past the inline
+// buffer, and fma_into into a default-constructed AcnDyn returned 0. The
+// narrower operand is now widened to the larger precision, which the
+// result has.
+TEST_CASE("AcnDyn binary operations widen the operand of lower precision", "[dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    volatile acn::u32 opaque_four = 4;
+    const acn::u32 n4 = opaque_four, n16 = 4 * n4;
+    const Dyn one4 = Dyn::one(n4), i4 = Dyn::imag(n4), i16 = Dyn::imag(n16);
+    const Dyn x16 = Dyn::one(n16) + Dyn::omega(n16, 5);  // 1 + w^5
+    CheckedI64::clear_overflow();
+
+    const Dyn sum = one4 + i16;
+    REQUIRE(sum.precision() == n16);
+    REQUIRE(sum == Dyn::one(n16) + i16);
+    REQUIRE(i16 + one4 == sum);
+    REQUIRE(one4 - i16 == Dyn::one(n16) - i16);
+    REQUIRE(i16 - one4 == i16 - Dyn::one(n16));
+
+    REQUIRE_FALSE(one4 == x16);
+    REQUIRE_FALSE(x16 == one4);
+    REQUIRE(one4 != x16);
+    REQUIRE(one4 == Dyn::one(n16));
+    REQUIRE(Dyn::one(n16) == one4);
+    REQUIRE(Dyn::omega(n4, 1) == Dyn::omega(n16, 4));
+    REQUIRE(Dyn::omega(n16, 4) == Dyn::omega(n4, 1));
+    REQUIRE_FALSE(Dyn::omega(n16, 2) == Dyn::omega(n4, 1));
+
+    const Dyn product = i16 * one4;
+    REQUIRE(product.precision() == n16);
+    REQUIRE(product == i16);
+    REQUIRE(one4 * x16 == x16);
+    REQUIRE(i4 * x16 == Dyn::imag(n16) * x16);
+
+    Dyn acc;  // default-constructed: zero at precision 1
+    fma_into(acc, one4, i4);
+    REQUIRE(acc.precision() == n4);
+    REQUIRE(acc == i4);
+    fma_into(acc, i4, x16);  // i + i * (1 + w^5), the accumulator widens to 16
+    REQUIRE(acc.precision() == n16);
+    REQUIRE(acc == i16 + i16 * x16);
+
+    // A destination of yet another precision takes the result's.
+    Dyn d = Dyn::zero(2 * n16);
+    add_into(d, one4, i16);
+    REQUIRE(d.precision() == n16);
+    REQUIRE(d == sum);
+    mul_into(d, x16, i4);
+    REQUIRE(d.precision() == n16);
+    REQUIRE(d == x16 * i16);
+
+    // d aliasing the narrower operand.
+    d = one4;
+    add_into(d, d, i16);
+    REQUIRE(d == sum);
+    d = one4;
+    mul_into(d, x16, d);
+    REQUIRE(d == x16);
+    d = i4;
+    fma_into(d, d, x16);  // i + i * (1 + w^5)
+    REQUIRE(d == i16 + i16 * x16);
+    d = i4;
+    fma_into(d, x16, d);
+    REQUIRE(d == i16 + x16 * i16);
+
+    // divide_exact and divide_by_unit widen too.
+    const Dyn one_plus_i = one4 + i4;
+    const auto quotient = acn::divide_exact(x16 * one_plus_i, one_plus_i);
+    REQUIRE(quotient.has_value());
+    REQUIRE(quotient->precision() == n16);
+    REQUIRE(*quotient == x16);
+    const auto quotient4 = acn::divide_exact(one_plus_i * i4, i16);
+    REQUIRE(quotient4.has_value());
+    REQUIRE(quotient4->precision() == n16);
+    REQUIRE(*quotient4 == one_plus_i);
+    REQUIRE(acn::divide_by_unit(x16, Dyn::omega(n4, 1)) == x16.mul_omega(-4));
+    REQUIRE(acn::divide_by_unit(Dyn::omega(n4, 1), Dyn::omega(n16, 1)) == Dyn::omega(n16, 3));
+    REQUIRE(acn::divide_by_unit(Dyn::omega(n4, 1), Dyn::omega(n16, 1)).precision() == n16);
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
+namespace {
+
+// A canonical AcnDyn value at precision n with small coefficients and k.
+AcnDyn<CheckedI64> small_dyn_value(std::mt19937_64& rng, acn::u32 n, bool odd_k_allowed = true) {
+    std::uniform_int_distribution<i64> coeff(-3, 3);
+    std::uniform_int_distribution<int> k(-3, 3);
+    std::vector<i64> c(n);
+    for (auto& v : c)
+        v = coeff(rng);
+    const int scale = k(rng);
+    return AcnDyn<CheckedI64>::from_ints(n, c, static_cast<acn::ScaleExp>(odd_k_allowed ? scale : 2 * scale));
+}
+
+}  // namespace
+
+// H2 (#9): with mixed precisions, each operation equals the same operation
+// on both operands widened to the larger precision, and == and <=> agree
+// with == and <=> on the operands widened to one common precision (so <=>
+// is a total order on values, consistent with ==, at every precision).
+TEST_CASE("AcnDyn mixed-precision operations agree with operations on widened operands", "[dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    const std::array<acn::u32, 5> precisions{1, 2, 4, 8, 16};
+    std::mt19937_64 rng(0x5EED2B);
+    std::uniform_int_distribution<std::size_t> pick(0, precisions.size() - 1);
+    CheckedI64::clear_overflow();
+
+    for (int trial = 0; trial < 2000; ++trial) {
+        const acn::u32 na = precisions[pick(rng)], nb = precisions[pick(rng)], nd = precisions[pick(rng)];
+        const Dyn a = small_dyn_value(rng, na), b = small_dyn_value(rng, nb);
+        INFO("trial " << trial << ": a = " << a << ", b = " << b);
+
+        // == and <=> against the operands widened to 32 (one precision >= 4).
+        const Dyn a32 = a.widen(32), b32 = b.widen(32);
+        REQUIRE((a == b) == (a32 == b32));
+        REQUIRE((a <=> b) == (a32 <=> b32));
+        REQUIRE((a <=> b32) == (a32 <=> b32));
+        REQUIRE(a == a32);
+        REQUIRE(std::is_eq(a <=> a32));
+
+        // Arithmetic: the result has the larger precision. Below 4, a sum
+        // whose k differ by an odd amount needs sqrt(2); see the n < 4 test.
+        const acn::u32 m = std::max(na, nb);
+        if (m < 4)
+            continue;
+        const Dyn wa = a.widen(m), wb = b.widen(m);
+        const Dyn sum = a + b, difference = a - b, product = a * b;
+        REQUIRE(sum.precision() == m);
+        REQUIRE(sum == wa + wb);
+        REQUIRE(difference.precision() == m);
+        REQUIRE(difference == wa - wb);
+        REQUIRE(product.precision() == m);
+        REQUIRE(product == wa * wb);
+
+        const Dyn d0 = small_dyn_value(rng, nd);
+        const acn::u32 md = std::max(m, nd);
+        Dyn d = d0;
+        fma_into(d, a, b);
+        Dyn expected = d0.widen(md);
+        fma_into(expected, a.widen(md), b.widen(md));
+        REQUIRE(d.precision() == md);
+        REQUIRE(d == expected);
+        REQUIRE(d == d0 + a * b);
+
+        if (!b.is_zero()) {
+            const auto quotient = acn::divide_exact(product, b);
+            REQUIRE(quotient.has_value());
+            REQUIRE(quotient->precision() == m);
+            REQUIRE(*quotient == a);
+        }
+    }
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
+// H2 (#9): at n = 2, a value with both coefficients odd has a different
+// canonical form from n = 4 on: 1 + i = ((1, 1), k = 0) at n = 2 widens to
+// sqrt2 * w8 = ((0, 1, 0, 0), k = -1) at n = 4.
+TEST_CASE("AcnDyn n = 2 values whose numerator 1 + i divides compare equal to their widenings", "[dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    const Dyn one_plus_i = Dyn::from_ints(2, std::array<i64, 2>{1, 1}, 0);
+    const Dyn root8 = Dyn::from_ints(4, std::array<i64, 4>{0, 1, 0, 0}, -1);
+    REQUIRE(one_plus_i.widen(4).scale_exp() == -1);
+    REQUIRE(one_plus_i == root8);
+    REQUIRE(root8 == one_plus_i);
+    REQUIRE(std::is_eq(one_plus_i <=> root8));
+    REQUIRE(one_plus_i == root8.widen(16));
+    REQUIRE(one_plus_i + Dyn::one(4) == Dyn::from_ints(4, std::array<i64, 4>{2, 0, 1, 0}, 0));
+
+    // <=> at n = 2 orders like the n = 4 forms: 1 + i has the smaller k
+    // there, although ((1, 1), 0) > ((1, 0), 0) componentwise.
+    const Dyn one2 = Dyn::one(2);
+    REQUIRE(one_plus_i < one2);
+    REQUIRE((one_plus_i <=> one2) == (root8 <=> Dyn::one(4)));
+    REQUIRE(one_plus_i > -one_plus_i.widen(8));
 }
 
 // H1 (#8): for n < 4 an odd scale alignment multiplied the operand by

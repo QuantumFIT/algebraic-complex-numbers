@@ -8,8 +8,11 @@
 // DESIGN.md §5.3/§1.1.
 //
 // Works identically for Acn<N,Int> and AcnDyn<Int> (both expose coeffs(),
-// scale_exp(), int_type, mul_omega(), scale(), from_coeffs()).
+// scale_exp(), int_type, mul_omega(), scale(), from_coeffs()). AcnDyn
+// operands of different precisions are divided at the larger one, like
+// AcnDyn's other binary operations.
 
+#include <concepts>
 #include <optional>
 #include <vector>
 
@@ -20,6 +23,18 @@
 
 namespace acn {
 
+namespace detail {
+
+// A type whose precision is a runtime value, with widen(m) to a larger one
+// (AcnDyn). Acn<N, Int>'s precision is a compile-time constant instead.
+template <class AcnT>
+concept RuntimePrecision = requires(const AcnT& x, u32 n) {
+    { x.precision() } -> std::same_as<u32>;
+    { x.widen(n) } -> std::same_as<AcnT>;
+};
+
+}  // namespace detail
+
 /// a / u for a unit u; total, never fails (undefined if u isn't a unit --
 /// check is_unit() first).
 // a / u for a unit u = +-omega^j * sqrt(2)^m. Total (never fails) as long
@@ -28,6 +43,13 @@ namespace acn {
 // sign is -1, un-rotate by j, un-scale by m.
 template <class AcnT>
 AcnT divide_by_unit(const AcnT& a, const AcnT& u) {
+    if constexpr (detail::RuntimePrecision<AcnT>) {
+        // j is an index at u's precision, so both must have the same one.
+        if (a.precision() < u.precision()) [[unlikely]]
+            return divide_by_unit(a.widen(u.precision()), u);
+        if (u.precision() < a.precision()) [[unlikely]]
+            return divide_by_unit(a, u.widen(a.precision()));
+    }
     using Int = typename AcnT::int_type;
     auto uc = u.coeffs();
     long long unit_index = -1;
@@ -65,6 +87,12 @@ AcnT divide_by_unit(const AcnT& a, const AcnT& u) {
 // deliberately not the innermost loop (DESIGN.md §5.3 says as much).
 template <class AcnT>
 std::optional<AcnT> divide_exact(const AcnT& a, const AcnT& b) {
+    if constexpr (detail::RuntimePrecision<AcnT>) {
+        if (a.precision() < b.precision()) [[unlikely]]
+            return divide_exact(a.widen(b.precision()), b);
+        if (b.precision() < a.precision()) [[unlikely]]
+            return divide_exact(a, b.widen(a.precision()));
+    }
     using Int = typename AcnT::int_type;
 
     if (b.is_zero())
