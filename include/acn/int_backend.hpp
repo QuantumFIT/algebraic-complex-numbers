@@ -200,6 +200,9 @@ public:
         return digits;
     }
 
+    // nullopt for malformed text. A well-formed number outside Word's range
+    // marks the overflow flag and is nullopt too (the caller can retry with
+    // BigInt), rather than wrapping.
     static std::optional<Checked> parse(std::string_view text) {
         if (text.empty())
             return std::nullopt;
@@ -207,12 +210,21 @@ public:
         std::size_t start = negative ? 1 : 0;
         if (start >= text.size())
             return std::nullopt;
+        // Unsigned holds every magnitude up to max + 1 (the magnitude of min).
+        const Unsigned limit = static_cast<Unsigned>(~Unsigned(0) >> 1) + (negative ? 1u : 0u);
         Unsigned magnitude = 0;
+        bool out_of_range = false;
         for (std::size_t i = start; i < text.size(); ++i) {
             char ch = text[i];
             if (ch < '0' || ch > '9')
                 return std::nullopt;
-            magnitude = static_cast<Unsigned>(magnitude * 10 + static_cast<Unsigned>(ch - '0'));
+            if (__builtin_mul_overflow(magnitude, Unsigned(10), &magnitude) ||
+                __builtin_add_overflow(magnitude, static_cast<Unsigned>(ch - '0'), &magnitude))
+                out_of_range = true;
+        }
+        if (out_of_range || magnitude > limit) {
+            mark_overflow();
+            return std::nullopt;
         }
         // Negate in Unsigned: the magnitude of min does not fit in Word.
         return Checked(static_cast<Word>(negative ? Unsigned(0) - magnitude : magnitude));

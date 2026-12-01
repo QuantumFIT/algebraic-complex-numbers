@@ -1,5 +1,9 @@
+#include <cstdint>
+#include <limits>
 #include <random>
 #include <sstream>
+#include <string>
+#include <vector>
 
 #include <catch2/catch.hpp>
 
@@ -50,6 +54,33 @@ TEST_CASE("parse rejects malformed text", "[format]") {
     REQUIRE_FALSE(acn::parse<4, CheckedI64>("(1, 2, 3)/sqrt2^0").has_value());  // wrong coeff count
     REQUIRE_FALSE(acn::parse<4, CheckedI64>("(1, 2, 3, 4)/sqrt2^").has_value());  // missing exponent
     REQUIRE_FALSE(acn::parse<4, CheckedI64>("(1, 2, 3, x)/sqrt2^0").has_value());  // bad coefficient
+}
+
+// H4 (#11): a coefficient outside the Checked<i64> range used to wrap
+// (2^64 + 1 decoded as exactly 1, no flag). It is now rejected and flagged,
+// so a driver can retry the decode with BigInt.
+TEST_CASE("parse/deserialize reject an out-of-range Checked<i64> coefficient and flag it", "[format][overflow]") {
+    CheckedI64::clear_overflow();
+    REQUIRE_FALSE(acn::parse<4, CheckedI64>("(18446744073709551617, 0, 0, 0)/sqrt2^0").has_value());
+    REQUIRE(CheckedI64::overflow_seen());
+
+    // The same value in the binary form: varint(n), zigzag(k), then a
+    // length-prefixed decimal string per coefficient.
+    std::vector<std::uint8_t> bytes{4, 0};
+    for (std::string digits : {"18446744073709551617", "0", "0", "0"}) {
+        bytes.push_back(static_cast<std::uint8_t>(digits.size()));
+        bytes.insert(bytes.end(), digits.begin(), digits.end());
+    }
+    CheckedI64::clear_overflow();
+    REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(bytes).has_value());
+    REQUIRE(CheckedI64::overflow_seen());
+
+    CheckedI64::clear_overflow();
+    auto largest = acn::parse<4, CheckedI64>("(9223372036854775807, 0, 0, 0)/sqrt2^0");
+    REQUIRE(largest.has_value());
+    REQUIRE(largest->coeffs()[0].value() == std::numeric_limits<i64>::max());
+    REQUIRE_FALSE(acn::parse<4, CheckedI64>("(18446744073709551617x, 0, 0, 0)/sqrt2^0").has_value());
+    REQUIRE_FALSE(CheckedI64::overflow_seen());  // malformed is not an overflow
 }
 
 TEST_CASE("operator<< then parse_dyn round-trips for AcnDyn<CheckedI64>", "[format][dynamic]") {
@@ -132,6 +163,24 @@ TEST_CASE("format round-trips for BigInt beyond i64 range", "[format][bigint]") 
     auto restored = acn::deserialize<4, BigInt>(bytes);
     REQUIRE(restored.has_value());
     REQUIRE(*restored == a);
+}
+
+// H4 (#11): a value written by the BigInt tier and read back by the
+// Checked<i64> tier must not decode as a different value.
+TEST_CASE("the Checked<i64> tier rejects a BigInt-tier value it cannot hold", "[format][bigint][overflow]") {
+    std::array<BigInt, 4> coeffs{BigInt(1).shift_left(64) + BigInt(1), BigInt(0), BigInt(0), BigInt(0)};
+    auto big = Acn4Big::from_coeffs(std::span<const BigInt>(coeffs), 0);
+    std::ostringstream out;
+    out << big;
+
+    CheckedI64::clear_overflow();
+    REQUIRE_FALSE(acn::parse<4, CheckedI64>(out.str()).has_value());
+    REQUIRE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
+    REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(acn::serialize(big)).has_value());
+    REQUIRE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
+    REQUIRE_FALSE(acn::try_narrow(big).has_value());
 }
 
 #endif

@@ -164,3 +164,30 @@ TEST_CASE("Checked<i64>::parse reads INT64_MIN without negating it in i64", "[in
     REQUIRE(parsed->value() == kMin);
     REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
+
+// H4 (#11): parse accumulated the magnitude modulo 2^64, so out-of-range
+// text wrapped ("9223372036854775808" read as INT64_MIN, 2^64 + 1 as 1).
+TEST_CASE("Checked<i64>::parse rejects out-of-range numbers and flags them", "[int_backend][overflow]") {
+    for (const char* text : {"9223372036854775808", "-9223372036854775809", "18446744073709551616",
+                             "18446744073709551617", "-18446744073709551617", "99999999999999999999999999"}) {
+        INFO(text);
+        CheckedI64::clear_overflow();
+        REQUIRE_FALSE(CheckedI64::parse(text).has_value());
+        REQUIRE(CheckedI64::overflow_seen());
+    }
+    CheckedI64::clear_overflow();
+    REQUIRE(CheckedI64::parse("9223372036854775807")->value() == kMax);
+    REQUIRE(CheckedI64::parse("-9223372036854775808")->value() == kMin);
+    REQUIRE(CheckedI64::parse("-0")->value() == 0);
+    REQUIRE(CheckedI64::parse("00000000000000000000000000042")->value() == 42);
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
+TEST_CASE("Checked<i64>::parse rejects malformed text without flagging", "[int_backend]") {
+    CheckedI64::clear_overflow();
+    for (const char* text : {"", "-", "+1", "1-", "12a", "99999999999999999999999999x", " 1"}) {
+        INFO(text);
+        REQUIRE_FALSE(CheckedI64::parse(text).has_value());
+    }
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
