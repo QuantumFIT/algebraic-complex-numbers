@@ -242,20 +242,8 @@ public:
     }
 
     /// True iff this value is a rational integer.
-    // See Acn<N,Int>::is_integer for why k==0 alone is not the right test.
-    bool is_integer() const {
-        if (is_zero())
-            return true;
-        if (k_ > 0)
-            return false;
-        std::vector<Int> scaled(c_, c_ + n_);
-        if (k_ < 0)
-            apply_sqrt2_power(scaled, -static_cast<long long>(k_));
-        for (u32 j = 1; j < n_; ++j)
-            if (!scaled[j].is_zero())
-                return false;
-        return true;
-    }
+    // See Acn<N,Int>::is_integer for why this is the right test.
+    bool is_integer() const { return is_rational() && k_ <= 0; }
 
     /// True iff this value is a (dyadic) rational number.
     // See Acn<N,Int>::is_rational for the reasoning.
@@ -493,8 +481,8 @@ private:
     // Multiplies coefficients by sqrt(2)^delta, delta >= 0, staying in R_n.
     // `coeffs` is mutated in place (via the Sqrt2Rotated/Sqrt2Scratch
     // scratch slots) rather than reassigned wholesale, since it's now a
-    // span borrowed from some other scratch slot (or from is_integer's own
-    // local vector) rather than an owned std::vector.
+    // span borrowed from some other scratch slot rather than an owned
+    // std::vector.
     static void apply_sqrt2_power(std::span<Int> coeffs, long long delta) {
         if (delta == 0)
             return;
