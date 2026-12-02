@@ -240,6 +240,27 @@ TEST_CASE("narrow is exactly the inverse of widen for every precision pair", "[c
     check_narrow_inverts_widen<2, 16>();
     check_narrow_inverts_widen<4, 16>();
     check_narrow_inverts_widen<8, 16>();
+    // (16, 16) on a sample: the helper's sweep over every coefficient
+    // vector in [-1, 1]^16 would take 3^16 of them. At the same precision
+    // widen and narrow are the identity.
+    {
+        std::mt19937_64 rng(1616);
+        std::uniform_int_distribution<i64> coeff(-3, 3);
+        std::uniform_int_distribution<ScaleExp> scale(-3, 3);
+        std::vector<i64> c(16);
+        std::size_t failures = 0;
+        for (int trial = 0; trial < 2000; ++trial) {
+            for (i64& cj : c)
+                cj = coeff(rng);
+            const ScaleExp k = scale(rng);
+            const Acn16 x = acn_from<16>(c, k);
+            const auto dyn = AcnDyn<CheckedI64>::from_ints(16, c, k);
+            if (!(x.widen<16>() == x) || !(x.narrow<16>() == x) || !same_value(dyn.narrow(16), x) ||
+                !same_value(std::optional{dyn.widen(16)}, x))
+                ++failures;
+        }
+        REQUIRE(failures == 0);
+    }
     REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
 
