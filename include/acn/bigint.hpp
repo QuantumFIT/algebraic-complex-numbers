@@ -9,6 +9,9 @@
 //
 // Requires ACN_WITH_GMP (the CMake option links GMP and defines this).
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <compare>
 #include <cstddef>
 #include <cstring>
@@ -162,8 +165,15 @@ public:
     // Bit-length of the magnitude (mpz_sizeinbase's own convention: 1 for
     // zero, ignores sign otherwise). Used by echelon.hpp's coefficient-
     // growth regression test to check fraction-free elimination doesn't
-    // blow up exponentially; not needed by any exact-arithmetic path.
-    std::size_t bit_length() const { return mpz_sizeinbase(value_, 2); }
+    // blow up exponentially, and by to_complex()/to_interval() once per
+    // coefficient (approx.hpp), so it is computed inline from the top limb.
+    std::size_t bit_length() const {
+        const std::size_t limbs = mpz_size(value_);
+        if (limbs == 0)
+            return 1;
+        const mp_limb_t top = mpz_getlimbn(value_, static_cast<mp_size_t>(limbs - 1));
+        return (limbs - 1) * GMP_NUMB_BITS + static_cast<std::size_t>(std::bit_width(top));
+    }
 
     // General exact division (used by divide.hpp).
     std::optional<BigInt> divide_exact(const BigInt& divisor) const {
@@ -175,7 +185,27 @@ public:
         return result;
     }
 
-    double to_double() const { return mpz_get_d(value_); }
+    // Rounded to nearest, ties to even, like Checked<Word>::to_double()
+    // (mpz_get_d truncates, so the backends would disagree); +-inf beyond
+    // the double range.
+    double to_double() const {
+        long scale = 0;
+        double magnitude = rounded_top_bits(scale);
+        if (scale != 0)
+            magnitude = std::ldexp(magnitude, static_cast<int>(std::min(scale, 2048L)));
+        return mpz_sgn(value_) < 0 ? -magnitude : magnitude;
+    }
+
+    // Like mpz_get_d_2exp, but rounded like to_double() instead of
+    // truncated: returns m with 0.5 <= |m| < 1 and sets exp so that m * 2^exp
+    // is the value rounded to 53 significant bits (0.0 and exp = 0 for zero).
+    double to_double_2exp(long& exp) const {
+        long scale = 0;
+        int binary_exp = 0;
+        const double mantissa = std::frexp(rounded_top_bits(scale), &binary_exp);
+        exp = mantissa == 0.0 ? 0 : binary_exp + scale;
+        return mpz_sgn(value_) < 0 ? -mantissa : mantissa;
+    }
 
     // For the promotion/narrowing driver (convert.hpp): whether this value
     // fits in an i64, and the (unchecked) conversion. `long` is 64 bits on
@@ -226,6 +256,36 @@ public:
         for (std::size_t i = 0; i < limb_count; ++i)
             h = mix64(h ^ mix64(static_cast<u64>(mpz_getlimbn(value_, static_cast<mp_size_t>(i)))));
         return h;
+    }
+
+private:
+    // |value| = (t + f) * 2^scale with 0 <= f < 1, for t, the returned top
+    // 128 bits of the magnitude (all of it if it is shorter). f > 0 is
+    // folded into t's lowest bit as a sticky bit: a wider t has at least 65
+    // significant bits, so that bit lies below a double's rounding position
+    // and the conversion of t to double, which rounds to nearest, rounds
+    // |value| * 2^-scale correctly.
+    u128 top_bits(long& scale) const {
+        constexpr std::size_t kTopLimbs = 128 / GMP_NUMB_BITS;
+        const std::size_t limbs = mpz_size(value_);
+        const std::size_t low = limbs > kTopLimbs ? limbs - kTopLimbs : 0;
+        u128 top = 0;
+        for (std::size_t i = limbs; i-- > low;)
+            top = (top << GMP_NUMB_BITS) | mpz_getlimbn(value_, static_cast<mp_size_t>(i));
+        for (std::size_t i = 0; i < low; ++i)
+            if (mpz_getlimbn(value_, static_cast<mp_size_t>(i)) != 0) {
+                top |= 1;
+                break;
+            }
+        scale = static_cast<long>(low * GMP_NUMB_BITS);
+        return top;
+    }
+
+    // top_bits() rounded to nearest: the conversions from unsigned integers
+    // round to nearest (the one from 64 bits is the cheaper).
+    double rounded_top_bits(long& scale) const {
+        const u128 top = top_bits(scale);
+        return (top >> 64) == 0 ? static_cast<double>(static_cast<u64>(top)) : static_cast<double>(top);
     }
 };
 

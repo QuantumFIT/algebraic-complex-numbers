@@ -48,7 +48,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build libgmp-dev
+          sudo apt-get install -y --no-install-recommends ninja-build libgmp-dev libmpfr-dev
 
       # The suite needs Catch2 v2; Ubuntu 24.04 only packages v3.
       - name: Cache Catch2 v2

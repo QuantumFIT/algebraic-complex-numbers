@@ -46,6 +46,7 @@
 #include <utility>
 #include <vector>
 
+#include "acn/approx.hpp"
 #include "acn/canonical.hpp"
 #include "acn/concepts.hpp"
 #include "acn/config.hpp"
@@ -502,15 +503,7 @@ public:
 
     /// Heuristic (rounded) double-precision approximation; not sound --
     /// use to_interval() for soundness-critical comparisons.
-    std::complex<double> to_complex() const {
-        std::complex<double> sum(0.0, 0.0);
-        for (u32 j = 0; j < n_; ++j) {
-            double angle = std::numbers::pi * static_cast<double>(j) / static_cast<double>(n_);
-            sum += c_[j].to_double() * std::complex<double>(std::cos(angle), std::sin(angle));
-        }
-        double factor = std::pow(1.0 / std::numbers::sqrt2, static_cast<double>(k_));
-        return sum * factor;
-    }
+    std::complex<double> to_complex() const { return detail::approximate(coeff_span(), k_); }
 
     // The _into forms below are allocation-free for operands of one
     // precision n <= kInlineN. For add_into, sub_into and mul_into d is a

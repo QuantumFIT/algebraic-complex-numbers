@@ -1,0 +1,217 @@
+#pragma once
+
+// Machinery shared by to_complex() (acn_static.hpp, acn_dynamic.hpp) and
+// to_interval() (interval.hpp): the roots omega^j = e^(i*pi*j/n), 0 <= j < n,
+// and the scale 1/sqrt2^k.
+//
+// root_table(n) builds the table of a precision n on first use and keeps it
+// for the lifetime of the process. An entry holds libm's estimate of cos
+// and sin (what to_complex sums) and a sound enclosure of each (what
+// to_interval sums).
+//
+// cos and sin are only evaluated in the first octant. Entry j is reduced
+// exactly, in integer arithmetic, by cos(pi - t) = -cos t, sin(pi - t) =
+// sin t and cos(pi/2 - t) = sin t, to an angle phi = pi*m/n with
+// 0 <= m <= n/4. So the entries of 1 and i are exact, and those of pi/4
+// are the correctly rounded sqrt2/2, rather than e.g. cos(fl(pi)/2) =
+// 6.1e-17 for Re(i).
+//
+// The enclosures of the other entries, 0 < m < n/4, are sound because:
+//   - phi is computed as fl(fl(pi)*m)/n: fl(pi) is within 0.36*2^-53 of pi
+//     relatively, the product rounds once and the division by the power of
+//     two n is exact, so the computed angle is within 1.36*2^-53 of phi,
+//     relatively.
+//   - On (0, pi/4], |sin'| <= 1 and sin(phi) >= (2*sqrt2/pi)*phi, so that
+//     error moves sin by at most 1.52*2^-53 of its value. It moves cos by
+//     at most sin(pi/4)*1.36*2^-53*(pi/4) < 0.76*2^-53, and cos >= 1/sqrt2,
+//     so by less than 1.07*2^-53 of its value.
+//   - libm's cos and sin are assumed accurate to 1 ulp (glibc, musl and
+//     Apple's libm are; the C++ standard sets no bound). An ulp is at most
+//     2^-52 of the value, so the computed double is within
+//     (2 + 1.52)*2^-53 of the exact value, relatively.
+//   - A nextafter step moves a double x by at least 2^-53*|x|, so
+//     kRootUlpMargin = 4 steps on each side enclose the exact value.
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <complex>
+#include <concepts>
+#include <cstddef>
+#include <limits>
+#include <numbers>
+#include <span>
+#include <stdexcept>
+
+#include "acn/config.hpp"
+#include "acn/types.hpp"
+
+namespace acn::detail {
+
+/// cos or sin of pi*j/n: libm's estimate and a sound enclosure [lo, hi].
+struct RootComponent {
+    double estimate;
+    double lo;
+    double hi;
+};
+
+/// omega^j = cos(pi*j/n) + i*sin(pi*j/n).
+struct RootEntry {
+    RootComponent cos;
+    RootComponent sin;
+};
+
+// nextafter steps by which a libm cos/sin value is widened (see above).
+inline constexpr int kRootUlpMargin = 4;
+
+inline RootComponent exact_root_component(double value) { return {value, value, value}; }
+
+// value widened by `steps` nextafter steps on each side.
+inline RootComponent enclosed_root_component(double value, int steps) {
+    double lo = value;
+    double hi = value;
+    for (int i = 0; i < steps; ++i) {
+        lo = std::nextafter(lo, -std::numeric_limits<double>::infinity());
+        hi = std::nextafter(hi, std::numeric_limits<double>::infinity());
+    }
+    return {value, lo, hi};
+}
+
+// cos and sin of pi*m/n in the first octant, 0 <= m <= n/4.
+inline RootEntry first_octant_root(std::size_t m, std::size_t n) {
+    if (m == 0)
+        return {exact_root_component(1.0), exact_root_component(0.0)};
+    if (4 * m == n) {
+        // std::numbers::sqrt2 is correctly rounded, so is its half.
+        const RootComponent half_sqrt2 = enclosed_root_component(std::numbers::sqrt2 / 2, 1);
+        return {half_sqrt2, half_sqrt2};
+    }
+    const double phi = std::numbers::pi * static_cast<double>(m) / static_cast<double>(n);
+    return {enclosed_root_component(std::cos(phi), kRootUlpMargin),
+            enclosed_root_component(std::sin(phi), kRootUlpMargin)};
+}
+
+// Builds the table of a power of two n and publishes it in `slot`, unless
+// another thread got there first. Runs once per n.
+ACN_COLD inline const RootEntry* publish_root_table(std::atomic<const RootEntry*>& slot, std::size_t n) {
+    RootEntry* table = new RootEntry[n];
+    for (std::size_t j = 0; j < n; ++j) {
+        if (2 * j > n) {
+            // pi*j/n = pi - t with t = pi*(n - j)/n: cos changes sign.
+            table[j] = table[n - j];
+            const RootComponent cos_t = table[j].cos;
+            table[j].cos = {-cos_t.estimate, -cos_t.hi, -cos_t.lo};
+        } else if (4 * j > n) {
+            // pi*j/n = pi/2 - t with t = pi*(n/2 - j)/n: cos and sin swap.
+            table[j] = {table[n / 2 - j].sin, table[n / 2 - j].cos};
+        } else {
+            table[j] = first_octant_root(j, n);
+        }
+    }
+    const RootEntry* published = nullptr;
+    if (slot.compare_exchange_strong(published, table, std::memory_order_acq_rel, std::memory_order_acquire))
+        return table;
+    delete[] table;
+    return published;
+}
+
+/// The n entries omega^0, ..., omega^(n-1) for a power of two n, built on
+/// first use and shared by all threads; std::invalid_argument for any
+/// other n. The tables are never freed.
+inline const RootEntry* root_table(std::size_t n) {
+    ACN_REQUIRE(std::has_single_bit(n), std::invalid_argument, "acn: precision n must be a power of two");
+    // One slot per value of countr_zero(n), 0 to digits (n = 0, the last, is rejected above).
+    static std::atomic<const RootEntry*> tables[std::numeric_limits<std::size_t>::digits + 1] = {};
+    std::atomic<const RootEntry*>& slot = tables[std::countr_zero(n)];
+    const RootEntry* table = slot.load(std::memory_order_acquire);
+    if (table == nullptr) [[unlikely]]
+        table = publish_root_table(slot, n);
+    return table;
+}
+
+// The scale. The coefficients are summed in double as c_j * 2^-shift, and
+// the sum is multiplied by 2^shift / sqrt2^k only at the end, as
+// 2^(shift - q) * (1/sqrt2)^r with k = 2q + r: an exact power of two and at
+// most one rounded multiply. A value of moderate size then neither
+// overflows nor underflows on the way, however wide its coefficients or
+// large |k| (coefficients beyond DBL_MAX, or pow(1/sqrt2, k), made inf, 0
+// or NaN of values near 1).
+//
+// shift is 0 unless a coefficient is wider than kSummandBits bits, which
+// only a BigInt can be; then the widest is brought down to kSummandBits
+// bits, so the sum of n < 2^62 terms stays below 2^1023.
+inline constexpr long long kSummandBits = 960;
+
+// A backend whose values can exceed the double range (BigInt).
+template <class Int>
+concept WideIntBackend = requires(const Int& x, long& exp) {
+    { x.bit_length() } -> std::convertible_to<std::size_t>;
+    { x.to_double_2exp(exp) } -> std::same_as<double>;
+};
+
+template <class Int>
+long long coefficient_shift(std::span<const Int> c) {
+    if constexpr (WideIntBackend<Int>) {
+        std::size_t bits = 0;
+        for (const Int& x : c)
+            bits = std::max(bits, x.bit_length());
+        return bits > kSummandBits ? static_cast<long long>(bits) - kSummandBits : 0;
+    } else {
+        return 0;  // a machine word has at most 128 bits
+    }
+}
+
+// An exponent for std::ldexp. Any |e| beyond 2200 takes every nonzero
+// double below 2^1024 to 0 or inf anyway.
+inline int clamp_exponent(long long e) { return static_cast<int>(std::clamp<long long>(e, -2200, 2200)); }
+
+// c * 2^-shift, rounded to nearest; within one ulp if that is subnormal
+// (rounded to 53 bits first, then by std::ldexp).
+template <class Int>
+double scaled_to_double(const Int& c, long long shift) {
+    if constexpr (WideIntBackend<Int>) {
+        if (shift != 0) {
+            long exp = 0;
+            const double mantissa = c.to_double_2exp(exp);
+            return std::ldexp(mantissa, clamp_exponent(exp - shift));
+        }
+    }
+    return c.to_double();
+}
+
+// 2^shift / sqrt2^k = 2^exponent * (odd ? 1/sqrt2 : 1).
+struct ScaleFactor {
+    int exponent;
+    bool odd;
+};
+
+// q = k >> 1 is floor(k/2), an arithmetic shift: k is never negated, so the
+// minimum k is fine.
+inline ScaleFactor scale_factor(long long shift, ScaleExp k) {
+    return {clamp_exponent(shift - (static_cast<long long>(k) >> 1)), (k & 1) != 0};
+}
+
+/// to_complex() of sum_j c_j omega^j / sqrt2^k.
+template <class Int>
+std::complex<double> approximate(std::span<const Int> c, ScaleExp k) {
+    const RootEntry* roots = root_table(c.size());
+    const long long shift = coefficient_shift(c);
+    double re = 0.0;
+    double im = 0.0;
+    for (std::size_t j = 0; j < c.size(); ++j) {
+        if (c[j].is_zero())
+            continue;
+        const double x = scaled_to_double(c[j], shift);
+        re += x * roots[j].cos.estimate;
+        im += x * roots[j].sin.estimate;
+    }
+    const ScaleFactor scale = scale_factor(shift, k);
+    if (scale.odd) {
+        re *= std::numbers::sqrt2 / 2;
+        im *= std::numbers::sqrt2 / 2;
+    }
+    return {std::ldexp(re, scale.exponent), std::ldexp(im, scale.exponent)};
+}
+
+}  // namespace acn::detail

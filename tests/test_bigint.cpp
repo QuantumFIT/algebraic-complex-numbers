@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -59,6 +61,18 @@ TEST_CASE("BigInt half_sum and half_difference halve the sum and the difference"
 
 TEST_CASE("BigInt shift_left matches multiplication by a power of two", "[bigint]") {
     REQUIRE(BigInt(3).shift_left(4) == BigInt(48));
+}
+
+TEST_CASE("BigInt bit_length counts the bits of the magnitude", "[bigint]") {
+    REQUIRE(BigInt(0).bit_length() == 1);  // mpz_sizeinbase's convention
+    REQUIRE(BigInt(1).bit_length() == 1);
+    REQUIRE(BigInt(-5).bit_length() == 3);
+    for (int e : {1, 62, 63, 64, 65, 127, 128, 1000}) {
+        const BigInt p = BigInt(1).shift_left(e);
+        REQUIRE(p.bit_length() == static_cast<std::size_t>(e) + 1);
+        REQUIRE((p - BigInt(1)).bit_length() == static_cast<std::size_t>(e));
+        REQUIRE((-p).bit_length() == static_cast<std::size_t>(e) + 1);
+    }
 }
 
 TEST_CASE("BigInt ordering and equality", "[bigint]") {
@@ -199,4 +213,94 @@ TEST_CASE("BigInt hash_value is not symmetric in k and c_0 and is precision-inde
             REQUIRE(v.widen(m) == v);
             REQUIRE(acn::hash_value(v.widen(m)) == acn::hash_value(v));
         }
+}
+
+// L9 (#35): to_double() truncated (mpz_get_d) while Checked<i64> rounds to
+// nearest, so the backends disagreed, e.g. on to_complex() of 2^54 + 3.
+TEST_CASE("BigInt::to_double rounds to nearest like Checked<i64>", "[bigint]") {
+    std::mt19937_64 rng(35);
+    for (int trial = 0; trial < 20000; ++trial) {
+        const int bits = 1 + static_cast<int>(rng() % 63);  // every magnitude, most need rounding
+        const i64 magnitude = static_cast<i64>(rng() >> (64 - bits));
+        const i64 x = (rng() & 1) != 0 ? magnitude : -magnitude;
+        REQUIRE(BigInt(x).to_double() == CheckedI64(x).to_double());
+    }
+    const i64 p53 = i64(1) << 53;
+    const i64 p54 = i64(1) << 54;
+    for (i64 x : {p53 + 1, p53 + 3, p54 + 2, p54 + 3, p54 + 6, -(p53 + 1), -(p54 + 6),
+                  std::numeric_limits<i64>::max(), std::numeric_limits<i64>::min()}) {
+        INFO("x = " << x);
+        REQUIRE(BigInt(x).to_double() == CheckedI64(x).to_double());
+    }
+    REQUIRE(BigInt(p54 + 3).to_double() == 18014398509481988.0);  // was ...984
+}
+
+TEST_CASE("BigInt::to_double rounds ties to even beyond i64, and overflows to inf", "[bigint]") {
+    std::mt19937_64 rng(36);
+    for (int trial = 0; trial < 5000; ++trial) {
+        // m * 2^s plus a remainder below 2^s, m a 53-bit mantissa.
+        const i64 m = (i64(1) << 52) | static_cast<i64>(rng() >> 12);
+        const int s = 1 + static_cast<int>(rng() % 960);
+        const BigInt base = BigInt(m).shift_left(s);
+        const BigInt half = BigInt(1).shift_left(s - 1);
+        const double down = std::ldexp(static_cast<double>(m), s);
+        const double up = std::ldexp(static_cast<double>(m + 1), s);
+        auto check = [](const BigInt& x, double expected) {
+            REQUIRE(x.to_double() == expected);
+            REQUIRE((-x).to_double() == -expected);
+        };
+        INFO("m = " << m << ", s = " << s);
+        check(base, down);
+        check(base + half - BigInt(1), down);
+        check(base + half, m % 2 == 0 ? down : up);  // exactly halfway
+        check(base + half + BigInt(1), up);
+    }
+
+    const double max = std::numeric_limits<double>::max();  // 2^1024 - 2^971
+    const double inf = std::numeric_limits<double>::infinity();
+    const BigInt top = BigInt(1).shift_left(1024);
+    const BigInt half_ulp = BigInt(1).shift_left(970);
+    REQUIRE((top - half_ulp - half_ulp).to_double() == max);
+    REQUIRE((top - half_ulp - BigInt(1)).to_double() == max);
+    REQUIRE((top - half_ulp).to_double() == inf);  // halfway; max has an odd mantissa
+    REQUIRE((-top).to_double() == -inf);
+    REQUIRE(BigInt(1).shift_left(5000).to_double() == inf);
+}
+
+TEST_CASE("BigInt::to_double_2exp returns the rounded mantissa and exponent", "[bigint]") {
+    long exp = -1;
+    REQUIRE(BigInt(0).to_double_2exp(exp) == 0.0);
+    REQUIRE(exp == 0);
+    REQUIRE(BigInt(-3).to_double_2exp(exp) == -0.75);
+    REQUIRE(exp == 2);
+    // 2^54 + 3 rounds to 2^54 + 4 = (0.5 + 2^-53) * 2^55.
+    REQUIRE(BigInt((i64(1) << 54) + 3).to_double_2exp(exp) == 0.5 + 0x1p-53);
+    REQUIRE(exp == 55);
+    // 2^5000 - 1 rounds up to 2^5000 = 0.5 * 2^5001.
+    REQUIRE((BigInt(1).shift_left(5000) - BigInt(1)).to_double_2exp(exp) == 0.5);
+    REQUIRE(exp == 5001);
+}
+
+TEST_CASE("to_complex and to_interval agree between BigInt and Checked<i64>", "[bigint][differential]") {
+    // The L9 MWE: 2^54 + 3 alone.
+    const i64 x = (i64(1) << 54) + 3;
+    REQUIRE(Acn<4, BigInt>::from_ints({x, 0, 0, 0}, 0).to_complex() ==
+            Acn<4, CheckedI64>::from_ints({x, 0, 0, 0}, 0).to_complex());
+
+    std::mt19937_64 rng(37);
+    std::uniform_int_distribution<i64> dist(-(i64(1) << 61), i64(1) << 61);
+    std::uniform_int_distribution<int> k_dist(-40, 40);
+    for (int trial = 0; trial < 500; ++trial) {
+        std::array<i64, 4> coeffs{dist(rng), dist(rng), dist(rng), dist(rng)};
+        const acn::ScaleExp k = k_dist(rng);
+        auto small = Acn<4, CheckedI64>::from_ints(coeffs, k);
+        auto big = Acn<4, BigInt>::from_ints(coeffs, k);
+        REQUIRE(small.to_complex() == big.to_complex());
+        auto small_iv = acn::to_interval(small);
+        auto big_iv = acn::to_interval(big);
+        REQUIRE(small_iv.re.lo == big_iv.re.lo);
+        REQUIRE(small_iv.re.hi == big_iv.re.hi);
+        REQUIRE(small_iv.im.lo == big_iv.im.lo);
+        REQUIRE(small_iv.im.hi == big_iv.im.hi);
+    }
 }
