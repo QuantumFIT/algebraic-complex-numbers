@@ -441,8 +441,11 @@ private:
     // v / sqrt(2) = sqrt(2) * v / 2 is zero except a = (v_0 + v_1)/2 at
     // index N/4 and b = (v_1 - v_0)/2 at 3N/4, so v = (a - b, a + b) at
     // k + 1. Nothing is computed for a value off the image, so that never
-    // flags overflow. For M = 1, 1 + i does not divide an odd integer, and
-    // for M >= 4, R_M contains sqrt(2): neither has such values.
+    // flags overflow. At the maximum k, k + 1 does not fit: such a value
+    // is not in the image either (nullopt, not std::overflow_error, so the
+    // answer does not depend on M). For M = 1, 1 + i does not divide an
+    // odd integer, and for M >= 4, R_M contains sqrt(2): neither has such
+    // values.
     template <std::size_t M>
     std::optional<Acn<M, Int>> narrow_off_sublattice() const {
         if constexpr (M == 2 && N >= 4) {
@@ -450,7 +453,9 @@ private:
             for (std::size_t j = 0; j < N; ++j)
                 if (j != q && j != 3 * q && !c_[j].is_zero())
                     return std::nullopt;
-            const ScaleExp k = detail::scale_exp_add(k_, 1);
+            ScaleExp k;
+            if (__builtin_add_overflow(k_, 1, &k))
+                return std::nullopt;
             const std::array<Int, 2> v{c_[q] - c_[3 * q], c_[q] + c_[3 * q]};
             return Acn<2, Int>::from_coeffs(std::span<const Int>(v), k);
         } else {
