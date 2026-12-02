@@ -183,11 +183,21 @@ inline bool well_formed_varints(const std::vector<std::uint8_t>& in, std::size_t
 // varint, or is nullopt, with Int's overflow flag set, if Int cannot hold
 // the value. This one works for any IntBackend, through to_string() and
 // parse(): the digits are converted to and from 7-bit groups in O(d^2) for
-// d digits, also for a long varint in untrusted input, so a backend for
-// wide numbers should bring its own codec. Checked<Word>, and a backend with
-// its own append_zigzag_varint/from_zigzag_varint (BigInt), use those below.
+// d digits, so a backend for wide numbers should bring its own codec.
+// Before it converts a long varint, read() asks Int::parse for a power of
+// ten that |c| is known to reach, of c's sign. For a fixed-width backend,
+// whose values form a range around 0, a rejected probe means it cannot
+// hold c either. The converse does not hold, but the power grows with the
+// varint's length, so such a backend rejects the probe, in O(d), for any
+// varint more than a few bytes longer than its width (for i128: from 20
+// bytes on), and a long varint in untrusted input costs it no conversion.
+// Checked<Word>, and a backend with its own
+// append_zigzag_varint/from_zigzag_varint (BigInt), use those below.
 template <class Int>
 struct DecimalZigzagCodec {
+    // Varints up to this long are converted without the probe.
+    static constexpr std::size_t kProbeAbove = 16;
+
     static void write(std::vector<std::uint8_t>& out, const Int& c) {
         // Zero first: its text could be "-0", which the borrow below for a
         // negative c would take past the end of groups.
@@ -237,6 +247,15 @@ struct DecimalZigzagCodec {
     }
 
     static std::optional<Int> read(std::span<const std::uint8_t> bytes) {
+        if (bytes.size() > kProbeAbove) {
+            // The varint is minimal, so z >= 2^(7(g - 1)) for g bytes, and
+            // |c| >= z / 2 >= 2^(7g - 8) >= 10^m for m = (7g - 8) * 3/10.
+            const std::size_t m = (7 * bytes.size() - 8) * 3 / 10;
+            std::string probe((bytes[0] & 1) != 0 ? "-1" : "1");
+            probe.append(m, '0');
+            if (!Int::parse(probe))  // flags the number it cannot hold
+                return std::nullopt;
+        }
         std::vector<std::uint8_t> groups;  // z, least significant first
         for (const std::uint8_t byte : bytes)
             groups.push_back(static_cast<std::uint8_t>(byte & 0x7f));

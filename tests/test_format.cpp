@@ -502,7 +502,69 @@ struct NegativeZeroText {
     std::string to_string() const { return "-0"; }
 };
 
+// A backend for the generic codec's read() that records the length of
+// each text it is asked to parse, and holds what CheckedI64 holds.
+struct ParseLog {
+    inline static std::vector<std::size_t> lengths;
+    static std::optional<ParseLog> parse(std::string_view text) {
+        lengths.push_back(text.size());
+        if (!CheckedI64::parse(text))
+            return std::nullopt;
+        return ParseLog{};
+    }
+};
+
 }  // namespace
+
+// The generic codec converted a varint of any length to decimal, in time
+// quadratic in its length, before Int::parse could reject it: 16000 bytes
+// took a second. A probe for 10^m <= |c| now rejects it for a fixed-width
+// backend in linear time, and lets through any value that the backend holds.
+TEST_CASE("the generic coefficient codec rejects a long varint without converting it", "[format][overflow]") {
+    using acn::format_detail::DecimalZigzagCodec;
+    Bytes huge(100000, 0xff);  // z = 2^700000 - 1, a negative c
+    huge.back() = 0x7f;
+    for (const bool negative : {true, false}) {
+        INFO("negative: " << negative);
+        huge.front() = negative ? 0xff : 0xfe;
+        ParseLog::lengths.clear();
+        CheckedI64::clear_overflow();
+        REQUIRE_FALSE(DecimalZigzagCodec<ParseLog>::read(huge).has_value());
+        REQUIRE(CheckedI64::overflow_seen());
+        CheckedI64::clear_overflow();
+        // Only the probe was parsed: -10^m or 10^m, m = (7 * 100000 - 8) * 3/10
+        // = 209997 (the decimal conversion would have ~210000 digits too, but
+        // take minutes).
+        REQUIRE(ParseLog::lengths == std::vector<std::size_t>{209997 + (negative ? 2u : 1u)});
+    }
+
+    // Values that the backend holds pass the probe: the ends of i128 and two
+    // values below them, in 18 and 19 bytes, and BigInt values of any length.
+    const auto i128_min = static_cast<acn::i128>(acn::u128{1} << 127);  // no numeric_limits in strict mode
+    for (const acn::i128 v : {i128_min, ~i128_min, i128_min / 3, ~i128_min / 5}) {
+        const Bytes bytes = encoded<acn::format_detail::ZigzagCodec<acn::CheckedI128>>(acn::CheckedI128(v));
+        REQUIRE(bytes.size() > DecimalZigzagCodec<acn::CheckedI128>::kProbeAbove);
+        REQUIRE(DecimalZigzagCodec<acn::CheckedI128>::read(bytes) == acn::CheckedI128(v));
+    }
+    REQUIRE_FALSE(acn::CheckedI128::overflow_seen());
+    // A rejected probe means c does not fit, but not the other way round: a
+    // c just beyond i128 passes the probe (10^37 in 19 bytes), and the full
+    // conversion rejects it. From 20 bytes on, the probe (10^39) fails.
+    Bytes beyond(18, 0x80);  // z = 2^129, c = 2^128
+    beyond.push_back(0x08);
+    REQUIRE_FALSE(DecimalZigzagCodec<acn::CheckedI128>::read(beyond).has_value());
+    REQUIRE(acn::CheckedI128::overflow_seen());
+    acn::CheckedI128::clear_overflow();
+#if defined(ACN_WITH_GMP)
+    for (const int bits : {120, 121, 127, 128, 1000, 4097}) {
+        const acn::BigInt power = acn::BigInt(1).shift_left(bits);
+        for (const acn::BigInt& v : {power - acn::BigInt(1), -power}) {
+            const Bytes bytes = encoded<acn::format_detail::ZigzagCodec<acn::BigInt>>(v);
+            REQUIRE(DecimalZigzagCodec<acn::BigInt>::read(bytes) == v);
+        }
+    }
+#endif
+}
 
 // The generic codec borrowed past the end of its groups for "-0" (a heap
 // overflow under ASan); zero is one 0 byte whatever its text.
