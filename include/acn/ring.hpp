@@ -122,9 +122,12 @@ ACN_INLINE void take_value(Int& out, Int& src) noexcept {
 // The coefficients 0, 2, 4, ... of the negacyclic product x * y (size m,
 // m even) into out (size m/2), when the odd ones are known to be zero, as
 // for x * tau(x): only the terms x[t] * y[u] with t + u even are formed.
-// out must not alias x or y.
+// out must not alias x or y. Forced inline: otherwise GCC 13 keeps it,
+// and with it NormDivisor's constructor, out of line, and field_norm runs
+// on a runtime n instead of Acn<N>'s constant one (divide_exact on
+// Acn<4, CheckedI64>: 1388 instructions a call, 779 inlined).
 template <class Int>
-void even_half_of_product(std::span<Int> out, std::span<const Int> x, std::span<const Int> y) {
+ACN_INLINE void even_half_of_product(std::span<Int> out, std::span<const Int> x, std::span<const Int> y) {
     const std::size_t m = x.size();
     ACN_ASSERT(y.size() == m && out.size() == m / 2);
     for (auto& value : out)
