@@ -26,6 +26,11 @@
 
 namespace acn::inline ACN_ABI_NAMESPACE {
 
+// BigInt(i64), fits_i64 and to_i64_unchecked go through GMP's *_si
+// functions, which take a long: on an LLP64 platform (64-bit Windows, a
+// 32-bit long) they would silently truncate.
+static_assert(sizeof(long) == sizeof(i64), "acn::BigInt needs a 64-bit long (an LP64 platform)");
+
 /// Arbitrary-precision integer backend (GMP mpz_t RAII wrapper);
 /// IntBackend-conforming, drop-in for Checked<Word> when it overflows.
 class BigInt {

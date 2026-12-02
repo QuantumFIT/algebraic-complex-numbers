@@ -9,8 +9,8 @@ packages, and model checkers — anywhere floating point's rounding error and
 lack of canonical form (`1/sqrt(2)*sqrt(2) != 1`) are disqualifying.
 
 See [`docs/DESIGN.md`](docs/DESIGN.md) for the full design rationale and
-[`docs/PLAN.md`](docs/PLAN.md) / [`PROGRESS.md`](PROGRESS.md) for
-implementation status and history.
+[`docs/PLAN.md`](docs/PLAN.md) for the implementation plan it was built
+from.
 
 ## What it provides
 
@@ -287,20 +287,19 @@ QFT circuit, `CNOT == (I⊗H) CZ (I⊗H)`, echelon-basis rank tracking — live 
 ## Project layout
 
 ```
-include/acn/     Public headers (header-only library)
-src/              (reserved; currently empty — no legacy prototype in this repo)
+include/acn/      Public headers (header-only library)
+cmake/            FindGMP.cmake and the package config template
 tests/            Catch2 test suite, plus tests/reference/ (independent symbolic oracle)
 bench/            Benchmark programs (bench_arith, bench_hash, bench_matmul, bench_circuit)
 docs/DESIGN.md    Design document (math model, canonical form, performance rationale)
 docs/PLAN.md      Implementation plan / phases
-PROGRESS.md       Session-by-session progress log
 ```
 
 ## Status
 
-Under active development; see `PROGRESS.md` for what is implemented,
-verified, and still outstanding. There is no stability guarantee on the
-API yet.
+Under active development; there is no stability guarantee on the API yet
+(the CMake package is version 0.1). Known limitations are listed in
+[`docs/DESIGN.md`](docs/DESIGN.md) §12.
 
 ## License
 

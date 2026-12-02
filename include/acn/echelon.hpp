@@ -55,7 +55,10 @@ class EchelonBasis {
         std::size_t pivot_col;
     };
 
-    std::vector<Row> rows_;  // sorted by pivot_col, ascending
+    // In insertion order, not sorted by pivot_col: each row is zero in the
+    // pivot columns of the rows inserted before it (insert eliminates
+    // them), so the pivot columns are distinct.
+    std::vector<Row> rows_;
     std::size_t width_;
 
 public:

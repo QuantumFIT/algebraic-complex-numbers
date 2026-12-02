@@ -36,6 +36,30 @@ TEST_CASE("constants", "[static]") {
     REQUIRE(Acn4::omega(8) == Acn4::one());   // omega^(2n) == 1
     REQUIRE(Acn4::omega(2) == Acn4::imag());  // omega^(n/2) == i
     REQUIRE(Acn4::omega(4) == -Acn4::one());  // omega^n == -1
+    // DESIGN.md §2.2 (D1, #42): 2 == -i (1 + i)^2, not -i sqrt(2)^2.
+    const Acn4 one_plus_i = Acn4::one() + Acn4::imag();
+    REQUIRE(-Acn4::imag() * one_plus_i * one_plus_i == Acn4::one() + Acn4::one());
+    REQUIRE_FALSE(-Acn4::imag() * Acn4::sqrt2() * Acn4::sqrt2() == Acn4::one() + Acn4::one());
+}
+
+// D1 (#42): DESIGN.md promised constexpr constants, and gates.hpp said
+// C++20 forbids them. They are constexpr now (with a Checked backend).
+constexpr Acn4 kInvSqrt2 = Acn4::inv_sqrt2();
+static_assert(Acn4::one().is_one() && Acn4::zero().is_zero());
+static_assert(Acn4::sqrt2().scale_exp() == -1 && Acn4::sqrt2().coeffs()[0] == CheckedI64(1));
+static_assert(kInvSqrt2 != Acn4::sqrt2() && Acn4::sqrt2() < kInvSqrt2);  // (k, c) order: k = -1 < 1
+static_assert(Acn4::imag().coeffs()[2] == CheckedI64(1) && !Acn4::imag().is_one());
+static_assert(CheckedI64(2) + CheckedI64(3) * CheckedI64(-4) - CheckedI64(1) == CheckedI64(-11));
+static_assert(-CheckedI64(5) == CheckedI64(-5));
+
+TEST_CASE("the constexpr constants equal the computed values", "[static]") {
+    // sqrt2() writes its canonical form (1, 0, ...)/sqrt2^-1 directly;
+    // canonicalizing omega^(N/4) - omega^(3N/4) must give the same.
+    REQUIRE(Acn4::sqrt2() == Acn4::from_ints({0, 1, 0, -1}, 0));
+    REQUIRE(Acn<8, CheckedI64>::sqrt2() == Acn<8, CheckedI64>::from_ints({0, 0, 1, 0, 0, 0, -1, 0}, 0));
+    REQUIRE(Acn<16, CheckedI64>::sqrt2() == Acn<16, CheckedI64>::omega(4) - Acn<16, CheckedI64>::omega(12));
+    REQUIRE(kInvSqrt2 * Acn4::sqrt2() == Acn4::one());
+    REQUIRE(Acn4::imag() == Acn4::omega(2));
 }
 
 // M12 (#25): is_one had no direct test.

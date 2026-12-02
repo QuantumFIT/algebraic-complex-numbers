@@ -54,7 +54,9 @@ struct unsigned_word<i128> {
 // does not throw or abort; it sets a thread-local sticky flag that a driver
 // polls at a checkpoint and reacts to (typically: restart the computation
 // with a bignum backend). This keeps the checked type usable as a drop-in
-// operand in expressions without threading Status through every operator.
+// operand in expressions without threading a status through every operator.
+// The flag is per thread and per Word: CheckedI64 and CheckedI128 have
+// separate flags, and a parallel driver polls the flag in every worker.
 template <class Word>
 /// Machine-word integer with overflow-checked arithmetic; overflow sets a
 /// thread-local sticky flag (see overflow_seen()) rather than trapping.
@@ -84,21 +86,21 @@ public:
         ACN_STAT_INC(overflow_flags_seen);
     }
 
-    friend Checked operator+(Checked a, Checked b) {
+    friend constexpr Checked operator+(Checked a, Checked b) {
         Word result;
         if (__builtin_add_overflow(a.word_, b.word_, &result))
             mark_overflow();
         return Checked(result);
     }
 
-    friend Checked operator-(Checked a, Checked b) {
+    friend constexpr Checked operator-(Checked a, Checked b) {
         Word result;
         if (__builtin_sub_overflow(a.word_, b.word_, &result))
             mark_overflow();
         return Checked(result);
     }
 
-    friend Checked operator*(Checked a, Checked b) {
+    friend constexpr Checked operator*(Checked a, Checked b) {
         Word result;
         if (__builtin_mul_overflow(a.word_, b.word_, &result))
             mark_overflow();
@@ -107,22 +109,24 @@ public:
 
     // -min does not fit: flagged, and the result wraps to min (computed as
     // 0 - word_ with the overflow builtin, so there is no signed-overflow UB).
-    Checked operator-() const {
+    // The operators are constexpr: an overflow in a constant expression is
+    // a compile error (mark_overflow is not constexpr).
+    constexpr Checked operator-() const {
         Word result;
         if (__builtin_sub_overflow(Word(0), word_, &result))
             mark_overflow();
         return Checked(result);
     }
 
-    Checked& operator+=(Checked other) { return *this = *this + other; }
-    Checked& operator-=(Checked other) { return *this = *this - other; }
-    Checked& operator*=(Checked other) { return *this = *this * other; }
+    constexpr Checked& operator+=(Checked other) { return *this = *this + other; }
+    constexpr Checked& operator-=(Checked other) { return *this = *this - other; }
+    constexpr Checked& operator*=(Checked other) { return *this = *this * other; }
 
     friend bool operator==(Checked a, Checked b) = default;
     friend std::strong_ordering operator<=>(Checked a, Checked b) = default;
 
-    bool is_zero() const { return word_ == 0; }
-    bool is_even() const { return (word_ & 1) == 0; }
+    constexpr bool is_zero() const { return word_ == 0; }
+    constexpr bool is_even() const { return (word_ & 1) == 0; }
 
     // Requires is_even(); C++20 guarantees arithmetic (sign-preserving)
     // right shift on signed integers, and division is exact here so the

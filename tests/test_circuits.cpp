@@ -82,8 +82,8 @@ TEST_CASE("2-qubit QFT circuit matches the closed-form DFT matrix", "[circuits]"
 
     // Closed form: QFT[j][k] = (1/sqrt2)^2 * omega(2*j*k), which for
     // ring size N=4 gives exactly the standard 4-point DFT matrix (values
-    // 1, i, -1, -i), derived in PROGRESS.md's session notes and checked
-    // here entry-by-entry against the circuit above.
+    // 1, i, -1, -i), checked here entry-by-entry against the circuit
+    // above.
     Mat qft_closed_form(4, 4);
     Acn4 scale = pow_inv_sqrt2(2);
     for (std::size_t j = 0; j < 4; ++j)

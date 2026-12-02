@@ -183,7 +183,7 @@ TEST_CASE("adjoint is conjugate-transpose and (A B)^dagger == B^dagger A^dagger"
 
 TEST_CASE("a simple unitary built by hand satisfies U U^dagger == I", "[matrix]") {
     // The Hadamard-like matrix (1/sqrt2)[[1,1],[1,-1]] over Acn<4>, built
-    // directly here (gates.hpp doesn't exist yet -- Phase 8/9.3).
+    // directly here rather than with gates::H, so this tests Matrix alone.
     auto s = Acn4::inv_sqrt2();
     Mat h(2, 2);
     h.at(0, 0) = s;
