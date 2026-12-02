@@ -175,7 +175,7 @@ TEST_CASE("equality matches the representation, and equal values hash equally", 
         REQUIRE(acn::hash_value(derived) == acn::hash_value(x));
         REQUIRE((x == y) == same_representation(x, y));
         seen.insert(derived);
-        seen.insert(x);
+        REQUIRE_FALSE(seen.insert(x).second);  // derived == x is in the set already
     }
     REQUIRE(seen.size() <= 300);
 }

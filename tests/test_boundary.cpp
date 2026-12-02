@@ -102,6 +102,14 @@ void check_result(const char* op, const Acn<N, CheckedI64>& got, const Acn<N, Bi
     CheckedI64::clear_overflow();
 }
 
+// The flag is as it was before the operation op (which must not touch it).
+// Checked after every operation: an operation that sets the flag followed
+// by one that clears it would leave the final flag as it was.
+void require_flag_unchanged(const char* op, bool initially) {
+    INFO(op << " changed the flag, which was " << (initially ? "set" : "clear"));
+    REQUIRE(CheckedI64::overflow_seen() == initially);
+}
+
 // Predicates, comparisons, hashing and formatting of a value: never touch
 // the flag (set or clear) and give BigInt's answers.
 template <std::size_t N>
@@ -114,25 +122,43 @@ void check_flag_hygiene(const Pair<N>& a, const Pair<N>& b) {
         const auto& x = a.checked;
         const auto& y = b.checked;
         REQUIRE(x.is_zero() == a.exact.is_zero());
+        require_flag_unchanged("is_zero", initially);
         REQUIRE(x.is_one() == a.exact.is_one());
+        require_flag_unchanged("is_one", initially);
         REQUIRE(x.is_real() == a.exact.is_real());
+        require_flag_unchanged("is_real", initially);
         REQUIRE(x.is_integer() == a.exact.is_integer());
+        require_flag_unchanged("is_integer", initially);
         REQUIRE(x.is_rational() == a.exact.is_rational());
+        require_flag_unchanged("is_rational", initially);
         REQUIRE(x.is_monomial_unit() == a.exact.is_monomial_unit());
+        require_flag_unchanged("is_monomial_unit", initially);
         REQUIRE((x == y) == (a.exact == b.exact));
+        require_flag_unchanged("==", initially);
         REQUIRE(((x <=> y) == 0) == (a.exact == b.exact));
+        require_flag_unchanged("<=>", initially);
         (void)acn::hash_value(x);
+        require_flag_unchanged("hash_value", initially);
         (void)x.to_complex();
+        require_flag_unchanged("to_complex", initially);
         (void)acn::to_interval(x);
+        require_flag_unchanged("to_interval", initially);
         std::ostringstream text;
         text << x;
+        require_flag_unchanged("operator<<", initially);
         std::ostringstream exact_text;
         exact_text << a.exact;
+        require_flag_unchanged("operator<< (BigInt)", initially);
         REQUIRE(text.str().substr(0, text.str().find("  #")) ==
                 exact_text.str().substr(0, exact_text.str().find("  #")));
-        REQUIRE(acn::deserialize<N, CheckedI64>(acn::serialize(x)) == std::optional(x));
+        const auto bytes = acn::serialize(x);
+        require_flag_unchanged("serialize", initially);
+        const auto back = acn::deserialize<N, CheckedI64>(bytes);
+        require_flag_unchanged("deserialize", initially);
+        REQUIRE(back == std::optional(x));
+        require_flag_unchanged("== (optional)", initially);
         REQUIRE(acn::try_narrow<N>(a.exact).has_value());
-        REQUIRE(CheckedI64::overflow_seen() == initially);
+        require_flag_unchanged("try_narrow", initially);
     }
     CheckedI64::clear_overflow();
 }
@@ -226,6 +252,9 @@ void run_matrix(std::uint64_t seed, int rounds) {
             for (std::size_t c = 0; c < exact.cols(); ++c)
                 fits = fits && acn::try_narrow<4>(exact.at(r, c)).has_value();
         INFO(op << ": flagged " << flagged);
+        // Overflow may make the cells meaningless, but not change the shape.
+        REQUIRE(got.rows() == exact.rows());
+        REQUIRE(got.cols() == exact.cols());
         if (!fits)
             REQUIRE(flagged);
         if (!flagged)
@@ -293,12 +322,17 @@ void run_dynamic(std::uint64_t seed, int rounds) {
             if (initially)
                 CheckedI64::mark_overflow();
             REQUIRE((ac == bc) == (ab == bb));
+            require_flag_unchanged("==", initially);
             REQUIRE(((ac <=> bc) == 0) == (ab == bb));
+            require_flag_unchanged("<=>", initially);
             REQUIRE(ac.is_real() == ab.is_real());
+            require_flag_unchanged("is_real", initially);
             REQUIRE(ac.is_integer() == ab.is_integer());
+            require_flag_unchanged("is_integer", initially);
             REQUIRE(ac.is_monomial_unit() == ab.is_monomial_unit());
+            require_flag_unchanged("is_monomial_unit", initially);
             (void)acn::hash_value(ac);
-            REQUIRE(CheckedI64::overflow_seen() == initially);
+            require_flag_unchanged("hash_value", initially);
         }
         CheckedI64::clear_overflow();
 
@@ -318,18 +352,21 @@ void run_dynamic(std::uint64_t seed, int rounds) {
 
 }  // namespace
 
-TEST_CASE("boundary values: Acn<N, CheckedI64> flags iff BigInt does not fit, else agrees", "[overflow][differential]") {
+TEST_CASE("boundary values: Acn<N, CheckedI64> flags every result that does not fit, and unflagged ones match BigInt",
+          "[overflow][differential]") {
     run_static<2>(0xB0A2, 1500);
     run_static<4>(0xB0A4, 3000);
     run_static<8>(0xB0A8, 1500);
 }
 
-TEST_CASE("boundary values: Matrix products flag iff a BigInt cell does not fit, else agree",
+TEST_CASE("boundary values: Matrix products flag every result with a cell that does not fit, and unflagged ones "
+          "match BigInt",
           "[overflow][differential][matrix]") {
     run_matrix(0xB0AA, 600);
 }
 
-TEST_CASE("boundary values: AcnDyn of mixed precisions flags iff BigInt does not fit, else agrees",
+TEST_CASE("boundary values: AcnDyn of mixed precisions flags every result that does not fit, and unflagged ones "
+          "match BigInt",
           "[overflow][differential][dynamic]") {
     run_dynamic(0xB0AD, 2000);
 }
