@@ -147,7 +147,7 @@ TEST_CASE("Checked<i64> divide_exact(INT64_MIN, -1) is flagged instead of trappi
     auto in_range = CheckedI64(kMin + 1).divide_exact(CheckedI64(opaque_divisor));
     REQUIRE(in_range.has_value());
     REQUIRE(in_range->value() == kMax);
-    REQUIRE(CheckedI64(-12).divide_exact(CheckedI64(opaque_divisor))->value() == 12);
+    REQUIRE(CheckedI64(-12).divide_exact(CheckedI64(opaque_divisor)) == CheckedI64(12));
     REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
 
