@@ -312,7 +312,7 @@ TEST_CASE("binary deserialize rejects truncated or mismatched-precision input", 
     REQUIRE_FALSE(acn::deserialize<8, CheckedI64>(bytes).has_value());  // precision mismatch
 
     auto truncated = bytes;
-    truncated.resize(truncated.size() - 1);
+    truncated.pop_back();
     REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(truncated).has_value());
 }
 
