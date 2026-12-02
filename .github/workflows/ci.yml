@@ -41,6 +41,13 @@ jobs:
             stats: OFF
             cmake_build_type: Debug
             cxx_flags: -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+          # The whole suite with a 64-bit scale exponent k (ACN_SCALE_EXP_64).
+          - compiler: g++
+            build_type: Release k64
+            gmp: ON
+            stats: OFF
+            cmake_build_type: Release
+            cmake_options: -DACN_SCALE_EXP_64=ON
 
     steps:
       - uses: actions/checkout@v4
@@ -77,7 +84,8 @@ jobs:
             -DACN_WITH_GMP=${{ matrix.gmp }} \
             -DACN_STATS=${{ matrix.stats }} \
             -DACN_BUILD_BENCH=${{ matrix.stats }} \
-            -DACN_WERROR=ON
+            -DACN_WERROR=ON \
+            ${{ matrix.cmake_options }}
 
       - name: Build
         run: cmake --build build

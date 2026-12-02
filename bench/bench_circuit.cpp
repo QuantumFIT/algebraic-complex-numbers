@@ -19,10 +19,9 @@
 // identity on the rest -- still a genuine multi-gate-type composite
 // circuit, just not a full recursive QFT-q.
 //
-// ACN_STATS is force-enabled for this one translation unit (regardless
-// of the project's global ACN_STATS build option) so canonicalization
-// iteration counts are actually available to report.
-#define ACN_STATS 1
+// The canonicalization counts come from acn::stats, so configure with
+// -DACN_STATS=ON to get them; without it they print as 0. ACN_STATS is a
+// program-wide setting (config.hpp), so it is not #defined here.
 
 #include <array>
 #include <cstdio>
@@ -139,6 +138,8 @@ void bench_circuit_size(std::size_t q) {
 }  // namespace
 
 int main() {
+    if (!ACN_STATS)
+        std::printf("ACN_STATS is off: the counters below are 0 (configure with -DACN_STATS=ON)\n");
     for (std::size_t q = 1; q <= 4; ++q)
         bench_circuit_size(q);
     return 0;

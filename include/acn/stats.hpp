@@ -3,7 +3,9 @@
 // Instrumentation counters (PLAN.md §8.3): operation counts,
 // canonicalization iterations, mul_by_sqrt2 invocations, scale-alignment
 // distance, widenings/narrowings, overflow flags seen, bignum promotions.
-// Off by default (ACN_STATS=0, set in config.hpp); every ACN_STAT_* site
+// Off by default (ACN_STATS=0, set in config.hpp). ACN_STATS is a
+// program-wide setting: set it for the whole build (CMake option
+// ACN_STATS), not in one source file. Every ACN_STAT_* site
 // compiles to nothing at all when off, not just "cheap" -- the macros
 // themselves are `((void)0)`, so there's no counters() call, no branch, no
 // thread_local access to elide.
@@ -20,7 +22,7 @@
 #include "acn/config.hpp"
 #include "acn/types.hpp"
 
-namespace acn::stats {
+namespace acn::inline ACN_ABI_NAMESPACE::stats {
 
 struct Counters {
     u64 add_count = 0;

@@ -120,13 +120,16 @@ TEST_CASE("the decoders accept large in-range Checked<i64> coefficients without 
 // decoded as exactly 1, and read_varint dropped the bits of a 10th byte, so
 // an n of 4 + 2^64 decoded as 4.
 TEST_CASE("the decoders reject a k outside ScaleExp and varints beyond 64 bits", "[format][overflow]") {
-    STATIC_REQUIRE(sizeof(acn::ScaleExp) == 4);  // see test_scale_exp for both widths
-    REQUIRE_FALSE(acn::parse<4, CheckedI64>("(1, 0, 0, 0)/sqrt2^4294967296").has_value());
-    REQUIRE_FALSE(acn::parse_dyn<CheckedI64>("(1, 0, 0, 0)/sqrt2^4294967296").has_value());
-    REQUIRE_FALSE(acn::parse<4, CheckedI64>("(1, 0, 0, 0)/sqrt2^-2147483649").has_value());
-    const std::vector<std::uint8_t> k_2_32{4, 0x80, 0x80, 0x80, 0x80, 0x20, 1, '1', 1, '0', 1, '0', 1, '0'};
-    REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(k_2_32).has_value());
-    REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(k_2_32).has_value());
+    // The k range of a 32-bit ScaleExp; test_format_untrusted64 covers the
+    // 64-bit one (a build with ACN_SCALE_EXP_64 skips this part).
+    if constexpr (sizeof(acn::ScaleExp) == 4) {
+        REQUIRE_FALSE(acn::parse<4, CheckedI64>("(1, 0, 0, 0)/sqrt2^4294967296").has_value());
+        REQUIRE_FALSE(acn::parse_dyn<CheckedI64>("(1, 0, 0, 0)/sqrt2^4294967296").has_value());
+        REQUIRE_FALSE(acn::parse<4, CheckedI64>("(1, 0, 0, 0)/sqrt2^-2147483649").has_value());
+        const std::vector<std::uint8_t> k_2_32{4, 0x80, 0x80, 0x80, 0x80, 0x20, 1, '1', 1, '0', 1, '0', 1, '0'};
+        REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(k_2_32).has_value());
+        REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(k_2_32).has_value());
+    }
 
     const std::vector<std::uint8_t> one{4, 0, 1, '1', 1, '0', 1, '0', 1, '0'};
     REQUIRE(*acn::deserialize<4, CheckedI64>(one) == Acn4::one());
@@ -161,7 +164,8 @@ TEST_CASE("the decoders set the overflow flag only for a well-formed encoding", 
     CheckedI64::clear_overflow();
     REQUIRE_FALSE(acn::parse<4, CheckedI64>("(18446744073709551617, x, 0, 0)/sqrt2^0").has_value());
     REQUIRE_FALSE(acn::parse_dyn<CheckedI64>("(18446744073709551617, 0, 0, 0 )/sqrt2^0").has_value());
-    REQUIRE_FALSE(acn::parse<4, CheckedI64>("(18446744073709551617, 0, 0, 0)/sqrt2^4294967296").has_value());
+    // A k beyond every ScaleExp width (2^64): the encoding is malformed.
+    REQUIRE_FALSE(acn::parse<4, CheckedI64>("(18446744073709551617, 0, 0, 0)/sqrt2^18446744073709551616").has_value());
 
     std::vector<std::uint8_t> bytes{4, 0};
     for (std::string digits : {"18446744073709551617", "x", "0", "0"}) {

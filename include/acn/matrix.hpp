@@ -22,7 +22,7 @@
 #include "acn/concepts.hpp"
 #include "acn/config.hpp"
 
-namespace acn {
+namespace acn::inline ACN_ABI_NAMESPACE {
 
 /// Dense row-major matrix over an AlgebraicComplex T; owns its storage.
 template <AlgebraicComplex T>

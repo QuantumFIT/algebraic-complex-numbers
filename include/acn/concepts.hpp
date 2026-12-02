@@ -13,7 +13,7 @@
 
 #include "acn/types.hpp"
 
-namespace acn {
+namespace acn::inline ACN_ABI_NAMESPACE {
 
 /// A coefficient type for Acn<N, Int> and AcnDyn<Int>: everything they
 /// and the functions on them (canonical form, ring, hash_value, format,

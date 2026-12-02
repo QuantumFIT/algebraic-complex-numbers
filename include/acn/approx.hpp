@@ -47,7 +47,7 @@
 #include "acn/config.hpp"
 #include "acn/types.hpp"
 
-namespace acn::detail {
+namespace acn::inline ACN_ABI_NAMESPACE::detail {
 
 /// cos or sin of pi*j/n: libm's estimate and a sound enclosure [lo, hi].
 struct RootComponent {

@@ -38,7 +38,7 @@
 #include "acn/stats.hpp"
 #include "acn/types.hpp"
 
-namespace acn {
+namespace acn::inline ACN_ABI_NAMESPACE {
 
 /// Compile-time-precision element of Z[x]/(x^N+1)[1/sqrt2]: canonical
 /// (coeffs, k) pair denoting sum(coeffs[j]*omega^j) / sqrt2^k.

@@ -13,7 +13,7 @@
 #include "acn/config.hpp"
 #include "acn/types.hpp"
 
-namespace acn::detail {
+namespace acn::inline ACN_ABI_NAMESPACE::detail {
 
 inline constexpr const char* kScaleExpOutOfRange = "acn: scale exponent (k) out of range";
 
