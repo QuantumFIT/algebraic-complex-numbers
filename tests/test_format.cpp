@@ -94,6 +94,29 @@ TEST_CASE("parse/deserialize reject an out-of-range Checked<i64> coefficient and
     REQUIRE_FALSE(CheckedI64::overflow_seen());  // malformed is not an overflow
 }
 
+// Review of #11: the flag means "retry with BigInt", so the decoders must
+// not set it for coefficients that fit, however many digits they have.
+TEST_CASE("the decoders accept large in-range Checked<i64> coefficients without flagging", "[format][overflow]") {
+    constexpr i64 kMin = std::numeric_limits<i64>::min();
+    constexpr i64 kMax = std::numeric_limits<i64>::max();
+    for (const auto& c : {std::array<i64, 4>{kMax, kMin, i64(1) << 62, -(i64(1) << 62)},
+                          std::array<i64, 4>{4611686018427387905, 0, 0, 0},
+                          std::array<i64, 4>{1000000000000000001, -999999999999999999, kMin + 1, kMax - 1}}) {
+        const Acn4 x = Acn4::from_ints(c, 7);
+        const auto y = AcnDyn<CheckedI64>::from_ints(4, c, -7);
+        std::ostringstream text_x, text_y;
+        text_x << x;
+        text_y << y;
+        INFO(text_x.str());
+        CheckedI64::clear_overflow();
+        REQUIRE(acn::parse<4, CheckedI64>(text_x.str()) == x);
+        REQUIRE(acn::parse_dyn<CheckedI64>(text_y.str()) == y);
+        REQUIRE(acn::deserialize<4, CheckedI64>(acn::serialize(x)) == x);
+        REQUIRE(acn::deserialize_dyn<CheckedI64>(acn::serialize_dyn(y)) == y);
+        REQUIRE_FALSE(CheckedI64::overflow_seen());
+    }
+}
+
 // H4 (#11): k went through static_cast<ScaleExp>, so 1/sqrt2^(2^32)
 // decoded as exactly 1, and read_varint dropped the bits of a 10th byte, so
 // an n of 4 + 2^64 decoded as 4.

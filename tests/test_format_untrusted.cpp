@@ -564,19 +564,21 @@ std::string text_of(const Value& value) {
 
 // What every accepted input must satisfy: the static decoder accepts
 // exactly the n = 4 inputs that the dynamic one does, with the same value,
-// and (unless a Checked overflow made it meaningless) the value is
-// canonical and its own encodings decode back to it.
+// the overflow flag is clear (it is set only for a rejected coefficient),
+// and the value is canonical and its own encodings decode back to it.
 template <class Int>
 void check_decoded(const Decoded<Int>& d) {
     REQUIRE(d.fixed.has_value() == (d.dyn && d.dyn->precision() == 4));
     if (d.fixed)
         REQUIRE(same_value(*d.fixed, *d.dyn));
-    if (d.fixed && !d.fixed_flagged) {
+    if (d.fixed) {
+        REQUIRE_FALSE(d.fixed_flagged);
         REQUIRE(Acn<4, Int>::from_coeffs(d.fixed->coeffs(), d.fixed->scale_exp()) == *d.fixed);
         REQUIRE(acn::deserialize<4, Int>(acn::serialize(*d.fixed)) == d.fixed);
         REQUIRE(acn::parse<4, Int>(text_of(*d.fixed)) == d.fixed);
     }
-    if (d.dyn && !d.dyn_flagged) {
+    if (d.dyn) {
+        REQUIRE_FALSE(d.dyn_flagged);
         REQUIRE(AcnDyn<Int>::from_coeffs(d.dyn->coeffs(), d.dyn->scale_exp()) == *d.dyn);
         REQUIRE(acn::deserialize_dyn<Int>(acn::serialize_dyn(*d.dyn)) == d.dyn);
         REQUIRE(acn::parse_dyn<Int>(text_of(*d.dyn)) == d.dyn);
@@ -702,8 +704,9 @@ void check_against(const std::optional<Value>& got, bool flagged, const std::opt
             REQUIRE(flagged);
             return;
         }
-        if (flagged)  // an overflow inside canonicalize (#27): the value means nothing
-            return;
+        // Every coefficient fits, and canonicalize never flags (#27): a
+        // flag here would send a driver to a needless BigInt retry.
+        REQUIRE_FALSE(flagged);
     }
     // The canonical value, canonicalized at k = 0 so that its k cannot
     // leave the range, then moved to the k as written (zero keeps k = 0).
@@ -767,9 +770,9 @@ TEST_CASE("the decoders survive mutated text", "[format][untrusted][fuzz]") {
 }
 
 #if defined(ACN_WITH_GMP)
-// L8 (#34): the decoders check the coefficient syntax themselves, so the
-// fuzzing above cannot see a backend parser that accepts more. Here the two
-// parsers meet random strings directly, mostly digits.
+// L8 (#34): the decoders leave the coefficient syntax to Int::parse. Here
+// the two backend parsers meet random strings directly, mostly digits:
+// short strings that the decoder fuzzing above rarely produces.
 TEST_CASE("BigInt::parse and Checked<i64>::parse agree on random text", "[format][bigint][fuzz]") {
     static constexpr char kOther[] = {'-', '-', '+', ' ', '\t', '\n', '\0', 'x', ',', '.'};
     std::mt19937_64 rng(34);
