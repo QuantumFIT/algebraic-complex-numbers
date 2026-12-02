@@ -341,6 +341,35 @@ void mul_by_sqrt2(std::span<Int> out, std::span<const Int> a, std::span<Int> scr
         detail::set_difference(out[j], out[j], scratch[j]);
 }
 
+/// out = sqrt(2) * a for a compile-time n = N >= 4; no scratch.
+// mul_by_sqrt2 with the rotations resolved at compile time: out[j] is
+// (omega^(N/4) a)[j] - (omega^(3N/4) a)[j], where (omega^m a)[j] is a[j - m]
+// for j >= m and -a[j - m + N] otherwise. The same negations and
+// differences as mul_by_sqrt2, so the same results and Checked overflow
+// flag. out must not alias a.
+template <std::size_t N, class Int>
+ACN_INLINE void mul_by_sqrt2_fixed(std::span<Int> out, std::span<const Int> a) {
+    static_assert(N >= 4, "sqrt(2) = omega^(n/4) - omega^(3n/4) needs n >= 4");
+    ACN_ASSERT(out.size() == N && a.size() == N);
+    ACN_ASSERT(out.data() != a.data());
+    ACN_STAT_INC(mul_by_sqrt2_calls);
+    constexpr std::size_t q = N / 4;
+#pragma GCC unroll 64
+    for (std::size_t j = 0; j < N; ++j) {
+        if (j >= q)
+            out[j] = a[j - q];
+        else
+            detail::set_negation(out[j], a[j - q + N]);
+        if (j >= 3 * q) {
+            detail::set_difference(out[j], out[j], a[j - 3 * q]);
+        } else {
+            Int negated;
+            detail::set_negation(negated, a[j - 3 * q + N]);
+            detail::set_difference(out[j], out[j], negated);
+        }
+    }
+}
+
 /// out = a * conj(a); fixed by conjugation (real-valued).
 // a * conj(a) = sum_{s,t} a_s a_t omega^(s-t) is fixed by conjugation (its
 // "imaginary part" is zero) but is not generally a single coefficient:

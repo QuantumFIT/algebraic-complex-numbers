@@ -530,7 +530,12 @@ private:
     // std::bad_alloc, and fma_into aligns d.c_ in place, which must then be
     // unchanged (DESIGN.md §3.5). For Checked they are arrays on the stack
     // and nothing throws; that path keeps a single shift_left call site,
-    // which GCC inlines (with two it did not).
+    // which GCC inlines (with two it did not). For Checked and N >= 8 the
+    // sqrt(2) step is the fixed-N kernel ring::mul_by_sqrt2_fixed: GCC did
+    // not inline ring::mul_by_sqrt2 into Acn<8> and Acn<16> sums whose k
+    // differ by an odd amount (1.3-1.8x more cycles than before #43). At
+    // N = 4 it does, and the fixed kernel is not faster there. Both compute
+    // the same negations and differences: equal results and overflow flag.
     template <class Coeffs>
     static void apply_sqrt2_power(Coeffs& coeffs, long long delta) {
         if (delta == 0)
@@ -545,9 +550,13 @@ private:
             ring::shift_left<Int>(std::span<Int>(coeffs), delta / 2);
             if (delta % 2 != 0) {
                 auto rotated = temporary<detail::ScratchTag::Sqrt2Rotated>();
-                auto scratch = temporary<detail::ScratchTag::Sqrt2Scratch>();
-                ring::mul_by_sqrt2<Int>(std::span<Int>(rotated), std::span<const Int>(coeffs),
-                                         std::span<Int>(scratch));
+                if constexpr (detail::is_checked_int<Int> && N >= 8) {
+                    ring::mul_by_sqrt2_fixed<N, Int>(std::span<Int>(rotated), std::span<const Int>(coeffs));
+                } else {
+                    auto scratch = temporary<detail::ScratchTag::Sqrt2Scratch>();
+                    ring::mul_by_sqrt2<Int>(std::span<Int>(rotated), std::span<const Int>(coeffs),
+                                             std::span<Int>(scratch));
+                }
                 for (std::size_t j = 0; j < N; ++j)
                     detail::take_value(coeffs[j], rotated[j]);
             }
