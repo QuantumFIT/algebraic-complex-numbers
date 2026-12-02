@@ -141,6 +141,7 @@ set_tests_properties(assert_abort PROPERTIES
 if(ACN_WITH_GMP)
     acn_add_test(test_bigint)
     acn_add_test(test_overflow)
+    acn_add_test(test_boundary)
 
     # tests/reference: PLAN.md §9.5's independent oracle. BigInt-based
     # throughout, so it only exists when GMP is available, same as the
