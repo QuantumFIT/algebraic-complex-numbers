@@ -402,3 +402,36 @@ TEST_CASE("canonicalize leaves c and k unchanged when it raises", "[scale_exp]")
     check_canonicalize_is_strong<acn::BigInt>();
 #endif
 }
+
+// Review of #9 (CodeRabbit on PR #56): mul_into and fma_into widened both
+// factors to the larger precision before they looked at either. 1 + i at
+// n = 2 and the minimum k cannot be widened (at n >= 4 its k is one
+// lower), so a product with a zero factor raised std::overflow_error,
+// although it is zero at every precision.
+TEST_CASE("AcnDyn mul_into and fma_into do not widen the other factor of a zero product", "[scale_exp][dynamic]") {
+    const Dyn odd2 = Dyn::from_ints(2, std::array<i64, 2>{1, 1}, opaque(kMinK));
+    REQUIRE_THROWS_AS(odd2.widen(4), std::overflow_error);
+    for (const Dyn& zero : {Dyn::zero(4), Dyn::zero(8)}) {
+        CAPTURE(zero.precision());
+        Dyn d = Dyn::one(16);
+        mul_into(d, odd2, zero);
+        REQUIRE(d == zero);
+        REQUIRE(d.precision() == zero.precision());
+        d = Dyn::one(zero.precision());
+        mul_into(d, zero, odd2);
+        REQUIRE(d == zero);
+        REQUIRE(d.precision() == zero.precision());
+        REQUIRE(odd2 * zero == zero);
+
+        // d + 0 * odd2 is d at the larger precision.
+        Dyn acc = Dyn::one(2);
+        fma_into(acc, odd2, zero);
+        REQUIRE(acc == Dyn::one(2));
+        REQUIRE(acc.precision() == zero.precision());
+        fma_into(acc, zero, odd2);
+        REQUIRE(acc.precision() == zero.precision());
+        acc = odd2;
+        REQUIRE_THROWS_AS(fma_into(acc, zero, odd2), std::overflow_error);  // acc itself cannot be widened
+        REQUIRE(acc == odd2);
+    }
+}
