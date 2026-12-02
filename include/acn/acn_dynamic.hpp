@@ -47,6 +47,7 @@
 #include <vector>
 
 #include "acn/canonical.hpp"
+#include "acn/concepts.hpp"
 #include "acn/config.hpp"
 #include "acn/ring.hpp"
 #include "acn/scale_exp.hpp"
@@ -95,7 +96,7 @@ private:
 /// Acn<N,Int> with n chosen at construction. n is a power of two in
 /// [1, kMaxPrecision]; n <= kInlineN is inline (no allocation). A
 /// moved-from value is zero() (zero at precision 1).
-template <class Int>
+template <IntBackend Int>
 class AcnDyn {
 public:
     static constexpr u32 kInlineN = 8;
@@ -358,6 +359,17 @@ public:
         return true;
     }
 
+    /// True iff this value equals its own conjugate.
+    // conj() keeps c_0 and k and maps c_j to -c_{n-j} for 0 < j < n (see
+    // ring::conj), so the value is real iff c_j == -c_{n-j} for those j;
+    // each pair is tested once. No allocation.
+    bool is_real() const {
+        for (u32 j = 1; j <= n_ / 2; ++j)
+            if (!(c_[j] == -c_[n_ - j]))
+                return false;
+        return true;
+    }
+
     /// True iff this value is a rational integer.
     // See Acn<N,Int>::is_integer for why this is the right test.
     bool is_integer() const { return is_rational() && k_ <= 0; }
@@ -573,10 +585,14 @@ public:
         for (u32 j = 0; j < n_; ++j)
             if (j % stride != 0 && !c_[j].is_zero())
                 return narrow_off_sublattice(target_n);
-        std::vector<Int> dst(target_n, Int{});
+        // Built in place: no temporary array, and no allocation for
+        // target_n <= kInlineN.
+        AcnDyn result(ValidPrecision{}, target_n);
         for (u32 j = 0; j < target_n; ++j)
-            dst[j] = c_[j * stride];
-        return AcnDyn::from_coeffs(target_n, dst, k_);
+            result.c_[j] = c_[j * stride];
+        result.k_ = k_;
+        result.canonicalize_self();
+        return result;
     }
 
 private:
@@ -850,7 +866,7 @@ private:
 // commits to context-owned precision as the primary model; the bump
 // allocator / arena it also describes is not implemented yet (each AcnDyn
 // still owns its own storage) — see PROGRESS.md.
-template <class Int>
+template <IntBackend Int>
 class NumberContext {
     u32 n_;
 

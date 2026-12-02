@@ -28,6 +28,7 @@
 #include <utility>
 
 #include "acn/canonical.hpp"
+#include "acn/concepts.hpp"
 #include "acn/config.hpp"
 #include "acn/ring.hpp"
 #include "acn/scale_exp.hpp"
@@ -38,7 +39,7 @@ namespace acn {
 
 /// Compile-time-precision element of Z[x]/(x^N+1)[1/sqrt2]: canonical
 /// (coeffs, k) pair denoting sum(coeffs[j]*omega^j) / sqrt2^k.
-template <std::size_t N, class Int>
+template <std::size_t N, IntBackend Int>
 class Acn {
     static_assert(std::has_single_bit(N), "N must be a power of two");
 
@@ -54,8 +55,10 @@ class Acn {
     }
 
 public:
-    static constexpr std::size_t precision = N;
     using int_type = Int;
+
+    /// The precision N, as a function like AcnDyn::precision().
+    static constexpr std::size_t precision() { return N; }
 
     constexpr Acn() = default;
 
@@ -119,9 +122,10 @@ public:
     // Int is BigInt and a coefficient may not fit in i64, e.g. divide.hpp's
     // intermediate products).
     /// Like from_ints(), but takes already-Int-typed coefficients (for
-    /// values, e.g. BigInt, that don't fit in i64).
+    /// values, e.g. BigInt, that don't fit in i64); std::invalid_argument
+    /// unless there are N of them, like AcnDyn::from_coeffs.
     static Acn from_coeffs(std::span<const Int> coeffs, ScaleExp k) {
-        ACN_ASSERT(coeffs.size() == N);
+        ACN_REQUIRE(coeffs.size() == N, std::invalid_argument, "acn: from_coeffs(coeffs, k) needs N coefficients");
         Acn result;
         for (std::size_t j = 0; j < N; ++j)
             result.c_[j] = coeffs[j];

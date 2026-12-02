@@ -3,29 +3,58 @@
 // Concepts that let generic code (matrices, DD packages, tests) be written
 // once against any backend/precision-binding pair. See DESIGN.md §3.3/§3.4.
 
+#include <compare>
 #include <concepts>
 #include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <type_traits>
 
 #include "acn/types.hpp"
 
 namespace acn {
 
+/// A coefficient type for Acn<N, Int> and AcnDyn<Int>: everything they
+/// and the functions on them (canonical form, ring, hash_value, format,
+/// divide, to_interval) use of Int. Checked<i64>, Checked<i128> and
+/// BigInt model it.
+// Int() is zero. Neither it nor a move may throw: AcnDyn's noexcept moves
+// construct and move coefficients. Int(i64) and Int(1) build values. The
+// parity and power-of-two members serve canonicalize and the scale
+// alignment: ctz() of a nonzero value, halve_exact() and shift_right() of
+// an even one, half_sum/half_difference of two of equal parity (exact
+// halves, see Checked). A fixed-width backend reports overflow through
+// the sticky overflow_seen() flag instead of trapping; an exact one
+// returns false. hash_component() hashes the value; a backend may also
+// provide hash_component(u64 seed) (see detail::hash_term). parse()
+// returns nullopt for malformed text.
 template <class T>
-concept IntBackend = requires(T a, T b, int amount) {
-    { T(std::declval<typename T::word_type>()) };
-    { a + b } -> std::same_as<T>;
-    { a - b } -> std::same_as<T>;
-    { a * b } -> std::same_as<T>;
-    { -a } -> std::same_as<T>;
-    { a == b } -> std::same_as<bool>;
-    { a.is_zero() } -> std::same_as<bool>;
-    { a.is_even() } -> std::same_as<bool>;
-    { a.halve_exact() } -> std::same_as<T>;
-    { a.shift_left(amount) } -> std::same_as<T>;
-    { a.ctz() } -> std::same_as<int>;
-    { T::overflow_seen() } -> std::same_as<bool>;
-    { T::clear_overflow() };
-};
+concept IntBackend =
+    std::semiregular<T> && std::is_nothrow_default_constructible_v<T> && std::is_nothrow_move_constructible_v<T> &&
+    std::constructible_from<T, i64> && requires(const T a, const T b, int amount, std::string_view text) {
+        { a + b } -> std::same_as<T>;
+        { a - b } -> std::same_as<T>;
+        { a * b } -> std::same_as<T>;
+        { -a } -> std::same_as<T>;
+        { a == b } -> std::same_as<bool>;
+        { a <=> b } -> std::same_as<std::strong_ordering>;
+        { a.is_zero() } -> std::same_as<bool>;
+        { a.is_even() } -> std::same_as<bool>;
+        { a.ctz() } -> std::same_as<int>;
+        { a.halve_exact() } -> std::same_as<T>;
+        { a.shift_left(amount) } -> std::same_as<T>;
+        { a.shift_right(amount) } -> std::same_as<T>;
+        { T::half_sum(a, b) } -> std::same_as<T>;
+        { T::half_difference(a, b) } -> std::same_as<T>;
+        { a.divide_exact(b) } -> std::same_as<std::optional<T>>;
+        { a.to_double() } -> std::same_as<double>;
+        { a.hash_component() } -> std::same_as<u64>;
+        { a.to_string() } -> std::same_as<std::string>;
+        { T::parse(text) } -> std::same_as<std::optional<T>>;
+        { T::overflow_seen() } -> std::same_as<bool>;
+        { T::clear_overflow() };
+    };
 
 template <class T>
 concept AlgebraicComplex = requires(T a, T b, T& d, long long j, ScaleExp s) {
