@@ -86,6 +86,13 @@ matters). The stored data is thus the coefficient vector `c` plus `k`.
 - `n = 2^(m-1)`: amplitudes of circuits containing `Rz(2*pi/2^m)` / controlled-phase
   gates of order `2^m`, i.e. QFT-style circuits.
 
+For `n < 4`, `R_n` has no `sqrt(2)`, and canonical form only divides out factors of 2,
+so a nonzero value's `k` keeps its parity. A sum of two nonzero values whose `k` differ
+by an odd amount (`1 + 1/sqrt(2)`) is therefore not representable at `n < 4`:
+`Acn<N>` with `N < 4` raises `std::domain_error` for it, and `AcnDyn` computes it at
+`n = 4` (§6). Likewise `sqrt2()`/`inv_sqrt2()` need `n >= 4` and `imag()` needs `n >= 2`
+(a compile error for `Acn<N>`, `std::invalid_argument` for `AcnDyn`).
+
 So `n` **is** the "precision" knob referred to throughout: it selects which dyadic
 angles are representable exactly. Larger `n` costs memory (`n` coefficients) and
 multiplication time; the coefficients themselves are exact at every `n`.
@@ -123,10 +130,10 @@ where `n` comes from and what that permits.
 ### 3.1 `Acn<N, Int>` — compile-time precision
 
 ```cpp
-template <std::size_t N, class Int = i64>
+template <std::size_t N, IntBackend Int = CheckedI64>
 class Acn {
     std::array<Int, N> c;   // coefficients, index j == omega^j
-    ScaleExp           k;    // i32 or i64; see 4.4
+    ScaleExp           k;    // i32, or i64 with ACN_SCALE_EXP_64; see 4.4
 };
 ```
 
@@ -134,10 +141,12 @@ Properties that follow from `N` being a template parameter, all of which matter 
 verification workloads:
 
 - **No heap allocation, no indirection.** The value is `sizeof(Int)*N + sizeof(k)`
-  bytes, stored inline. `Acn<4, i64>` is 40 bytes and fits in a cache line — it can
-  live directly inside a DD edge, a matrix cell, or a hash-table slot.
-- **Trivially copyable** when `Int` is (`i64`, `i32`, `__int128`), so containers can
-  `memcpy`, and `operator==` can be a `memcmp` on canonical values.
+  bytes (plus padding), stored inline. `Acn<4, CheckedI64>` is 40 bytes and fits in a
+  cache line — it can live directly inside a DD edge, a matrix cell, or a hash-table
+  slot. (`divide_exact` is the exception: its norm computation uses `std::vector`
+  scratch.)
+- **Trivially copyable** when `Int` is (`CheckedI64`, `CheckedI128`), so containers can
+  `memcpy`, and `operator==` is a componentwise compare on canonical values.
 - **Fully unrolled kernels.** The `N*N` negacyclic convolution for `N = 4` unrolls to
   16 multiply-accumulates with compile-time-known signs. The wrap-around test
   `j1 + j2 >= N` and the sign flip are resolved at compile time, and `N/4`, `3N/4`,
@@ -157,9 +166,10 @@ This is the type tools should use by default, with `N` fixed by the gate set
 ### 3.2 `AcnDyn<Int>` — runtime precision
 
 ```cpp
+template <IntBackend Int = CheckedI64>
 class AcnDyn {
-    Int*      c;      // n coefficients, from an allocator/arena
-    u32       n;      // power of two, chosen at construction
+    Int*      c;      // n coefficients: inline for n <= 8, else new[]
+    u32       n;      // power of two in [1, 2^30], chosen at construction
     ScaleExp  k;
 };
 ```
@@ -170,17 +180,30 @@ when different subproblems use different `n`.
 
 Design consequences:
 
-- `n` is carried per value; every binary operation asserts (debug) / promotes (release,
-  §6) on mismatch.
+- `n` is carried per value and checked wherever a precision is chosen: it must be a
+  power of two in `[1, AcnDyn::kMaxPrecision]` (`2^30`, which keeps index arithmetic in
+  `u32`; `AcnDyn::is_valid_precision(n)`), else `std::invalid_argument`. Every binary
+  operation on mismatched `n` widens (§6), in every build.
+- `zero(n = 1)` and `one(n = 1)` default to precision 1. Since operations widen, a
+  precision-1 identity is the identity at every precision, which is what lets
+  `AcnDyn` model `AlgebraicComplex` (whose `T::zero()` takes no argument), so
+  `Matrix<AcnDyn>` and `EchelonBasis<AcnDyn>` work.
+- A moved-from `AcnDyn` is `zero()` (precision 1, `k = 0`), for inline and heap
+  storage alike. Copy assignment and every operation that resizes its destination
+  give the strong exception guarantee for that resize; an operation as a whole gives
+  the basic guarantee (§3.5).
 - Allocation is the dominant cost, so: (a) a **small-buffer optimization** keeping
   `n <= 8` coefficients inline covers the Clifford+T case with no allocation at all;
-  (b) all allocation goes through an **injected allocator/arena**, so a tool can bump-
-  allocate a whole DD level and free it in one shot; (c) every operation has an
-  `_into(dst, a, b)` form that writes into an existing value and never allocates.
-- A `NumberContext` (or "factory") object owns `n`, the allocator, thread-local scratch
-  and the interned constants; values are created through it. This replaces the
-  prototype's habit of passing a pointer to an external `zero` element around
-  (`ComplexMatrix::zero`), which is fragile and does not survive copies.
+  (b) every operation has an `_into(dst, a, b)` form that writes into an existing value,
+  and internal temporaries come from thread-local scratch buffers that are reused
+  (they never shrink, and stay usable while thread-local destructors run), so an
+  `_into` operation at a fixed `n` stops allocating once the buffers have grown. An
+  **injected allocator/arena** that bump-allocates a whole DD level is not
+  implemented: a value with `n > 8` owns a `new[]` array.
+- A `NumberContext` object fixes `n` for the values it creates (`ctx.one()`,
+  `ctx.from_ints(...)`). This replaces the prototype's habit of passing a pointer to an
+  external `zero` element around (`ComplexMatrix::zero`), which is fragile and does not
+  survive copies. It does not own an allocator or interned constants.
 
 ### 3.3 Shared concept
 
@@ -189,7 +212,7 @@ implementations — and any future backend — are interchangeable:
 
 ```cpp
 template <class T>
-concept AlgebraicComplex = requires (T a, T b, T& d, int j) {
+concept AlgebraicComplex = requires (T a, T b, T& d, long long j, ScaleExp s) {
     { T::zero() } -> std::same_as<T>;   { T::one() } -> std::same_as<T>;
     { a + b } -> std::same_as<T>;       { a * b } -> std::same_as<T>;
     { a - b } -> std::same_as<T>;       { -a }    -> std::same_as<T>;
@@ -197,13 +220,22 @@ concept AlgebraicComplex = requires (T a, T b, T& d, int j) {
     { a == b }      -> std::same_as<bool>;
     { a.conj() }    -> std::same_as<T>;
     { a.mul_omega(j) } -> std::same_as<T>;      // rotation
-    { a.scale(j) }     -> std::same_as<T>;      // multiply by sqrt(2)^j
-    { canonicalize(d) };
+    { a.scale(s) }     -> std::same_as<T>;      // multiply by sqrt(2)^s
     { hash_value(a) } -> std::same_as<u64>;
-    { a.to_complex() } -> std::same_as<std::complex<double>>;
+    { a.to_complex() };
     add_into(d, a, b); mul_into(d, a, b); fma_into(d, a, b);
 };
 ```
+
+Both `Acn<N, Int>` and `AcnDyn<Int>` model it. The integer backend has a concept of its
+own, `IntBackend` (`concepts.hpp`), listing everything the library uses of `Int`:
+nothrow default construction and move, construction from `i64`, `+ - *`, unary `-`,
+`==`, `<=>` (`std::strong_ordering`), `is_zero`, `is_even`, `ctz`, `halve_exact`,
+`shift_left`, `shift_right`, the static `half_sum`/`half_difference`, `divide_exact`,
+`to_double`, `hash_component`, `to_string`, the static `parse` (which must accept
+exactly `-?[0-9]+`), and the static `overflow_seen`/`clear_overflow`. `Acn` and `AcnDyn`
+are constrained on it, so a backend that lacks something fails at the template
+boundary rather than deep inside an instantiation.
 
 The prototype's approach — templating on a *storage* policy
 (`AlgebraicComplexNumber<DenseNumberStore>`) — solved the wrong axis. The interesting
@@ -215,18 +247,68 @@ Coefficient growth, not `n`, is what actually decides performance.
 
 | Backend | Use |
 | --- | --- |
-| `i64` (default) | Covers the overwhelming majority of verification runs. Every operation is **checked** for overflow (`__builtin_*_overflow`), and overflow is a *reported condition*, never silent UB. |
-| `__int128` | Middle tier; still register-resident and trivially copyable. |
+| `CheckedI64` = `Checked<i64>` (default) | Covers the overwhelming majority of verification runs. Every operation is **checked** for overflow (`__builtin_*_overflow`), and overflow is a *reported condition*, never silent UB: it sets a sticky, thread-local flag (`CheckedI64::overflow_seen()`), and the result is meaningless from then on. |
+| `CheckedI128` = `Checked<__int128>` | Middle tier; still register-resident and trivially copyable, with its own flag. Builds in strict ISO C++20 as well as with GNU extensions. |
 | `mpz` wrapper (`BigInt`) | Fallback for pathological growth. RAII, move-aware, and **never** exposed in the public API as a raw `mpz_t` (the prototype leaks `mpz_t&` out of `at()`, which makes const-correctness and canonicity impossible to enforce). |
 
 **Two-tier execution is an explicit design goal:** a tool runs the whole computation
-with `Acn<N, i64>`; if any operation reports overflow, the driver restarts the whole
+with `Acn<N, CheckedI64>`; if any operation reports overflow, the driver restarts the whole
 computation, or the affected subtree, with `Acn<N, BigInt>` from its *inputs*
 (`promote()` them). Values computed after the overflow hold wrapped coefficients and
 must not be promoted. Paying bignum costs on every amplitude
 because a few might overflow is the single biggest performance mistake available here,
 and it is the one the prototype makes — it uses `mpz_t` for *everything*, including the
 scale exponent `k`, which never needs more than 32 bits in practice.
+
+The flag is per thread and per word type. Every arithmetic result that does not fit the
+word sets it; the predicates (except `is_unit`, which computes a norm), comparisons,
+hashing, `to_complex`/`to_interval`, the formatters, `try_narrow` and canonicalization
+never do (canonicalization tests
+`sqrt(2)`-divisibility by parity and halves sums without forming them).
+`acn/convert.hpp`'s `promote` converts a `CheckedI64` value to `BigInt` and is only
+meaningful for values computed while the flag was clear.
+
+### 3.5 Errors
+
+Three kinds of failure, kept apart:
+
+- **The value does not fit the machine word** (`Checked` backends): the sticky
+  overflow flag above. No exception; the driver polls the flag and retries with
+  `BigInt`.
+- **A precondition or representability violation** that would otherwise give a silent
+  wrong result raises an exception in every build, through
+  `ACN_REQUIRE(condition, Exception, message)` (`config.hpp`; messages start with
+  `"acn: "`):
+  - `std::invalid_argument` for a bad argument: an `AcnDyn` precision that is not a
+    power of two in `[1, 2^30]` (also `NumberContext`, `widen(m)`, `narrow(m)`), a
+    constant that needs a larger `n` (`imag(n < 2)`, `sqrt2`/`inv_sqrt2(n < 4)`), a
+    coefficient count other than `n` in `from_ints`/`from_coeffs`, a non-unit passed to
+    `divide_by_unit` (unless the overflow flag is set, see §5.3), an invalid argument to
+    `apply_qubit_permutation`, `Matrix` operands of mismatched shapes (`+`, `*`), and
+    `to_complex`/`to_interval` at a precision that is not a power of two;
+  - `std::domain_error` for a result not representable at the static precision: an
+    `Acn<N>` sum with `N < 4` whose terms' `k` differ by an odd amount (§2.1);
+  - `std::overflow_error` for a scale exponent `k` that leaves `ScaleExp` (§4.4);
+  - `std::length_error` for a `Matrix` shape whose element count overflows `size_t`.
+
+  Without exception support (no `__cpp_exceptions`) the check prints the message to
+  stderr and calls `std::abort()`. The failure path is a cold, out-of-line function, so
+  a passing check costs one predictable branch.
+- **An internal invariant**: `ACN_ASSERT`, checked iff `ACN_DEBUG` is nonzero.
+  `ACN_DEBUG` defaults to `!NDEBUG`, and `-DNDEBUG -DACN_DEBUG=1` keeps the checks in an
+  optimized build. A failed check prints file, line, function and condition and calls
+  `std::abort()`.
+
+The untrusted-input decoders (`parse`, `deserialize` and their `_dyn` forms) never
+throw on malformed input; see §7.
+
+Exception guarantees: an operation that throws leaves its destination either unchanged
+or holding a correct value that may not be canonical (basic guarantee). The new `k` is
+computed and checked before anything is written, so `mul_into`, `fma_into` and the
+alignment of `add_into`/`sub_into` throw `std::overflow_error` with the destination
+unchanged, and so do the `N < 4` `domain_error` checks. A `canonicalize` step whose
+`k` would leave the range throws after the destination was written. `AcnDyn`'s copy
+assignment, and every resize of a destination, give the strong guarantee.
 
 ---
 
@@ -272,15 +354,23 @@ canonicalize(c, k):
 
 Because `z = u/sqrt(2)^k = (u*sqrt(2)/2)/sqrt(2)^(k-1)`, each iteration preserves the
 value and strictly decreases `k`; the loop terminates because the 2-adic valuation of
-the coefficient vector is finite. In the fixed-width backend the test is
-`(t_0 | t_1 | ... | t_{n-1}) & 1`, and the halving is an arithmetic shift — a few
-instructions. Two refinements worth having:
+the coefficient vector is finite.
 
-- Fast pre-pass: if all `c_j` are even, divide by 2 and `k -= 2` (this is the
-  prototype's `normalize()`, generalized) — it removes many factors at once via
-  `min_j ctz(c_j)`.
-- Cheap rejection: track the parity mask; skip `mul_by_sqrt2` entirely when it cannot
-  succeed.
+The implementation (`canonical.hpp`) computes the same result without forming
+`sqrt(2) * u`, so a fixed-width backend can never overflow while canonicalizing:
+
+- Bulk even reduction: divide every coefficient by `2^t`, `t = min_j ctz(c_j)`, and
+  `k -= 2t` (the prototype's `normalize()`, generalized).
+- Now some coefficient is odd, so `2 = sqrt(2)^2` does not divide `u`, and at most one
+  `1/sqrt(2)` step remains. In blocks `B0..B3` of `n/4` coefficients,
+  `sqrt(2) * u = (B1 - B3, B0 + B2, B1 + B3, B2 - B0)`, so `sqrt(2) | u` iff `c_j` and
+  `c_{j+n/2}` have equal parity for every `j` — a parity test
+  (`sqrt2_divides`). If it holds, `u / sqrt(2)` is the butterfly
+  `((B1 - B3)/2, (B0 + B2)/2, (B1 + B3)/2, (B2 - B0)/2)` (`divide_by_sqrt2`), whose
+  halves `Int::half_sum`/`half_difference` compute without forming the full sum, and
+  `k -= 1`.
+
+For `n < 4` there is no `sqrt(2)`, and the even reduction is all there is.
 
 Note that canonicalization **must not** clamp `k` at zero. `z = 1/sqrt(2)` has `k = 1`;
 `z = sqrt(2)` has `k = -1`. The prototype's `normalize()` refuses to reduce when it
@@ -297,12 +387,25 @@ already unique — and would cost a rotation on every operation.
 
 ### 4.4 `k` representation
 
-`k` is `i32` (with `i64` as a compile option). Each `H` gate adds one to `k`, each
-multiply adds the operands' `k`; a circuit deep enough to overflow `i32` (2 billion) is
-far beyond anything tractable. Keeping `k` a machine word — rather than the prototype's
-`mpz_t` — removes an allocation and a function call from *every* arithmetic operation
-and from `operator==`. Overflow of `k` is checked in debug builds and detectable in
-release.
+`k` is `ScaleExp`: `i32`, or `i64` when `ACN_SCALE_EXP_64` is defined (CMake option of
+the same name). Each `H` gate adds one to `k`, each multiply adds the operands' `k`; a
+circuit deep enough to overflow `i32` (2 billion) is far beyond anything tractable.
+Keeping `k` a machine word — rather than the prototype's `mpz_t` — removes an
+allocation and a function call from *every* arithmetic operation and from `operator==`.
+
+Every operation that computes a new `k` goes through `scale_exp.hpp`, which computes it
+exactly and raises `std::overflow_error` if it leaves `ScaleExp`, in every build. The
+check is conservative in two places: a product whose raw `k` exceeds the maximum throws
+even if canonicalization would have brought it back into range, and so does an `AcnDyn`
+operation that widens an `n = 2` operand whose coefficients are both odd at the minimum
+`k` (its `n >= 4` form has `k - 1`, §6), even if the result would fit. Zero never overflows
+`k` (its `k` is always 0), and a zero operand takes no part in a scale alignment.
+
+`ACN_SCALE_EXP_64`, like `ACN_STATS`, is a program-wide setting: it changes the layout
+of every type and the inline code, so every translation unit of a program must use the
+same value. The library's names live in an inline namespace named after the
+configuration (`acn::cfg_k32`, `acn::cfg_k64_stats`, ...), so passing acn types between
+translation units compiled with different settings is a link error.
 
 ---
 
@@ -320,13 +423,17 @@ Let `n` be the precision and `M` the coefficient multiply cost.
 | `a * z` for integer `z` | `n` integer multiplies | `O(n*M)` |
 | `norm2(a) = a * conj(a)` | specialized (result is real: `n/2 + 1` distinct products) | ~half of a multiply |
 | `a == b` | componentwise compare on canonical values | `O(n)`, branch-predictable |
-| `hash_value(a)` | hash of raw bytes (fixed-width) | `O(n)` |
+| `hash_value(a)` | sum of per-coefficient hashes seeded by position, plus a hash of `k` | `O(n)` |
 | `a.to_complex()` | §7 | `O(n)` |
 | total order `a < b` | lexicographic on `(k, c)` | `O(n)` |
+| `a.is_real()`, `is_integer()`, `is_rational()`, `is_monomial_unit()` | index/parity tests on the canonical form, no arithmetic | `O(n)` |
+| `a.is_unit()` | `O(n)` for at most one nonzero coefficient, else the field norm | `O(n^3)` |
 
 ### 5.1 Scale alignment
 
-`a + b` requires equal `k`. Align **upward** to `max(k_a, k_b)` — that only ever
+`a + b` requires equal `k`. A zero operand is neutral and takes no part (its `k` is 0,
+and aligning to it could overflow a fixed-width backend for no reason). Otherwise align
+**upward** to `max(k_a, k_b)` — that only ever
 multiplies a numerator by `sqrt(2)^d`, staying inside `R_n`; aligning downward would
 require division. `d/2` of the factors are a plain `<< (d/2)` on all coefficients, and
 an odd `d` costs one `mul_by_sqrt2`. The result is canonicalized, so repeated
@@ -362,10 +469,17 @@ source of unsoundness. The API is explicit about it:
 - `divide_exact(a, b) -> optional<Acn>`: succeeds iff `b` divides `a` in the ring.
   Implemented as a multiply by `conj`-products / a norm-based reduction, then a check
   that the result has integer coefficients.
-- `divide_by_unit(a, unit)`: total, cheap. Units of the form `+-w^j * sqrt(2)^m` cover
-  the normalizations DD packages actually need (dividing a node's edge weights by the
-  first one, when that first one happens to be a unit — which for Clifford+T circuits
-  it very often is).
+- `divide_by_unit(a, unit)`: exact for every unit, i.e. every value whose numerator has
+  field norm `+-2^e` (`is_unit()`), such as `1 + sqrt(2)`. Units of the form
+  `+-w^j * sqrt(2)^m` (`is_monomial_unit()`) cost `O(n)` and cover the normalizations
+  DD packages actually need (dividing a node's edge weights by the first one, when that
+  first one happens to be a unit — which for Clifford+T circuits it very often is);
+  other units go through the norm, `O(n^3)`. A divisor that is not a unit raises
+  `std::invalid_argument`, except when the `Checked` overflow flag is set (the divisor
+  or its norm may then be wrong): it returns `a` as a placeholder, and the `BigInt`
+  retry raises. `is_unit()` itself is `O(n^3)` and can set the overflow flag for a
+  value with two or more nonzero coefficients; DD code that wants a cheap filter uses
+  `is_monomial_unit()`.
 - No general field arithmetic. A tool needing `Q(zeta_{2n})` should build a rational
   wrapper `Frac<Acn>` on top; that is a separate, non-hot type and is out of scope for
   the core.
@@ -376,16 +490,17 @@ Every operation has a destination form:
 
 ```cpp
 void add_into(Acn& d, const Acn& a, const Acn& b);
-void mul_into(Acn& d, const Acn& a, const Acn& b);   // d must not alias a or b
-void fma_into(Acn& d, const Acn& a, const Acn& b);   // d += a*b, one canonicalize
+void mul_into(Acn& d, const Acn& a, const Acn& b);   // d may alias a or b
+void fma_into(Acn& d, const Acn& a, const Acn& b);   // d += a*b, one canonicalize; d may alias
 ```
 
 `fma_into` matters: a matrix dot product or a DD `apply` accumulates `sum a_i*b_i`, and
 doing it with `operator*` + `operator+=` costs a temporary and a canonicalization per
 term. The prototype's `ComplexMatrix::operator*` allocates a fresh `mpz`-backed number
 per multiply-add — for a 2^q x 2^q product that is the entire runtime. With
-`fma_into`, the inner loop performs one canonicalization per output cell, and (for
-`Acn<N, i64>`) zero allocations for the whole product.
+`fma_into`, the inner loop performs one canonicalization per term instead of two, and
+(for `Acn<N, CheckedI64>`) zero allocations for the whole product. (A deferred form
+with a single canonicalization per output cell is not implemented.)
 
 The rule: **operators are convenience; the `_into` forms are the performance API**, and
 the library's own internals use only the latter.
@@ -395,40 +510,94 @@ the library's own internals use only the latter.
 ## 6. Mixing precisions
 
 `R_n` embeds into `R_m` when `n | m` via `w_n -> w_m^(m/n)`, i.e. coefficient `c_j`
-moves to index `j*(m/n)` and the rest are zero. Scale exponents are unaffected.
+moves to index `j*(m/n)` and the rest are zero. Scale exponents are unaffected, except
+that the embedded numerator is canonicalized again: from `n = 2` to `m >= 4`,
+`1 + i = sqrt(2) * w_8` becomes divisible by `sqrt(2)`, so `1 + i` widens to
+`(w_8, k = -1)`.
 
 - `Acn<N>`: `template <size_t M> Acn<M> widen() const` with
   `static_assert(M % N == 0)` — an explicit, checked, compile-time-safe conversion.
-- `AcnDyn`: binary operations on mismatched `n` **automatically widen** the
-  narrower operand to `lcm` (= the larger, since both are powers of two). This is the
-  main ergonomic reason the dynamic variant exists. It is also a silent performance
-  cliff, so widening is counted in a statistics hook and can be made an error via a
-  strict mode.
-- Narrowing is `optional<Acn<N>>`: it succeeds only when all coefficients outside the
-  sublattice are zero.
+- `AcnDyn`: binary operations on mismatched `n` (`+ - *`, the compound assignments,
+  `add_into`, `sub_into`, `mul_into`, `fma_into`, `divide_exact`, `divide_by_unit`)
+  **automatically widen** the narrower operand to the larger `n` (the `lcm`, since both
+  are powers of two). The result has that precision; for `fma_into` the accumulator's
+  precision counts too. A sum whose target precision is below 4 and whose nonzero terms'
+  `k` differ by an odd amount is computed at `n = 4` (§2.1). This is the main ergonomic
+  reason the dynamic variant exists. It is also a silent performance cliff, so widening
+  is counted in the statistics hook (`widen_calls`). The strict mode that would make it
+  an error is not implemented. Each operand is widened on its own, so at the minimum `k`
+  an `n = 2` operand whose coefficients are both odd cannot be widened (its `k` would
+  drop by one) and the operation raises `std::overflow_error`, although computing at
+  `n = 2` and widening the result may succeed (§4.4).
+- `AcnDyn`'s `==`, `<=>` and `hash_value` work on values, across precisions, without
+  throwing, and without allocating for a `Checked` backend: `x == x.widen(m)`, the two hash equally, and an
+  unordered container that mixes precisions deduplicates. `<=>` is the lexicographic
+  `(k, c)` order at a common precision `>= 4`, which is the same at every such
+  precision, so it is a total order consistent with `==`. (An `n = 2` value whose two
+  coefficients are both odd compares by its `n = 4` form, whose `k` is one less.) `<=>`
+  returns `std::strong_ordering` although equal values may differ in `precision()`.
+  `hash_value` of an `Acn<N>` and of the equal `AcnDyn` need not agree.
+- Narrowing is `optional<Acn<M>>`, the exact inverse of `widen`: `narrow(widen(x)) == x`,
+  and `narrow(y)` is empty iff `y` is not in `widen`'s image. That means all coefficients
+  outside the sublattice are zero, except from `n >= 4` to `m = 2`, where the values
+  `(a w^(n/4) + b w^(3n/4)) / sqrt(2)^k` (the widened `1 + i` multiples) narrow to
+  `(a - b, a + b)` at `k + 1`.
 
 ---
 
 ## 7. Approximation and interoperation
 
-`to_complex()` returns `complex<double>`. Two hazards, both present in the prototype:
+`to_complex()` returns `complex<double>`. Two hazards, both present in the prototype,
+and how the implementation (`approx.hpp`) avoids them:
 
-- Computing `pow(1/sqrt(2), k)` overflows/underflows for realistic `k`. Instead
-  evaluate the coefficient sum in `double`, then apply the scale with `ldexp` for the
-  even part and one multiply by `M_SQRT1_2` for the odd part; report underflow to zero
-  and overflow to infinity explicitly.
+- Computing `pow(1/sqrt(2), k)` overflows/underflows for realistic `k`. Instead the
+  coefficient sum is evaluated in `double`, and the scale is applied last: one `ldexp`
+  for the even part of `k` and one multiply by the correctly rounded `1/sqrt(2)` for the
+  odd part. `k` is never negated. A result beyond the `double` range saturates to
+  `+-inf` or `0`, never NaN. (Reporting under/overflow as a status is not implemented.)
 - Converting each coefficient with `mpz_get_si` (a lossy `long` cast) silently
-  corrupts large values. Use a correctly-rounded bignum-to-double conversion.
+  corrupts large values. `BigInt::to_double()` rounds to nearest (ties to even), and
+  coefficients beyond the `double` range are pre-scaled by a power of two.
+
+The roots `w^j` come from a per-precision table, built once per process and shared by
+all threads: `1` and `i` (and their reflections) are exact, and every other root is
+reduced exactly to the first octant before libm's `cos`/`sin` are called, so
+`to_complex(i)` is exactly `(0, 1)`. `to_complex`, `to_interval` and `operator<<`
+raise `std::invalid_argument` for an `AcnDyn` whose precision is not a power of two
+(which `AcnDyn`'s own validation already rules out).
 
 Because verifiers use approximations for *pruning*, an approximate value is only sound
 if it comes with an error bound. The library therefore also offers
-`to_interval() -> complex<Interval<double>>` with directed rounding, so a caller can
-conclude "definitely nonzero" or "cannot decide, fall back to exact". Plain
-`to_complex()` is documented as heuristic/diagnostic only.
+`to_interval() -> ComplexInterval` (a `{re, im}` pair of `Interval<double>`, not
+`complex<Interval<double>>`, which the standard does not specify), with outward
+rounding, so a caller can conclude "definitely nonzero" (`!may_be_zero()`) or "cannot
+decide, fall back to exact". The enclosure of each root is the libm value widened by 4
+ulps, which is sound as long as libm's `cos`/`sin` are within 1 ulp on `[0, pi/4]`
+(glibc, musl and Apple's libm are; `-ffast-math` vector libm is not). Tiny or huge
+values give intervals such as `[0, 4.9e-324]` or `[DBL_MAX, inf]`, never NaN bounds.
+Plain `to_complex()` is documented as heuristic/diagnostic only.
 
-Also provided: exact `Z[i, sqrt(2)]`-style views (the prototype's `into_sqrt2_repr`),
-`is_real`, `is_integer`, `is_rational`, `is_unit`, and a round-trippable text format
-plus a compact binary serialization (for caching verification results across runs).
+Also provided: `is_real`, `is_integer`, `is_rational`, `is_unit`, `is_monomial_unit`,
+and a round-trippable text format plus a compact binary serialization (for caching
+verification results across runs). (The prototype's exact `Z[i, sqrt(2)]` view,
+`into_sqrt2_repr`, is not provided.)
+
+The decoders (`parse`, `parse_dyn`, `deserialize`, `deserialize_dyn` in `format.hpp`)
+take untrusted input and never throw on it:
+
+- Malformed input is `std::nullopt` and does not touch the overflow flag. That includes
+  a `k` outside `ScaleExp`, as written or after canonicalizing; a varint longer than 10
+  bytes or beyond 64 bits; an `AcnDyn` precision that `is_valid_precision` rejects;
+  bytes after the last coefficient; and, in the text form, anything after `k` other than
+  ASCII whitespace and a `#` comment. Coefficients are `-?[0-9]+` (no `+`, no
+  whitespace), for every backend.
+- A well-formed coefficient that a `Checked` backend cannot hold is `std::nullopt` *and*
+  sets that backend's overflow flag, so a driver can retry with `BigInt`.
+- The binary decoders allocate only in proportion to the input, whatever sizes it
+  claims.
+- The text form writes `k` with `std::to_chars`, so it does not depend on the stream's
+  locale or flags (the `# ~a+bi` comment, for humans, does). `operator<<` resets the
+  field width, so `std::setw` pads neither the value nor its parentheses.
 
 ---
 
@@ -440,20 +609,22 @@ Ranked by expected impact on a verification workload:
    nearly all allocation and pointer chasing from the hot path.
 2. **Canonical form maintained as an invariant**, making `==` a comparison and hashing
    sound — this is what keeps DD unique tables small and lookups `O(1)`.
-3. **Inline, fixed-size, trivially copyable values** (`Acn<N, i64>`), so amplitudes can
+3. **Inline, fixed-size, trivially copyable values** (`Acn<N, CheckedI64>`), so amplitudes can
    be stored *by value* inside DD edges and matrices with good locality.
 4. **Compile-time `n`**, giving unrolled convolutions and constant-folded index/sign
    arithmetic; the `N = 4` Clifford+T kernel is straight-line code.
-5. **`_into` / `fma_into` forms** with no temporaries, plus arena allocation for
-   `AcnDyn`, so composite operations do not allocate per term.
+5. **`_into` / `fma_into` forms** with no temporaries, plus reused thread-local scratch
+   for `AcnDyn`'s internal temporaries, so composite operations do not allocate per
+   term. (The arena for `AcnDyn`'s own storage is not implemented, §3.2.)
 6. **Rotation, conjugation and negation as pure index/sign work** — the common gates
    (`S`, `T`, `Z`, phase) cost no coefficient multiplies at all.
 7. **Cheap-path canonicalization** (parity mask, `ctz`-based bulk reduction) so the
    invariant is affordable.
 8. **Value semantics with no shared mutable state**; only a thread-local scratch buffer
-   for the dynamic backend, so tools can parallelize over subcircuits.
+   for the dynamic backend, so tools can parallelize over subcircuits. (The root tables
+   of `to_complex`/`to_interval` are shared, but immutable once published.)
 9. **Algorithm selection by `n`** (naive / Karatsuba / NTT) rather than one fixed
-   convolution.
+   convolution. (Not implemented yet: the convolution is the naive one for every `n`.)
 10. **A statistics/instrumentation hook** (counts of canonicalization loops, widenings,
     bignum promotions, overflow retries) — performance regressions in this library are
     otherwise invisible from inside a verifier.
@@ -469,16 +640,27 @@ canonicalization, and interning of frequently occurring amplitudes.
 - **`Matrix<T>`** — dense, row-major, generic over `AlgebraicComplex T`, owning its
   storage (no external `zero` pointer). Multiplication uses `fma_into` into
   preallocated cells. Kronecker product, adjoint, and the qubit-permutation operation
-  from the prototype belong here.
+  from the prototype belong here. Qubits are numbered most-significant-bit first
+  everywhere (`gates.hpp`, `kron`, `apply_qubit_permutation`): qubit 0 is the most
+  significant bit of a basis-state index, so `A_0 kron ... kron A_{q-1}` acts on qubits
+  `0..q-1` in that order, and `apply_qubit_permutation(perm)` turns it into
+  `A_perm[0] kron ... kron A_perm[q-1]`. Its arguments (a `2^q x 1` or `2^q x 2^q`
+  matrix, a permutation of `0..q-1`) are checked in every build. A shape whose element
+  count overflows `size_t` raises `std::length_error` before anything is allocated.
 - **Row-echelon / rank machinery** — the prototype's incremental
   `add_row_to_row_echelon_matrix` is genuinely useful for equivalence checking
   (maintaining a basis of reachable amplitude vectors). Rewritten it needs: a
   correct return contract instead of `assert(false)` on the full-rank path, pivot
   handling that only ever multiplies (never divides, per §5.3), and coefficient-growth
   control, since fraction-free elimination is where integer blowup actually happens.
+  `EchelonBasis::insert` returns the new row's index or `nullopt` for a dependent
+  row; with a `Checked` backend it also returns `nullopt` (leaving the basis unchanged)
+  when an overflow made a Bareiss division inexact, so callers check `overflow_seen()`
+  afterwards, as after any operation.
 - **Gate library** — `H`, `S`, `T`, `X/Y/Z`, `CNOT`, `CZ`, controlled phases,
-  `Rz(2*pi/2^m)`, as `constexpr` matrices over `Acn<N>` with a `static_assert` that `N`
-  is large enough for the requested angle.
+  `Rz(2*pi/2^m)`, as matrices over `Acn<N>` with a `static_assert` that `N` is large
+  enough for the requested angle. They are ordinary functions, not `constexpr` objects:
+  `Matrix<T>` is `std::vector`-backed (§3.1).
 
 These are separate headers/targets; the number type must be usable without them.
 
@@ -494,13 +676,19 @@ design:
   `canonicalize` checks its own result with `is_canonical`. Every operation that forms
   a new numerator ends in `canonicalize`; negation, conjugation and rotation by
   `omega^j` preserve canonical form.
-- **Differential testing.** `Acn<4, i64>` vs `Acn<4, BigInt>` vs `AcnDyn` vs a
-  deliberately slow, obviously-correct reference (dense polynomial arithmetic modulo
-  `x^n + 1` over rationals, with the `sqrt(2)` power kept symbolically).
-- **Numeric cross-check.** Every exact result is compared against
-  `complex<long double>` evaluation within a derived bound. This catches sign and index
-  errors — the `sqrt(2)` vs `i*sqrt(2)` bug in the prototype would have failed on the
-  first random test.
+- **Differential testing.** `Acn<4, CheckedI64>` vs `Acn<4, BigInt>` vs `AcnDyn` vs a
+  deliberately slow, obviously-correct reference (`tests/reference`: dense polynomial
+  arithmetic modulo `x^n + 1` over `BigInt`, with the `sqrt(2)` power kept
+  symbolically, compared by value and with its own canonical-form computation).
+- **The overflow contract against `BigInt`** on boundary values (the `i64` limits,
+  powers of two) for every operation, `Matrix` and mixed-precision `AcnDyn`: the flag is
+  set if the exact result does not fit, and the results agree when it is clear;
+  the O(n) predicates, comparisons, hashing and formatting never touch the flag.
+- **Numeric cross-check.** Exact results are compared against
+  `complex<long double>` evaluation within a derived bound, and `to_interval` against
+  an MPFR reference when MPFR is installed. This catches sign and index errors — the
+  `sqrt(2)` vs `i*sqrt(2)` bug in the prototype would have failed on the first random
+  test.
 - **Property/randomized tests.** Ring axioms; `canonicalize` idempotence;
   `a == b <=> repr(a) == repr(b)`; `widen` is a ring homomorphism; `x * conj(x)` real
   and nonnegative; `divide_exact(a*b, b) == a`.
@@ -508,7 +696,14 @@ design:
   and equivalence of gate identities (`T^8 = I`, `H*Z*H = X`, ...).
 - **Overflow tests** driving the `i64` backend past its range and checking that the
   promotion path reproduces the bignum result.
-- Sanitizer and valgrind-clean CI; a benchmark suite tracked over time.
+- **Decoder fuzzing** against an independent reading of the formats, with allocations
+  bounded by the input size.
+- **CI** (`.github/workflows/ci.yml`): g++ and clang++ in Debug and Release, with and
+  without GMP, all with `-Werror` (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion`);
+  ASan+UBSan at `-O1` and in Release; `_GLIBCXX_ASSERTIONS`; RelWithDebInfo;
+  `ACN_STATS` with the benchmarks; a 64-bit `ScaleExp`; every public header compiled on
+  its own; README's examples compiled; acn consumed as a CMake subproject and as an
+  installed package; and the whole suite under the Ninja Multi-Config generator.
 
 ---
 
