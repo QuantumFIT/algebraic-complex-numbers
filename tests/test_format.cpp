@@ -213,8 +213,8 @@ TEST_CASE("the text form does not depend on the stream's locale or flags", "[for
         INFO(text_x << '\n' << text_y);
         REQUIRE(value_part(text_x) == value_part(plain_x));
         REQUIRE(value_part(text_y) == value_part(plain_y));
-        REQUIRE(*acn::parse<4, CheckedI64>(text_x) == x);
-        REQUIRE(*acn::parse_dyn<CheckedI64>(text_y) == y);
+        REQUIRE(acn::parse<4, CheckedI64>(text_x) == x);
+        REQUIRE(acn::parse_dyn<CheckedI64>(text_y) == y);
     }
 
     // What the grouping stream wrote before: rejected, not read as k = 1.
@@ -228,7 +228,7 @@ TEST_CASE("the text form does not depend on the stream's locale or flags", "[for
     for (const char* rest : {"5", "5  # ~1+0i", "5#", "5\n", "5 \t\r\n", "5 \t # a # b"}) {
         const std::string text = prefix + rest;
         INFO("text: " << text);
-        REQUIRE(*acn::parse<4, CheckedI64>(text) == Acn4::from_ints({1, 0, 0, 0}, 5));
+        REQUIRE(acn::parse<4, CheckedI64>(text) == Acn4::from_ints({1, 0, 0, 0}, 5));
     }
 }
 
