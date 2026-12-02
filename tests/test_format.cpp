@@ -270,8 +270,8 @@ TEST_CASE("the AcnDyn decoders accept only power-of-two precisions up to 2^30", 
         const Dyn value = Dyn::from_ints(n, coeffs, 5);
         std::ostringstream out;
         out << value;
-        REQUIRE(*acn::parse_dyn<CheckedI64>(out.str()) == value);
-        REQUIRE(*acn::deserialize_dyn<CheckedI64>(acn::serialize_dyn(value)) == value);
+        REQUIRE(acn::parse_dyn<CheckedI64>(out.str()) == value);
+        REQUIRE(acn::deserialize_dyn<CheckedI64>(acn::serialize_dyn(value)) == value);
     }
 
     // A large power of two, as zeros: "(0, 0, ...)".
@@ -283,8 +283,8 @@ TEST_CASE("the AcnDyn decoders accept only power-of-two precisions up to 2^30", 
     text += ")/sqrt2^0";
     for (acn::u32 j = 0; j < n; ++j)
         bytes.insert(bytes.end(), {1, '0'});
-    REQUIRE(*acn::parse_dyn<CheckedI64>(text) == Dyn::zero(n));
-    REQUIRE(*acn::deserialize_dyn<CheckedI64>(bytes) == Dyn::zero(n));
+    REQUIRE(acn::parse_dyn<CheckedI64>(text) == Dyn::zero(n));
+    REQUIRE(acn::deserialize_dyn<CheckedI64>(bytes) == Dyn::zero(n));
 
     // The limit itself (2^30 coefficients take 2 GiB of input or more).
     STATIC_REQUIRE(Dyn::kMaxPrecision == acn::u32{1} << 30);
