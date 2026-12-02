@@ -22,54 +22,63 @@ using acn::u32;
 namespace {
 
 // A coefficient type with exactly what IntBackend requires, and nothing
-// else: an unchecked 64-bit word (the tests keep its values small). Its
+// else (BasicMinimalInt<true>; BasicMinimalInt<false> lacks only
+// shift_right): an unchecked 64-bit word (the tests keep its values small). Its
 // constructor from i64 is explicit (IntBackend asks for
 // constructible_from, not convertible_to), so acn must not convert an
 // integer to Int implicitly.
-class MinimalInt {
+template <bool WithShiftRight>
+class BasicMinimalInt {
     i64 v_ = 0;
 
 public:
-    MinimalInt() = default;
-    explicit MinimalInt(i64 v) : v_(v) {}
+    BasicMinimalInt() = default;
+    explicit BasicMinimalInt(i64 v) : v_(v) {}
 
     i64 value() const { return v_; }
 
-    friend MinimalInt operator+(MinimalInt a, MinimalInt b) { return MinimalInt(a.v_ + b.v_); }
-    friend MinimalInt operator-(MinimalInt a, MinimalInt b) { return MinimalInt(a.v_ - b.v_); }
-    friend MinimalInt operator*(MinimalInt a, MinimalInt b) { return MinimalInt(a.v_ * b.v_); }
-    MinimalInt operator-() const { return MinimalInt(-v_); }
-    friend bool operator==(MinimalInt, MinimalInt) = default;
-    friend std::strong_ordering operator<=>(MinimalInt, MinimalInt) = default;
+    friend BasicMinimalInt operator+(BasicMinimalInt a, BasicMinimalInt b) { return BasicMinimalInt(a.v_ + b.v_); }
+    friend BasicMinimalInt operator-(BasicMinimalInt a, BasicMinimalInt b) { return BasicMinimalInt(a.v_ - b.v_); }
+    friend BasicMinimalInt operator*(BasicMinimalInt a, BasicMinimalInt b) { return BasicMinimalInt(a.v_ * b.v_); }
+    BasicMinimalInt operator-() const { return BasicMinimalInt(-v_); }
+    friend bool operator==(BasicMinimalInt, BasicMinimalInt) = default;
+    friend std::strong_ordering operator<=>(BasicMinimalInt, BasicMinimalInt) = default;
 
     bool is_zero() const { return v_ == 0; }
     bool is_even() const { return v_ % 2 == 0; }
     int ctz() const { return std::countr_zero(static_cast<acn::u64>(v_)); }
-    MinimalInt halve_exact() const { return MinimalInt(v_ / 2); }
-    MinimalInt shift_left(int amount) const { return MinimalInt(v_ * (i64{1} << amount)); }
-    MinimalInt shift_right(int amount) const { return MinimalInt(v_ >> amount); }
-    static MinimalInt half_sum(MinimalInt a, MinimalInt b) { return MinimalInt((a.v_ + b.v_) / 2); }
-    static MinimalInt half_difference(MinimalInt a, MinimalInt b) { return MinimalInt((a.v_ - b.v_) / 2); }
-    std::optional<MinimalInt> divide_exact(MinimalInt divisor) const {
+    BasicMinimalInt halve_exact() const { return BasicMinimalInt(v_ / 2); }
+    BasicMinimalInt shift_left(int amount) const { return BasicMinimalInt(v_ * (i64{1} << amount)); }
+    BasicMinimalInt shift_right(int amount) const
+        requires WithShiftRight
+    {
+        return BasicMinimalInt(v_ >> amount);
+    }
+    static BasicMinimalInt half_sum(BasicMinimalInt a, BasicMinimalInt b) { return BasicMinimalInt((a.v_ + b.v_) / 2); }
+    static BasicMinimalInt half_difference(BasicMinimalInt a, BasicMinimalInt b) { return BasicMinimalInt((a.v_ - b.v_) / 2); }
+    std::optional<BasicMinimalInt> divide_exact(BasicMinimalInt divisor) const {
         if (v_ % divisor.v_ != 0)
             return std::nullopt;
-        return MinimalInt(v_ / divisor.v_);
+        return BasicMinimalInt(v_ / divisor.v_);
     }
 
     double to_double() const { return static_cast<double>(v_); }
     acn::u64 hash_component() const { return acn::mix64(static_cast<acn::u64>(v_)); }
     std::string to_string() const { return std::to_string(v_); }
-    static std::optional<MinimalInt> parse(std::string_view text) {
+    static std::optional<BasicMinimalInt> parse(std::string_view text) {
         i64 v = 0;
         auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
         if (ec != std::errc() || end != text.data() + text.size())
             return std::nullopt;
-        return MinimalInt(v);
+        return BasicMinimalInt(v);
     }
 
     static bool overflow_seen() { return false; }
     static void clear_overflow() {}
 };
+
+using MinimalInt = BasicMinimalInt<true>;
+using MinimalIntWithoutShiftRight = BasicMinimalInt<false>;
 
 }  // namespace
 
@@ -134,6 +143,12 @@ TEST_CASE("IntBackend holds for the library's backends and constrains Acn and Ac
     STATIC_REQUIRE_FALSE(StaticAcnOf<OldInt>);
     STATIC_REQUIRE_FALSE(DynamicAcnOf<OldInt>);
     STATIC_REQUIRE_FALSE(StaticAcnOf<long long>);
+
+    // One missing member is enough: dropping shift_right from IntBackend
+    // would make these fail.
+    STATIC_REQUIRE_FALSE(IntBackend<MinimalIntWithoutShiftRight>);
+    STATIC_REQUIRE_FALSE(StaticAcnOf<MinimalIntWithoutShiftRight>);
+    STATIC_REQUIRE_FALSE(DynamicAcnOf<MinimalIntWithoutShiftRight>);
 }
 
 TEST_CASE("A type with exactly IntBackend's members works with the whole library", "[concepts]") {
