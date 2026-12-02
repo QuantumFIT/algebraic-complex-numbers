@@ -2,9 +2,11 @@
 
 // The two-tier promotion driver (DESIGN.md §3.4): run a computation with
 // Acn<N, Checked<i64>>; if Checked<i64>::overflow_seen() ever fires, the
-// caller restarts the affected computation with Acn<N, BigInt> built from
-// promote(). try_narrow the other way once the caller believes it's safe to
-// drop back to the cheap backend.
+// caller restarts the affected computation with Acn<N, BigInt>, from the
+// computation's *inputs* promoted with promote(). A value computed after
+// the flag fired holds wrapped coefficients, and promoting it gives a
+// wrong BigInt value, not the exact one. try_narrow the other way once the
+// caller believes it's safe to drop back to the cheap backend.
 //
 // This is the "one worked example, not a policy" PLAN.md §6/§5 asks for —
 // callers own the restart decision.
@@ -21,7 +23,9 @@
 
 namespace acn::inline ACN_ABI_NAMESPACE {
 
-/// Widens a Checked<i64>-backed value to BigInt (e.g. after overflow).
+/// Widens a Checked<i64>-backed value to BigInt. Only meaningful for a
+/// value computed while overflow_seen() was false: after an overflow,
+/// promote the computation's inputs and run it again with BigInt.
 template <std::size_t N>
 Acn<N, BigInt> promote(const Acn<N, CheckedI64>& a) {
     ACN_STAT_INC(bignum_promotions);
@@ -45,7 +49,8 @@ std::optional<Acn<N, CheckedI64>> try_narrow(const Acn<N, BigInt>& a) {
     return Acn<N, CheckedI64>::from_ints(coeffs, a.scale_exp());
 }
 
-/// Widens an AcnDyn<CheckedI64> to AcnDyn<BigInt>.
+/// Widens an AcnDyn<CheckedI64> to AcnDyn<BigInt>. Like promote() for
+/// Acn: only meaningful for a value computed while overflow_seen() was false.
 inline AcnDyn<BigInt> promote(const AcnDyn<CheckedI64>& a) {
     ACN_STAT_INC(bignum_promotions);
     std::vector<i64> coeffs(a.precision());

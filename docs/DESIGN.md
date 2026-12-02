@@ -215,8 +215,10 @@ Coefficient growth, not `n`, is what actually decides performance.
 | `mpz` wrapper (`BigInt`) | Fallback for pathological growth. RAII, move-aware, and **never** exposed in the public API as a raw `mpz_t` (the prototype leaks `mpz_t&` out of `at()`, which makes const-correctness and canonicity impossible to enforce). |
 
 **Two-tier execution is an explicit design goal:** a tool runs the whole computation
-with `Acn<N, i64>`; if any operation reports overflow, the driver restarts (or promotes
-the affected subtree) with `Acn<N, BigInt>`. Paying bignum costs on every amplitude
+with `Acn<N, i64>`; if any operation reports overflow, the driver restarts the whole
+computation, or the affected subtree, with `Acn<N, BigInt>` from its *inputs*
+(`promote()` them). Values computed after the overflow hold wrapped coefficients and
+must not be promoted. Paying bignum costs on every amplitude
 because a few might overflow is the single biggest performance mistake available here,
 and it is the one the prototype makes — it uses `mpz_t` for *everything*, including the
 scale exponent `k`, which never needs more than 32 bits in practice.
