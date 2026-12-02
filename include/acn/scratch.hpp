@@ -53,7 +53,6 @@
 namespace acn::inline ACN_ABI_NAMESPACE::detail {
 
 enum class ScratchTag {
-    Canonicalize,
     Sqrt2Rotated,
     Sqrt2Scratch,
     AlignCa,

@@ -24,9 +24,9 @@
 // it creates, so ordinary construction/copy/assignment of AcnDyn itself
 // does not need a context. (PLAN.md §5.1/§5.3's full bump-allocator Arena
 // for a value's *own* coefficient storage is not implemented: a value with
-// n > kInlineN owns a plain new[] array. Internal *scratch* temporaries -- canonicalize's 2n
-// buffer, the scale-aligned copies add/sub/fma need, fma_into's product
-// and accumulator copies -- now come from acn/scratch.hpp's thread-local
+// n > kInlineN owns a plain new[] array. Internal *scratch* temporaries --
+// the scale-aligned copies add/sub/fma need, fma_into's product and
+// accumulator copies -- now come from acn/scratch.hpp's thread-local
 // reusable slots instead of a fresh std::vector<Int> per call, which is
 // the concrete performance property PLAN.md's ScratchBuffer was after.)
 
@@ -185,11 +185,10 @@ private:
     std::span<Int> coeff_span() { return std::span<Int>(c_, n_); }
     std::span<const Int> coeff_span() const { return std::span<const Int>(c_, n_); }
 
-    void canonicalize_self() {
-        auto scratch =
-            detail::scratch_span<Int, detail::ScratchTag::Canonicalize>(2 * static_cast<std::size_t>(n_));
-        acn::canonicalize<Int>(coeff_span(), k_, scratch);
-    }
+    // Borrows no scratch (canonicalize needs none), so it cannot fail to
+    // allocate: an operation that resizes its destination and then
+    // canonicalizes it keeps the strong guarantee of reallocate.
+    void canonicalize_self() { acn::canonicalize<Int>(coeff_span(), k_, {}); }
 
     // std::invalid_argument unless n is a valid precision. Every public way
     // to choose a precision checks it, in every build.

@@ -11,6 +11,7 @@
 #include <numbers>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -294,4 +295,51 @@ TEST_CASE("AcnDyn from_ints and from_coeffs check the coefficient count before a
     REQUIRE(outcome([&] { return Dyn::from_coeffs(1024, one_coeff, 0); }) == kInvalidArgument);
     REQUIRE(outcome([&] { return Dyn::from_ints(1024, ints_1024, 0); }) == kBadAlloc);  // the count matches
     REQUIRE(outcome([&] { return Dyn::from_ints(3, one_int, 0); }) == kInvalidArgument);
+}
+
+// Review of #30 (CodeRabbit on PR #56): an operation that resizes d
+// allocated d's new storage, wrote the result into it, and only then
+// borrowed canonicalize's scratch buffer. On a thread that had not used
+// that buffer at this size yet the borrow allocates, and if that failed,
+// d was left resized and holding the result before canonicalization.
+// (The test above warms the buffer through sample(), so it did not see
+// this.) canonicalize uses no scratch any more, and AcnDyn passes none.
+TEST_CASE("AcnDyn operations that resize their destination stay strong on a thread with cold scratch",
+          "[dynamic][alloc]") {
+    // On a fresh thread, so that every scratch buffer is empty: op(d)
+    // with its first, second, ... allocation failing, as in
+    // require_strong_guarantee. Returns the number of failures that
+    // changed d, or -1 if op allocated nothing. The assertions are made on
+    // this thread, as Catch2's are not thread-safe.
+    auto changes = [](auto op) {
+        int changed = -1;
+        std::thread([&] {
+            for (int k = 0;; ++k) {
+                Dyn d = Dyn::zero(4);
+                bool threw = false;
+                fail_countdown = k;
+                try {
+                    op(d);
+                } catch (const std::bad_alloc&) {
+                    threw = true;
+                }
+                fail_countdown = -1;
+                if (!threw) {
+                    if (k == 0)
+                        changed = -1;
+                    return;
+                }
+                if (changed < 0)
+                    changed = 0;
+                if (d.precision() != 4 || !d.is_zero() || d.scale_exp() != 0)
+                    ++changed;
+            }
+        }).join();
+        return changed;
+    };
+    // one(16) is built without canonicalizing, so it borrows no scratch.
+    REQUIRE(changes([](Dyn& d) { mul_into(d, Dyn::one(16), Dyn::one(16)); }) == 0);
+    REQUIRE(changes([](Dyn& d) { add_into(d, Dyn::one(16), Dyn::one(16)); }) == 0);
+    REQUIRE(changes([](Dyn& d) { sub_into(d, Dyn::one(16), Dyn::imag(16)); }) == 0);
+    REQUIRE(changes([](Dyn& d) { fma_into(d, Dyn::one(16), Dyn::imag(16)); }) == 0);
 }
