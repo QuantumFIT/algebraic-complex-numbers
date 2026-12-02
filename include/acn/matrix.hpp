@@ -276,8 +276,13 @@ private:
     // entries once, for every row. A product with more columns lists each
     // row's nonzero entries once, and a row of zeros is left out (fma_into
     // itself returns at once for a zero entry of other). A list of all k
-    // runs as a plain loop. These two are the only fma_into call sites:
-    // with a third, GCC stops inlining it (dense products 0.8x).
+    // runs as a plain loop, over a pointer into the row and an offset into
+    // the column: indexed by k, GCC 13 and 15 recompute r * cols_ + k and
+    // reload the row's base from the stack for every term, which a sparse
+    // matrix times a dense vector pays once per zero entry (#44). A column
+    // pointer would step past the end of other after the last term. These
+    // two are the only fma_into call sites: with a third, GCC stops
+    // inlining it (dense products 0.8x).
     // For AcnDyn with every entry at precision n, zero is zero_at(n), where
     // the full loop's accumulator is after its first term, and a zero term
     // changes neither its value nor its precision, so the cells and their
@@ -306,12 +311,16 @@ private:
             const bool all_terms = terms.size() == cols_;
             for (std::size_t c = 0; c < other.cols_; ++c) {
                 T acc = zero;
-                if (all_terms) {
-                    for (std::size_t k = 0; k < cols_; ++k)
-                        fma_into(acc, at(r, k), other.at(k, c));
-                } else {
+                if (!all_terms) {
                     for (std::size_t k : terms)
                         fma_into(acc, at(r, k), other.at(k, c));
+                } else {
+                    const T* x = &at(r, 0);
+                    const T* const end = x + cols_;
+                    const T* const col = &other.at(0, c);
+                    const std::size_t stride = other.cols_;
+                    for (std::size_t offset = 0; x != end; ++x, offset += stride)
+                        fma_into(acc, *x, col[offset]);
                 }
                 result.at(r, c) = std::move(acc);
             }
