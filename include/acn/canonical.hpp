@@ -6,6 +6,7 @@
 // at zero; k may go negative.
 
 #include <cstddef>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -88,7 +89,7 @@ bool is_canonical(std::span<const Int> c, ScaleExp k, std::span<Int> scratch) {
 
 namespace detail {
 
-// canonicalize's sqrt(2) step at the minimum k, which it cannot take:
+// canonicalize_generic's sqrt(2) step at the minimum k, which it cannot take:
 // undoes the even reduction by `shift` that came before it on c (the
 // caller restores k), and raises std::overflow_error. The even reduction
 // shifted values that 2^shift divides, so shifting them back restores
@@ -99,6 +100,28 @@ template <class Int>
         if (!value.is_zero())
             value = value.shift_left(shift);
     require_failed<std::overflow_error>(kScaleExpOutOfRange);
+}
+
+// canonicalize_words' even reduction when it lands on the minimum k, where
+// a sqrt(2) step cannot lower k further: the parity test runs on the
+// shifted words before c is written, so a throw leaves (c, k) unchanged
+// (#18) and the hot path keeps nothing live for an undo (#45).
+template <class Int>
+ACN_COLD void canonicalize_words_to_min(std::span<Int> c, ScaleExp& k, int shared) {
+    using Word = typename Int::word_type;
+    const std::size_t n = c.size();
+    if (n >= 4) {
+        const std::size_t half = n / 2;
+        bool divides = true;
+        for (std::size_t j = 0; j < half; ++j)
+            if ((((c[j].value() >> shared) ^ (c[j + half].value() >> shared)) & 1) != 0)
+                divides = false;
+        if (divides)
+            require_failed<std::overflow_error>(kScaleExpOutOfRange);
+    }
+    for (auto& value : c)
+        value = Int(static_cast<Word>(value.value() >> shared));
+    k = std::numeric_limits<ScaleExp>::min();
 }
 
 // canonicalize for Checked<Word>, on the machine words: the OR of the
@@ -127,11 +150,14 @@ void canonicalize_words(std::span<Int> c, ScaleExp& k) {
         k = 0;
         return;
     }
-    int shared = 0;
     if ((any & 1u) == 0) {
-        shared = trailing_zeros(any);
+        const int shared = trailing_zeros(any);
         // The new k first: if it is out of range, (c, k) is left unchanged.
         const ScaleExp reduced_k = scale_exp_sub(k, 2LL * shared);
+        if (reduced_k == std::numeric_limits<ScaleExp>::min()) [[unlikely]] {
+            canonicalize_words_to_min<Int>(c, k, shared);
+            return;
+        }
         for (auto& value : c)
             value = Int(static_cast<Word>(value.value() >> shared));
         k = reduced_k;
@@ -142,12 +168,9 @@ void canonicalize_words(std::span<Int> c, ScaleExp& k) {
     for (std::size_t j = 0; j < half; ++j)
         if (((c[j].value() ^ c[j + half].value()) & 1) != 0)
             return;
-    ScaleExp reduced_k;
-    if (__builtin_sub_overflow(k, 1, &reduced_k)) [[unlikely]] {
-        // k fitted before the even reduction lowered it by 2 * shared.
-        k = static_cast<ScaleExp>(k + 2 * shared);
-        undo_even_reduction_and_throw<Int>(c, shared);
-    }
+    // Nothing was shifted unless k > min (canonicalize_words_to_min handles
+    // that case), so a throw here leaves (c, k) unchanged.
+    const ScaleExp reduced_k = scale_exp_sub(k, 1);
     divide_by_sqrt2<Int>(c);
     k = reduced_k;
     ACN_STAT_INC(mul_by_sqrt2_calls);
@@ -216,9 +239,11 @@ void canonicalize_generic(std::span<Int> c, ScaleExp& k) {
 // Never flags a Checked overflow: the even reduction only shifts right,
 // and the sqrt(2) step is a parity test and divide_by_sqrt2. Needs no
 // scratch, so it cannot fail to allocate. Both paths range-check the even
-// reduction's new k before they change c; if the sqrt(2) step's k is out
-// of range, the even reduction is undone on that (cold) path, so a throw
-// leaves (c, k) unchanged at no cost to the common case.
+// reduction's new k before they change c, so a throw leaves (c, k)
+// unchanged. If the sqrt(2) step's k is out of range, the words path has
+// not shifted yet (one compare with the minimum k, on the even-reduction
+// branch only), and the generic path undoes the even reduction on that
+// cold path.
 template <class Int>
 void canonicalize(std::span<Int> c, ScaleExp& k) {
     ACN_STAT_INC(canonicalize_calls);
