@@ -187,7 +187,7 @@ TEST_CASE("deserialize rejects truncated input and trailing bytes", "[format][un
         const auto value = Acn<4, CheckedI64>::from_ints(coeffs, static_cast<acn::ScaleExp>(dist(rng) % 100));
         const Bytes bytes = acn::serialize(value);
         REQUIRE(decode_bounded<CheckedI64>(bytes) == std::array<bool, 2>{true, true});
-        REQUIRE(*acn::deserialize<4, CheckedI64>(bytes) == value);
+        REQUIRE(acn::deserialize<4, CheckedI64>(bytes) == value);
         for (std::size_t size = 0; size < bytes.size(); ++size) {
             INFO("prefix of " << size << " of " << bytes.size() << " bytes");
             REQUIRE(decode_bounded<CheckedI64>(Bytes(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(size))) ==
