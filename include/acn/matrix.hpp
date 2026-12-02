@@ -87,22 +87,48 @@ public:
     }
 
     /// Elementwise scalar multiply.
+    // A zero entry (or scalar) leaves the result's zero: x * 0 == 0.
     Matrix operator*(const T& scalar) const {
         Matrix result(rows_, cols_);
+        if (scalar.is_zero())
+            return result;
         for (std::size_t i = 0; i < data_.size(); ++i)
-            result.data_[i] = data_[i] * scalar;
+            if (!data_[i].is_zero())
+                result.data_[i] = data_[i] * scalar;
         return result;
     }
 
     /// Matrix product; std::invalid_argument unless cols() == other.rows().
+    // Clifford+T matrices are sparse: when the product has more than one
+    // column, each row's nonzero entries are listed once, and a row with
+    // zeros visits only those (fma_into itself skips a zero entry of
+    // other). A zero term changes nothing and cannot throw, so the cells
+    // and their remaining terms are computed in the same order as by the
+    // full loop, with the same results, overflow flag and exceptions.
     Matrix operator*(const Matrix& other) const {
         ACN_REQUIRE(cols_ == other.rows_, std::invalid_argument, "acn: matrix product needs matching inner dimensions");
         Matrix result(rows_, other.cols_);
+        std::vector<std::size_t> nonzero;
         for (std::size_t r = 0; r < rows_; ++r) {
+            bool sparse_row = false;
+            if (other.cols_ > 1) {
+                nonzero.clear();
+                for (std::size_t k = 0; k < cols_; ++k)
+                    if (!at(r, k).is_zero())
+                        nonzero.push_back(k);
+                if (nonzero.empty())
+                    continue;
+                sparse_row = nonzero.size() < cols_;
+            }
             for (std::size_t c = 0; c < other.cols_; ++c) {
                 T acc = T::zero();
-                for (std::size_t k = 0; k < cols_; ++k)
-                    fma_into(acc, at(r, k), other.at(k, c));
+                if (sparse_row) {
+                    for (std::size_t k : nonzero)
+                        fma_into(acc, at(r, k), other.at(k, c));
+                } else {
+                    for (std::size_t k = 0; k < cols_; ++k)
+                        fma_into(acc, at(r, k), other.at(k, c));
+                }
                 result.at(r, c) = acc;
             }
         }
@@ -128,13 +154,20 @@ public:
     }
 
     /// Kronecker (tensor) product; std::length_error if its shape overflows.
+    // A block of a zero entry, and a product with a zero entry of other,
+    // stay zero without a multiplication (a product with zero cannot
+    // overflow or throw).
     Matrix kron(const Matrix& other) const {
         Matrix result(checked_product(rows_, other.rows_), checked_product(cols_, other.cols_));
         for (std::size_t i = 0; i < rows_; ++i)
-            for (std::size_t j = 0; j < cols_; ++j)
+            for (std::size_t j = 0; j < cols_; ++j) {
+                if (at(i, j).is_zero())
+                    continue;
                 for (std::size_t k = 0; k < other.rows_; ++k)
                     for (std::size_t l = 0; l < other.cols_; ++l)
-                        result.at(i * other.rows_ + k, j * other.cols_ + l) = at(i, j) * other.at(k, l);
+                        if (!other.at(k, l).is_zero())
+                            mul_into(result.at(i * other.rows_ + k, j * other.cols_ + l), at(i, j), other.at(k, l));
+            }
         return result;
     }
 

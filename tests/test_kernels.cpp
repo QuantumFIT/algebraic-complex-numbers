@@ -11,6 +11,7 @@
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -358,4 +359,114 @@ TEST_CASE("ring::norm2 matches mul(a, conj(a)) in value and overflow flag", "[ke
         REQUIRE(got == norm2_by_mul(a));
     }
 #endif
+}
+
+namespace {
+
+// Matrix product, Kronecker product and scalar multiple before #44: every
+// term, zero or not.
+template <class T>
+acn::Matrix<T> product_all_terms(const acn::Matrix<T>& a, const acn::Matrix<T>& b) {
+    acn::Matrix<T> result(a.rows(), b.cols());
+    for (std::size_t r = 0; r < a.rows(); ++r)
+        for (std::size_t c = 0; c < b.cols(); ++c) {
+            T acc = T::zero();
+            for (std::size_t k = 0; k < a.cols(); ++k)
+                fma_into(acc, a.at(r, k), b.at(k, c));
+            result.at(r, c) = acc;
+        }
+    return result;
+}
+
+template <class T>
+acn::Matrix<T> kron_all_terms(const acn::Matrix<T>& a, const acn::Matrix<T>& b) {
+    acn::Matrix<T> result(a.rows() * b.rows(), a.cols() * b.cols());
+    for (std::size_t i = 0; i < a.rows(); ++i)
+        for (std::size_t j = 0; j < a.cols(); ++j)
+            for (std::size_t k = 0; k < b.rows(); ++k)
+                for (std::size_t l = 0; l < b.cols(); ++l)
+                    result.at(i * b.rows() + k, j * b.cols() + l) = a.at(i, j) * b.at(k, l);
+    return result;
+}
+
+template <class T>
+acn::Matrix<T> scaled_all_terms(const acn::Matrix<T>& a, const T& scalar) {
+    acn::Matrix<T> result(a.rows(), a.cols());
+    for (std::size_t r = 0; r < a.rows(); ++r)
+        for (std::size_t c = 0; c < a.cols(); ++c)
+            result.at(r, c) = a.at(r, c) * scalar;
+    return result;
+}
+
+// A sparse matrix with boundary coefficients; k sometimes at the limits.
+template <std::size_t N>
+acn::Matrix<Acn<N, CheckedI64>> sparse_matrix(std::mt19937_64& rng, std::size_t rows, std::size_t cols) {
+    using A = Acn<N, CheckedI64>;
+    acn::Matrix<A> m(rows, cols);
+    const unsigned density = 1 + static_cast<unsigned>(rng() % 4);  // in quarters
+    const bool extreme_k = rng() % 8 == 0;
+    for (std::size_t r = 0; r < rows; ++r)
+        for (std::size_t c = 0; c < cols; ++c) {
+            if (rng() % 4 >= density)
+                continue;
+            std::array<i64, N> coeffs{};
+            for (auto& value : coeffs)
+                value = rng() % 2 ? boundary_int(rng) : static_cast<i64>(rng() % 7) - 3;
+            ScaleExp k = static_cast<ScaleExp>(static_cast<int>(rng() % 9) - 4);
+            if (extreme_k)
+                k = rng() % 2 ? std::numeric_limits<ScaleExp>::max() - 2 : std::numeric_limits<ScaleExp>::min() + 200;
+            if constexpr (N < 4)
+                k = static_cast<ScaleExp>(k & ~ScaleExp(1)) + static_cast<ScaleExp>(rng() % 8 == 0);
+            m.at(r, c) = A::from_ints(coeffs, k);
+        }
+    CheckedI64::clear_overflow();
+    return m;
+}
+
+// Same result and flag, or the same exception type.
+template <class T, class F, class G>
+void check_same_outcome(F&& got_fn, G&& expected_fn) {
+    auto run = [](auto&& fn) {
+        std::optional<acn::Matrix<T>> value;
+        int thrown = 0;
+        const bool flagged = flags<CheckedI64>([&] {
+            try {
+                value = fn();
+            } catch (const std::overflow_error&) {
+                thrown = 1;
+            } catch (const std::domain_error&) {
+                thrown = 2;
+            }
+        });
+        return std::make_tuple(value, thrown, flagged);
+    };
+    const auto got = run(got_fn);
+    const auto expected = run(expected_fn);
+    REQUIRE(std::get<1>(got) == std::get<1>(expected));
+    REQUIRE(std::get<2>(got) == std::get<2>(expected));
+    REQUIRE(std::get<0>(got) == std::get<0>(expected));
+}
+
+template <std::size_t N>
+void check_sparse_matrices(std::mt19937_64& rng) {
+    using M = acn::Matrix<Acn<N, CheckedI64>>;
+    const std::size_t rows = 1 + rng() % 5, inner = 1 + rng() % 5, cols = 1 + rng() % 5;
+    const M a = sparse_matrix<N>(rng, rows, inner);
+    const M b = sparse_matrix<N>(rng, inner, cols);
+    check_same_outcome<Acn<N, CheckedI64>>([&] { return a * b; }, [&] { return product_all_terms(a, b); });
+    const M c = sparse_matrix<N>(rng, 1 + rng() % 3, 1 + rng() % 3);
+    check_same_outcome<Acn<N, CheckedI64>>([&] { return a.kron(c); }, [&] { return kron_all_terms(a, c); });
+    const Acn<N, CheckedI64> scalar = sparse_matrix<N>(rng, 1, 1).at(0, 0);
+    check_same_outcome<Acn<N, CheckedI64>>([&] { return a * scalar; }, [&] { return scaled_all_terms(a, scalar); });
+}
+
+}  // namespace
+
+// #44: Matrix::operator*, kron and the scalar multiple skip zero terms.
+TEST_CASE("sparse Matrix products match the all-terms loops in value, flag and exception", "[kernels][matrix]") {
+    std::mt19937_64 rng(44);
+    for (int round = 0; round < 1500; ++round) {
+        check_sparse_matrices<4>(rng);
+        check_sparse_matrices<2>(rng);
+    }
 }
