@@ -5,7 +5,6 @@
 // or sqrt(2) does not divide the numerator u. Canonicalizing never clamps k
 // at zero; k may go negative.
 
-#include <limits>
 #include <span>
 #include <stdexcept>
 #include <utility>
