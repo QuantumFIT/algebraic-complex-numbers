@@ -631,12 +631,7 @@ private:
             return;
         ACN_ASSERT(delta > 0);
         std::size_t n = coeffs.size();
-        long long even_steps = delta / 2;
-        if (even_steps > 0) {
-            for (auto& value : coeffs)
-                for (long long i = 0; i < even_steps; ++i)
-                    value = value.shift_left(1);
-        }
+        ring::shift_left<Int>(coeffs, delta / 2);
         if (delta % 2 != 0) {
             ACN_ASSERT(n >= 4);  // see sum_needs_sqrt2
             auto rotated = detail::scratch_span<Int, detail::ScratchTag::Sqrt2Rotated>(n);

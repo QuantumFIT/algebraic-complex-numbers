@@ -461,7 +461,8 @@ private:
     }
 
     // Multiplies coefficients by sqrt(2)^delta, delta >= 0, staying in R_n.
-    // Even part is a plain shift; an odd remainder costs one mul_by_sqrt2.
+    // Even part is one shift of each coefficient by delta/2 bits
+    // (ring::shift_left); an odd remainder costs one mul_by_sqrt2.
     // For N < 4 an odd delta raises std::domain_error, before anything is
     // shifted: R_N has no sqrt(2) there, and canonicalize only divides out
     // 2s, so a nonzero value's k keeps its parity. The callers align two
@@ -477,12 +478,7 @@ private:
             ACN_REQUIRE(delta % 2 == 0, std::domain_error,
                         "acn: sum not representable at N < 4 (scale exponents differ by an odd amount; "
                         "widen to N >= 4)");
-        long long even_steps = delta / 2;
-        if (even_steps > 0) {
-            for (auto& value : coeffs)
-                for (long long i = 0; i < even_steps; ++i)
-                    value = value.shift_left(1);
-        }
+        ring::shift_left<Int>(std::span<Int>(coeffs), delta / 2);
         if constexpr (N >= 4) {
             if (delta % 2 != 0) {
                 std::array<Int, N> rotated{};

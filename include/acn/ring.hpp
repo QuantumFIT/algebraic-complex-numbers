@@ -11,6 +11,7 @@
 // output span not to alias any input span.
 
 #include <cstddef>
+#include <limits>
 #include <span>
 
 #include "acn/config.hpp"
@@ -153,6 +154,34 @@ void mul_small(std::span<Int> out, std::span<const Int> a, Int scalar) {
     ACN_ASSERT(out.size() == a.size());
     for (std::size_t j = 0; j < out.size(); ++j)
         out[j] = a[j] * scalar;
+}
+
+/// a = a * 2^amount in place, componentwise; amount >= 0.
+// One Int::shift_left per coefficient, so the cost does not grow with
+// amount (a scale alignment across a k gap near 2^31 used to take 2^30
+// single-bit shifts per coefficient). Int::shift_left takes an int, so a
+// larger amount is applied in steps of at most INT_MAX; a fixed-width Int
+// is zero after the first such step (flagged, if it was nonzero), which
+// ends the loop. Same result and overflow flag as amount shifts by one: a
+// Checked value overflows the first time its magnitude leaves the word,
+// and a single shift flags exactly when the final magnitude does not fit.
+template <class Int>
+void shift_left(std::span<Int> a, long long amount) {
+    ACN_ASSERT(amount >= 0);
+    constexpr long long max_step = std::numeric_limits<int>::max();
+    if (amount <= max_step) [[likely]] {
+        const int step = static_cast<int>(amount);
+        for (auto& value : a)
+            value = value.shift_left(step);
+        return;
+    }
+    for (auto& value : a) {
+        for (long long left = amount; left > 0 && !value.is_zero();) {
+            const int step = static_cast<int>(left < max_step ? left : max_step);
+            value = value.shift_left(step);
+            left -= step;
+        }
+    }
 }
 
 /// out = sqrt(2) * a; requires n >= 4.
