@@ -686,6 +686,62 @@ void check_scale(std::mt19937_64& rng, const A& a) {
 
 }  // namespace
 
+namespace {
+
+// scale() canonicalizes a value that a throwing operation left
+// non-canonical (DESIGN.md §3.5), so the result compares and hashes like
+// the equal canonical value.
+template <class A>
+void check_canonical_scale(const A& scaled, const A& expected) {
+    REQUIRE(scaled == expected);
+    REQUIRE(hash_value(scaled) == hash_value(expected));
+    REQUIRE(acn::is_canonical<typename A::int_type>(scaled.coeffs(), scaled.scale_exp(),
+                                                    std::span<typename A::int_type>()));
+}
+
+// x + x at the minimum k: the sum 2 * x reduces to x at k - 2, which does
+// not fit, so canonicalize throws after the destination was written and
+// leaves (2 * x) at the minimum k there.
+template <class A>
+void check_scale_after_throw(const A& x) {
+    A d = x;
+    REQUIRE_THROWS_AS(add_into(d, x, x), std::overflow_error);
+    check_canonical_scale(d.scale(-2), x);
+}
+
+// (1 - omega) * (1 + omega) = 1 - omega^2 = sqrt(2) * -omega^3 at n = 4:
+// mul_into's k check passes, its canonicalize throws, and the destination
+// keeps (1, 0, -1, 0) at the minimum k.
+template <class A>
+void check_scale_after_mul_throw(const A& a, const A& b, const A& expected) {
+    A d = expected;
+    REQUIRE_THROWS_AS(mul_into(d, a, b), std::overflow_error);
+    check_canonical_scale(d.scale(-1), expected);
+}
+
+}  // namespace
+
+TEST_CASE("scale canonicalizes a value that a throwing operation left non-canonical", "[kernels]") {
+    constexpr ScaleExp kmin = std::numeric_limits<ScaleExp>::min();
+    check_scale_after_throw(Acn<4, CheckedI64>::from_ints({1, 0, 0, 0}, kmin));
+    check_scale_after_throw(Acn<4, CheckedI64>::from_ints({3, -1, 0, 2}, kmin));
+    check_scale_after_throw(Acn<2, CheckedI64>::from_ints({1, 2}, kmin));
+    check_scale_after_throw(AcnDyn<CheckedI64>::from_ints(8, std::vector<i64>{1, 0, 0, 5, 0, 0, 0, 0}, kmin));
+    check_scale_after_mul_throw(Acn<4, CheckedI64>::from_ints({1, -1, 0, 0}, kmin),
+                                Acn<4, CheckedI64>::from_ints({1, 1, 0, 0}, 0),
+                                Acn<4, CheckedI64>::from_ints({0, 0, 0, -1}, kmin));
+    check_scale_after_mul_throw(AcnDyn<CheckedI64>::from_ints(4, std::vector<i64>{1, -1, 0, 0}, kmin),
+                                AcnDyn<CheckedI64>::from_ints(4, std::vector<i64>{1, 1, 0, 0}, 0),
+                                AcnDyn<CheckedI64>::from_ints(4, std::vector<i64>{0, 0, 0, -1}, kmin));
+#if defined(ACN_WITH_GMP)
+    check_scale_after_throw(Acn<4, acn::BigInt>::from_ints({1, 0, 0, 0}, kmin));
+    check_scale_after_throw(AcnDyn<acn::BigInt>::from_ints(4, std::vector<i64>{1, 1, 0, 0}, kmin));
+    check_scale_after_mul_throw(Acn<4, acn::BigInt>::from_ints({1, -1, 0, 0}, kmin),
+                                Acn<4, acn::BigInt>::from_ints({1, 1, 0, 0}, 0),
+                                Acn<4, acn::BigInt>::from_ints({0, 0, 0, -1}, kmin));
+#endif
+}
+
 // #48: scale() of a canonical value only changes k.
 TEST_CASE("scale and divide_by_unit by a monomial unit match the canonicalizing path", "[kernels]") {
     std::mt19937_64 rng(48);

@@ -307,8 +307,18 @@ or holding a correct value that may not be canonical (basic guarantee). The new 
 computed and checked before anything is written, so `mul_into`, `fma_into` and the
 alignment of `add_into`/`sub_into` throw `std::overflow_error` with the destination
 unchanged, and so do the `N < 4` `domain_error` checks. A `canonicalize` step whose
-`k` would leave the range throws after the destination was written. `AcnDyn`'s copy
-assignment, and every resize of a destination, give the strong guarantee.
+`k` would leave the range throws after the destination was written. Such a value is a
+valid operand for the operations that canonicalize their result: `a * b`, `mul_into`
+and `scale` return the canonical form, or throw again if its `k` does not fit, and so
+do `a + b`, `a - b`, `add_into`, `sub_into` and `fma_into` except in their shortcuts
+for zero. A zero operand of a sum or difference, or a zero factor of `fma_into`, gives
+the other operand (for `fma_into`, `d`) as it is, so the result may stay
+non-canonical. Other operations may assume canonical form, among them `==`, `<=>`,
+`hash_value`, `is_one()`, `is_integer()`, `is_rational()`, `serialize` and the text
+output; `-x`, `conj()` and `mul_omega()` keep a non-canonical value as it is. So
+reassign the destination before using it in any of those or in such a shortcut.
+`AcnDyn`'s copy assignment, and every resize of a destination, give the strong
+guarantee.
 
 ---
 
@@ -430,7 +440,7 @@ Let `n` be the precision and `M` the coefficient multiply cost.
 | `a * b` | negacyclic convolution, `c_l = sum_{j+j'=l} a_j b_j' - sum_{j+j'=l+n} a_j b_j'`; `k` adds | `O(n^2 * M)`, unrolled for small `n` |
 | `-a`, `conj(a)` | sign flips / index reversal | `O(n)`, no multiplies |
 | `a * w^j` | rotate by `j mod 2n` with sign flip on wrap | `O(n)`, no multiplies |
-| `a * sqrt(2)^(+-m)` | `k -= m`; a canonical value stays canonical, so no canonicalize | `O(n)` copy, no arithmetic |
+| `a * sqrt(2)^(+-m)` | `k -= m`; a canonical value stays canonical, so no canonicalize (a parity test finds a value that a throw left non-canonical, §3.5, and canonicalizes it) | `O(n)` copy and parity test, no arithmetic |
 | `a * z` for integer `z` | `n` integer multiplies | `O(n*M)` |
 | `norm2(a) = a * conj(a)` | specialized (result is real: `n/2 + 1` distinct products) | ~half of a multiply |
 | `a == b` | componentwise compare on canonical values | `O(n)`, branch-predictable |

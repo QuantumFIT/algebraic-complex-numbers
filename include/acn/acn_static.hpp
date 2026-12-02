@@ -277,16 +277,22 @@ public:
         return result;
     }
 
-    /// Multiplies by sqrt(2)^d; d may be negative. O(N), no arithmetic.
-    // Multiply by sqrt(2)^d: k -= d. d may be negative. *this is
-    // canonical, so sqrt(2) does not divide its numerator (or, for N < 4,
-    // 2 does not), and changing k alone keeps it canonical: no
-    // canonicalize. Zero keeps k == 0 for every d, so only a nonzero value
-    // can take k out of range (std::overflow_error).
+    /// Multiplies by sqrt(2)^d; d may be negative. O(N), no arithmetic
+    /// for a canonical value.
+    // Multiply by sqrt(2)^d: k -= d. d may be negative. A canonical value's
+    // numerator is not divisible by sqrt(2) (or, for N < 4, by 2), so
+    // changing k alone keeps it canonical: no canonicalize. Zero keeps
+    // k == 0 for every d, so only a nonzero value can take k out of range
+    // (std::overflow_error). *this can be non-canonical only if a throwing
+    // operation left it so (DESIGN.md §3.5); scale canonicalizes such a
+    // value, as it did before #48, so that == and hash_value hold for the
+    // result. Telling the two apart is a parity scan.
     Acn scale(ScaleExp d) const {
         Acn result = *this;
         if (!is_zero())
             result.k_ = detail::scale_exp_sub(k_, d);
+        if (!acn::is_canonical<Int>(result.coeff_span(), result.k_, std::span<Int>())) [[unlikely]]
+            result.canonicalize_self();
         return result;
     }
 
