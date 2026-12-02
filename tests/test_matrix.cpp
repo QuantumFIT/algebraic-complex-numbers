@@ -411,6 +411,20 @@ TEST_CASE("apply_qubit_permutation rejects anything but a permutation of the qub
     REQUIRE(scalar.apply_qubit_permutation(std::span<const std::size_t>()) == scalar);
 }
 
+// Review of #36: the shape checks of + and * were asserts only, so in
+// Release a product with mismatched inner dimensions read out of bounds.
+TEST_CASE("Matrix + and * of mismatched shapes throw std::invalid_argument", "[matrix]") {
+    volatile std::size_t two = 2;
+    const Mat a(two, 3), b(two, two);
+    REQUIRE_THROWS_AS(a * b, std::invalid_argument);
+    REQUIRE_THROWS_AS(a + b, std::invalid_argument);
+    REQUIRE_THROWS_AS(b + Mat(3, two), std::invalid_argument);
+    REQUIRE_THROWS_WITH(a * b, Catch::Contains("acn: matrix product"));
+    REQUIRE((b * a).rows() == 2);
+    REQUIRE((b * a).cols() == 3);
+    REQUIRE((a + a) == a);  // zero matrices
+}
+
 // L10 (#36): rows * cols wrapped around, so Matrix(2^32, 2^32) held no
 // elements at all and at(5, 7) wrote out of bounds.
 TEST_CASE("Matrix shapes whose element count overflows size_t throw std::length_error", "[matrix]") {

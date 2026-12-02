@@ -76,8 +76,10 @@ public:
         return true;
     }
 
+    /// Elementwise sum; std::invalid_argument unless the shapes are equal.
     Matrix operator+(const Matrix& other) const {
-        ACN_ASSERT(rows_ == other.rows_ && cols_ == other.cols_);
+        ACN_REQUIRE(rows_ == other.rows_ && cols_ == other.cols_, std::invalid_argument,
+                    "acn: matrix sum needs equal shapes");
         Matrix result(rows_, cols_);
         for (std::size_t i = 0; i < data_.size(); ++i)
             result.data_[i] = data_[i] + other.data_[i];
@@ -92,9 +94,9 @@ public:
         return result;
     }
 
-    /// Matrix product; cols() must equal other.rows().
+    /// Matrix product; std::invalid_argument unless cols() == other.rows().
     Matrix operator*(const Matrix& other) const {
-        ACN_ASSERT(cols_ == other.rows_);
+        ACN_REQUIRE(cols_ == other.rows_, std::invalid_argument, "acn: matrix product needs matching inner dimensions");
         Matrix result(rows_, other.cols_);
         for (std::size_t r = 0; r < rows_; ++r) {
             for (std::size_t c = 0; c < other.cols_; ++c) {
