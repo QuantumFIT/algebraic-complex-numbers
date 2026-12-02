@@ -99,7 +99,7 @@ TEST_CASE("CheckedI128 arithmetic flags exactly the results outside 128 bits", "
     REQUIRE(quotient.has_value());
     REQUIRE(CheckedI128::overflow_seen());
     CheckedI128::clear_overflow();
-    REQUIRE(str(CheckedI128(opaque_min).divide_exact(CheckedI128(2))->value()) == str(-kTwo126));
+    REQUIRE(CheckedI128(opaque_min).divide_exact(CheckedI128(2)) == CheckedI128(-kTwo126));
     REQUIRE_FALSE(CheckedI128(kMax).divide_exact(CheckedI128(2)).has_value());
     REQUIRE_FALSE(CheckedI128::overflow_seen());
 
@@ -152,9 +152,9 @@ TEST_CASE("CheckedI128 text round-trips at the boundaries and rejects numbers ou
     REQUIRE(str(kMax) == max_text);
     REQUIRE(str(kMin) == min_text);
     CheckedI128::clear_overflow();
-    REQUIRE(str(CheckedI128::parse(max_text)->value()) == max_text);
-    REQUIRE(str(CheckedI128::parse(min_text)->value()) == min_text);
-    REQUIRE(str(CheckedI128::parse("-18446744073709551617")->value()) == str(-kTwo64 - 1));
+    REQUIRE(CheckedI128::parse(max_text) == CheckedI128(kMax));
+    REQUIRE(CheckedI128::parse(min_text) == CheckedI128(kMin));
+    REQUIRE(CheckedI128::parse("-18446744073709551617") == CheckedI128(-kTwo64 - 1));
     REQUIRE_FALSE(CheckedI128::overflow_seen());
 
     for (const char* text : {"170141183460469231731687303715884105728", "-170141183460469231731687303715884105729",
