@@ -639,11 +639,15 @@ std::optional<Acn<N, Int>> deserialize(const std::vector<std::uint8_t>& bytes) {
     std::size_t pos = 0;
     std::uint64_t n = 0;
     ScaleExp k = 0;
-    std::array<Int, N> coeffs{};
+    // In both forms the coefficients are constructed only once the framing
+    // is known to be well-formed, so that malformed input costs no N Int
+    // constructions.
     if (format_detail::is_versioned(bytes)) {
         if (!format_detail::read_versioned_header(bytes, pos, n, k) || n != N ||
-            !format_detail::well_formed_varints(bytes, pos, N) ||
-            !format_detail::decode_varint_coefficients<Int>(std::span<Int>(coeffs), bytes, pos))
+            !format_detail::well_formed_varints(bytes, pos, N))
+            return std::nullopt;
+        std::array<Int, N> coeffs{};
+        if (!format_detail::decode_varint_coefficients<Int>(std::span<Int>(coeffs), bytes, pos))
             return std::nullopt;
         return format_detail::decoded_value<Acn<N, Int>, Int>(std::span<const Int>(coeffs), k);
     }
@@ -651,6 +655,7 @@ std::optional<Acn<N, Int>> deserialize(const std::vector<std::uint8_t>& bytes) {
         return std::nullopt;
     if (!format_detail::read_scale_exp(bytes, pos, k) || !format_detail::well_formed_coefficients(bytes, pos, N))
         return std::nullopt;
+    std::array<Int, N> coeffs{};
     if (!format_detail::parse_coefficients<Int>(std::span<Int>(coeffs), format_detail::text_reader(bytes, pos)))
         return std::nullopt;
     return format_detail::decoded_value<Acn<N, Int>, Int>(std::span<const Int>(coeffs), k);
