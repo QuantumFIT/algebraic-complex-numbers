@@ -284,8 +284,8 @@ Three kinds of failure, kept apart:
     constant that needs a larger `n` (`imag(n < 2)`, `sqrt2`/`inv_sqrt2(n < 4)`), a
     coefficient count other than `n` in `from_ints`/`from_coeffs`, a non-unit passed to
     `divide_by_unit` (unless the overflow flag is set, see §5.3), an invalid argument to
-    `apply_qubit_permutation`, and `to_complex`/`to_interval` at a precision that is not
-    a power of two;
+    `apply_qubit_permutation`, `Matrix` operands of mismatched shapes (`+`, `*`), and
+    `to_complex`/`to_interval` at a precision that is not a power of two;
   - `std::domain_error` for a result not representable at the static precision: an
     `Acn<N>` sum with `N < 4` whose terms' `k` differ by an odd amount (§2.1);
   - `std::overflow_error` for a scale exponent `k` that leaves `ScaleExp` (§4.4);
