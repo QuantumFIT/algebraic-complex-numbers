@@ -41,6 +41,7 @@ namespace {
 
 constexpr unsigned char kFreedByte = 0xA5;
 constexpr std::size_t kHeader = alignof(std::max_align_t);  // holds the block's size
+static_assert(sizeof(std::size_t) <= kHeader);
 constexpr std::size_t kMaxFreed = std::size_t{1} << 16;
 
 struct FreedBlock {
@@ -67,7 +68,7 @@ void* operator new(std::size_t size) {
     auto* raw = static_cast<unsigned char*>(std::malloc(kHeader + size));
     if (raw == nullptr)
         throw std::bad_alloc();
-    std::memcpy(raw, &size, sizeof size);
+    ::new (static_cast<void*>(raw)) std::size_t(size);
     g_live_blocks.fetch_add(1, std::memory_order_relaxed);
     return raw + kHeader;
 }
@@ -76,8 +77,7 @@ void operator delete(void* pointer) noexcept {
     if (pointer == nullptr)
         return;
     auto* data = static_cast<unsigned char*>(pointer);
-    std::size_t size;
-    std::memcpy(&size, data - kHeader, sizeof size);
+    const std::size_t size = *std::launder(reinterpret_cast<std::size_t*>(data - kHeader));
     std::memset(data, kFreedByte, size);
     g_live_blocks.fetch_sub(1, std::memory_order_relaxed);
     lock_freed();
