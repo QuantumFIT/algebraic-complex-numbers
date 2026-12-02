@@ -370,6 +370,39 @@ TEST_CASE("Interval multiplication takes 0 * inf as 0", "[interval]") {
                 }
 }
 
+// Review of #7: + and * round outward. Each step of to_interval widens by
+// an ulp, so one widening fewer still enclosed every value the other tests
+// try; these check each primitive on its own, with inexact results.
+TEST_CASE("Interval + and * round outward when the result is inexact", "[interval]") {
+    using I = acn::Interval<double>;
+    volatile double tiny_v = 0x1p-60, eps_v = 0x1p-52;
+    const double tiny = tiny_v, eps = eps_v;
+
+    const I sum = I::exact(1.0) + I::exact(tiny);  // 1 + 2^-60 rounds to 1
+    REQUIRE(sum.hi > 1.0);
+    REQUIRE(sum.lo <= 1.0);
+    const I difference = I::exact(1.0) - I::exact(tiny);
+    REQUIRE(difference.lo < 1.0 - tiny);
+    REQUIRE(difference.hi >= 1.0);
+
+    // (1 + 2^-52)^2 = 1 + 2^-51 + 2^-104 rounds to 1 + 2^-51.
+    const I product = I::exact(1.0 + eps) * I::exact(1.0 + eps);
+    REQUIRE(product.hi > 1.0 + 2 * eps);
+    REQUIRE(product.lo <= 1.0 + 2 * eps);
+    const I negative = I::exact(-1.0 - eps) * I::exact(1.0 + eps);
+    REQUIRE(negative.lo < -1.0 - 2 * eps);
+    REQUIRE(negative.hi >= -1.0 - 2 * eps);
+
+    for (const double v : {1.0 / 3.0, -std::numbers::pi, 0x1p-1074, 1e308}) {
+        const I r = I::rounded(v);
+        REQUIRE(r.lo < v);
+        REQUIRE(r.hi > v);
+        const I r4 = I::rounded(v, 4);
+        REQUIRE(r4.lo < r.lo);
+        REQUIRE(r4.hi > r.hi);
+    }
+}
+
 // Review of #7: precisions above detail::kMaxRootTable compute each root
 // instead of caching a table; computed_root reduces j the same way, so it
 // gives the table's entries bit for bit, and the widened value gives the
@@ -450,20 +483,19 @@ TEST_CASE("to_interval contains the oracle value for BigInt coefficients beyond 
     std::array<BigInt, 4> coeffs{huge, -huge, BigInt(0), BigInt(3)};
     auto a = Acn<4, BigInt>::from_coeffs(std::span<const BigInt>(coeffs), 0);
 
-    auto iv = to_interval(a);
-    // Independent oracle via a second, differently-ordered double
-    // computation (mpz_get_d directly), consistent with to_double()'s own
-    // implementation but written separately here so it isn't just checking
-    // the interval against its own inputs restated.
-    double huge_d = std::pow(10.0, 25);
-    double expected_re = huge_d * std::cos(0.0) + (-huge_d) * std::cos(std::numbers::pi / 4.0) +
-                          3.0 * std::cos(3.0 * std::numbers::pi / 4.0);
-    // Large-magnitude cross-check: just confirm the interval is centered
-    // near the expected order of magnitude and not wildly wrong, since
-    // pow(10,25) and mpz's own double conversion can differ in their last
-    // few bits.
-    REQUIRE(std::abs(iv.re.lo - expected_re) < std::abs(expected_re) * 1e-9);
-    REQUIRE(std::abs(iv.re.hi - expected_re) < std::abs(expected_re) * 1e-9);
+    const auto iv = to_interval(a);
+    // Oracle in long double: 10^25 = 2^25 * 5^25 is exact in a 64-bit
+    // mantissa, and the oracle's error, ~2^-64 relatively, is far inside
+    // the enclosure's width of a few double ulps.
+    const long double h = 1e25L;
+    const long double half_sqrt2 = std::sqrt(2.0L) / 2;
+    const long double re = h - h * half_sqrt2 - 3 * half_sqrt2;  // h*w^0 - h*w^1 + 3*w^3
+    const long double im = -h * half_sqrt2 + 3 * half_sqrt2;
+    REQUIRE(static_cast<long double>(iv.re.lo) <= re);
+    REQUIRE(re <= static_cast<long double>(iv.re.hi));
+    REQUIRE(static_cast<long double>(iv.im.lo) <= im);
+    REQUIRE(im <= static_cast<long double>(iv.im.hi));
+    REQUIRE(iv.re.hi - iv.re.lo < std::abs(static_cast<double>(re)) * 1e-14);
 }
 
 // H6: a coefficient beyond DBL_MAX converts to [DBL_MAX, inf]; at k = 2148
