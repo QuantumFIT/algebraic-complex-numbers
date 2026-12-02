@@ -72,13 +72,34 @@ fraction-free/Bareiss elimination, for equivalence checking).
 `acn` is header-only. The simplest way to consume it is to add
 `include/` to your include path and `#include "acn/acn.hpp"` (or a
 specific header, e.g. `"acn/acn_static.hpp"`, to reduce compile-time
-dependencies). Via CMake, add this repo as a subdirectory and link against
-the `acn::acn` interface target:
+dependencies; every header compiles on its own). `BigInt` also needs
+`-DACN_WITH_GMP` and `-lgmp`.
+
+From CMake, link the `acn::acn` target: it carries the include directory,
+C++20 and, with `ACN_WITH_GMP` (the default), GMP. Either add this repo as
+a subdirectory (or fetch it with `FetchContent`):
 
 ```cmake
 add_subdirectory(path/to/acn)
 target_link_libraries(your_target PRIVATE acn::acn)
 ```
+
+As a subproject, acn builds no tests and installs nothing unless you turn
+on `ACN_BUILD_TESTS` or `ACN_INSTALL`, so it does not need Catch2. Or
+install acn and use it as a CMake package:
+
+```sh
+cmake -S path/to/acn -B build-acn -DACN_BUILD_TESTS=OFF
+cmake --install build-acn --prefix /some/prefix
+```
+
+```cmake
+find_package(acn 0.1 REQUIRED)  # configure with -DCMAKE_PREFIX_PATH=/some/prefix
+target_link_libraries(your_target PRIVATE acn::acn)
+```
+
+If acn was configured with `ACN_WITH_GMP` (the default) when it was
+installed, `find_package(acn)` also finds GMP.
 
 ## Building the tests / benchmarks
 
@@ -93,10 +114,22 @@ Useful CMake options (pass as `-D<OPTION>=<ON|OFF>`):
 | Option | Default | Effect |
 | --- | --- | --- |
 | `ACN_WITH_GMP` | `ON` | Build the `BigInt` backend against GMP; gates `test_bigint`, `test_overflow`, and the `BigInt`-based reference oracle/benchmarks. |
-| `ACN_BUILD_TESTS` | `ON` | Build the Catch2 test suite (`tests/`). |
+| `ACN_BUILD_TESTS` | `ON` as the top-level project, else `OFF` | Build the Catch2 test suite (`tests/`). |
 | `ACN_BUILD_BENCH` | `OFF` | Build the benchmark programs (`bench/`). |
-| `ACN_STATS` | `OFF` | Enable instrumentation counters (canonicalize calls/iterations, overflow/promotion counts, ...); see `include/acn/stats.hpp`. Zero-cost when off. |
+| `ACN_STATS` | `OFF` | Enable instrumentation counters (canonicalize calls/iterations, overflow/promotion counts, ...); see `include/acn/stats.hpp`. Zero-cost when off. Program-wide (see below). |
+| `ACN_SCALE_EXP_64` | `OFF` | Make the scale exponent `k` (`acn::ScaleExp`) 64-bit instead of 32-bit. Program-wide (see below). |
 | `ACN_WERROR` | `OFF` | Compile the tests with `-Werror` (CI turns it on). |
+| `ACN_INSTALL` | `ON` as the top-level project, else `OFF` | Generate the install rules: the headers and the CMake package (`find_package(acn)`, target `acn::acn`). |
+
+`ACN_STATS` and `ACN_SCALE_EXP_64` set the preprocessor macros of the same
+names on `acn::acn`. They change the library's inline code and types, so
+they apply to a whole program: every translation unit that uses acn must
+see the same values. Set them for the whole build (with these options, or
+your build system's equivalent), never with a `#define` in one source file.
+The library's names live in an inline namespace named after the
+configuration (for example `acn::cfg_k32` or `acn::cfg_k64_stats`), so a
+program that passes acn types between translation units with different
+settings fails to link instead of misbehaving.
 
 Example: a GMP-free debug build with benchmarks enabled:
 

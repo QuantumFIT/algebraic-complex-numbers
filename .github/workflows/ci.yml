@@ -41,6 +41,22 @@ jobs:
             stats: OFF
             cmake_build_type: Debug
             cxx_flags: -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+          # The whole suite with a 64-bit scale exponent k (ACN_SCALE_EXP_64).
+          - compiler: g++
+            build_type: Release k64
+            gmp: ON
+            stats: OFF
+            cmake_build_type: Release
+            cmake_options: -DACN_SCALE_EXP_64=ON
+          # A multi-config generator, which builds each configuration into
+          # its own directory (the cmake_consumer_* tests run what they
+          # build from there).
+          - compiler: g++
+            build_type: Debug Ninja Multi-Config
+            gmp: ON
+            stats: OFF
+            cmake_build_type: Debug
+            generator: Ninja Multi-Config
 
     steps:
       - uses: actions/checkout@v4
@@ -69,7 +85,7 @@ jobs:
 
       - name: Configure
         run: |
-          cmake -S . -B build -G Ninja \
+          cmake -S . -B build -G "${{ matrix.generator || 'Ninja' }}" \
             -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} \
             -DCMAKE_BUILD_TYPE=${{ matrix.cmake_build_type || matrix.build_type }} \
             -DCMAKE_CXX_FLAGS="${{ matrix.cxx_flags }}" \
@@ -77,13 +93,55 @@ jobs:
             -DACN_WITH_GMP=${{ matrix.gmp }} \
             -DACN_STATS=${{ matrix.stats }} \
             -DACN_BUILD_BENCH=${{ matrix.stats }} \
-            -DACN_WERROR=ON
+            -DACN_WERROR=ON \
+            ${{ matrix.cmake_options }}
 
       - name: Build
-        run: cmake --build build
+        run: cmake --build build --config ${{ matrix.cmake_build_type || matrix.build_type }}
 
       - name: Test
         env:
           ASAN_OPTIONS: halt_on_error=1:print_stacktrace=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: ctest --test-dir build --output-on-failure -j "$(nproc)"
+        run: ctest --test-dir build -C ${{ matrix.cmake_build_type || matrix.build_type }} --output-on-failure -j "$(nproc)"
+
+  # README's two ways to use acn from another CMake project, on a runner
+  # without Catch2: add_subdirectory, and find_package after cmake --install.
+  consumer:
+    name: CMake consumer / GMP=${{ matrix.gmp }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        gmp: ['ON', 'OFF']  # quoted: compared as strings below
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # GMP only for the job that builds acn with it.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build ${{ matrix.gmp == 'ON' && 'libgmp-dev' || '' }}
+
+      - name: add_subdirectory
+        run: |
+          cmake -S tests/consumer -B build-subdirectory -G Ninja \
+            -DACN_CONSUMER_MODE=subdirectory \
+            -DACN_SOURCE_DIR="$GITHUB_WORKSPACE" \
+            -DACN_WITH_GMP=${{ matrix.gmp }}
+          cmake --build build-subdirectory
+          ./build-subdirectory/acn_consumer
+
+      - name: Install
+        run: |
+          cmake -S . -B build-acn -G Ninja -DACN_BUILD_TESTS=OFF -DACN_WITH_GMP=${{ matrix.gmp }}
+          cmake --install build-acn --prefix "$RUNNER_TEMP/acn"
+
+      - name: find_package
+        run: |
+          cmake -S tests/consumer -B build-package -G Ninja \
+            -DACN_CONSUMER_MODE=package \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/acn"
+          cmake --build build-package
+          ./build-package/acn_consumer

@@ -31,16 +31,18 @@
 #include "acn/canonical.hpp"
 #include "acn/concepts.hpp"
 #include "acn/config.hpp"
+#include "acn/hash_mix.hpp"
+#include "acn/int_backend.hpp"
 #include "acn/ring.hpp"
 #include "acn/scale_exp.hpp"
 #include "acn/stats.hpp"
 #include "acn/types.hpp"
 
-namespace acn {
+namespace acn::inline ACN_ABI_NAMESPACE {
 
 /// Compile-time-precision element of Z[x]/(x^N+1)[1/sqrt2]: canonical
 /// (coeffs, k) pair denoting sum(coeffs[j]*omega^j) / sqrt2^k.
-template <std::size_t N, IntBackend Int>
+template <std::size_t N, IntBackend Int = CheckedI64>
 class Acn {
     static_assert(std::has_single_bit(N), "N must be a power of two");
 
@@ -527,5 +529,17 @@ private:
         d.canonicalize_self();
     }
 };
+
+/// Hashes a's canonical representation; a must already be canonical.
+/// Declared with the class, so AlgebraicComplex<Acn<N, Int>> holds without
+/// hash.hpp (which adds std::hash). See hash_mix.hpp for the scheme.
+template <std::size_t N, class Int>
+u64 hash_value(const Acn<N, Int>& a) {
+    u64 h = mix64(static_cast<u64>(a.scale_exp()));
+    auto c = a.coeffs();
+    for (std::size_t j = 0; j < N; ++j)
+        h += detail::hash_term(c[j], j);
+    return h;
+}
 
 }  // namespace acn

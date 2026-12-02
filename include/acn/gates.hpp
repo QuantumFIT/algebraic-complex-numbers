@@ -32,7 +32,7 @@
 #include "acn/matrix.hpp"
 #include "acn/types.hpp"
 
-namespace acn::gates {
+namespace acn::inline ACN_ABI_NAMESPACE::gates {
 
 /// Hadamard: (1/sqrt2)[[1,1],[1,-1]].
 template <std::size_t N, class Int = CheckedI64>

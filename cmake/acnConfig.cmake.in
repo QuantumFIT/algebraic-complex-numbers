@@ -1,0 +1,19 @@
+# CMake package file of acn: find_package(acn) defines the target acn::acn.
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+# This acn was installed with ACN_WITH_GMP=@ACN_WITH_GMP@: if on, acn::acn
+# links GMP::GMP, found with the FindGMP.cmake installed next to this file.
+if(@ACN_WITH_GMP@)
+    set(_acn_module_path "${CMAKE_MODULE_PATH}")
+    set(CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+    list(APPEND CMAKE_MODULE_PATH ${_acn_module_path})
+    find_dependency(GMP)
+    set(CMAKE_MODULE_PATH "${_acn_module_path}")
+    unset(_acn_module_path)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/acnTargets.cmake")
+check_required_components(acn)

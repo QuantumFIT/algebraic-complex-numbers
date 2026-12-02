@@ -44,7 +44,7 @@ acn_add_test(test_scale_exp)
 acn_add_test(test_alloc)
 
 # The same scale-exponent tests with a 64-bit ScaleExp. A separate
-# executable: ACN_SCALE_EXP_64 changes every type, so it must not be mixed
+# executable: ACN_SCALE_EXP_64 changes every type, so it cannot be mixed
 # with other acn TUs in one program (test_main.cpp includes only Catch2).
 add_executable(test_scale_exp64 test_scale_exp.cpp)
 target_link_libraries(test_scale_exp64 PRIVATE acn::acn Catch2::Catch2 acn_test_main)
@@ -68,6 +68,43 @@ target_link_libraries(test_format_untrusted64 PRIVATE acn::acn Catch2::Catch2 ac
 target_compile_definitions(test_format_untrusted64 PRIVATE ACN_SCALE_EXP_64)
 target_compile_options(test_format_untrusted64 PRIVATE ${ACN_TEST_WARNINGS})
 catch_discover_tests(test_format_untrusted64 TEST_SUFFIX " (ScaleExp=i64)")
+
+# ACN_STATS and ACN_SCALE_EXP_64 are program-wide (#38): TUs compiled with
+# different settings must not link together. odr/odr_main.cpp and
+# odr/odr_other.cpp exchange an acn::Acn through a function. These targets
+# set the definitions themselves instead of taking them from acn::acn.
+function(acn_add_odr_object name)
+    add_library(${name} OBJECT odr/odr_other.cpp)
+    target_include_directories(${name} PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_compile_definitions(${name} PRIVATE ${ARGN})
+    target_compile_options(${name} PRIVATE ${ACN_TEST_WARNINGS})
+endfunction()
+function(acn_add_odr_program name objects)
+    add_executable(${name} odr/odr_main.cpp $<TARGET_OBJECTS:${objects}>)
+    target_include_directories(${name} PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_compile_definitions(${name} PRIVATE ${ARGN})
+    target_compile_options(${name} PRIVATE ${ACN_TEST_WARNINGS})
+endfunction()
+acn_add_odr_object(odr_other_plain ACN_STATS=0)
+acn_add_odr_object(odr_other_stats ACN_STATS=1)
+# Equal settings link and count correctly.
+acn_add_odr_program(odr_same_plain odr_other_plain ACN_STATS=0)
+acn_add_odr_program(odr_same_stats odr_other_stats ACN_STATS=1)
+add_test(NAME odr_same_settings_link COMMAND odr_same_plain)
+add_test(NAME odr_same_stats_settings_link COMMAND odr_same_stats)
+# Different settings: built only by the tests below, which expect the link
+# to fail with add_elsewhere undefined.
+acn_add_odr_program(odr_mixed_stats odr_other_plain ACN_STATS=1)
+acn_add_odr_program(odr_mixed_scale_exp odr_other_plain ACN_STATS=0 ACN_SCALE_EXP_64)
+foreach(program IN ITEMS odr_mixed_stats odr_mixed_scale_exp)
+    set_target_properties(${program} PROPERTIES EXCLUDE_FROM_ALL ON EXCLUDE_FROM_DEFAULT_BUILD ON)
+    add_test(NAME ${program}_fails_to_link
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target ${program} --config $<CONFIG>)
+    set_tests_properties(${program}_fails_to_link PROPERTIES
+        PASS_REGULAR_EXPRESSION "ndefined (reference to|symbol).*add_elsewhere"
+        # Both run the build tool in this build tree.
+        RESOURCE_LOCK acn_build_tree)
+endforeach()
 
 # AcnDyn arithmetic in destructors that run after the thread's scratch
 # buffers were released (#31). Plain executable: one check runs after main
@@ -147,3 +184,53 @@ endif()
 if(ACN_STATS)
     acn_add_test(test_stats)
 endif()
+
+# acn as a dependency of another CMake project (#26), both ways README.md
+# describes: add_subdirectory, and find_package after cmake --install (see
+# consumer/run.cmake). The second needs this build's install rules.
+set(acn_consumer_modes subdirectory)
+if(ACN_INSTALL)
+    list(APPEND acn_consumer_modes package)
+endif()
+foreach(mode IN LISTS acn_consumer_modes)
+    add_test(NAME cmake_consumer_${mode}
+        COMMAND ${CMAKE_COMMAND}
+            "-DMODE=${mode}"
+            "-DACN_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+            "-DACN_BINARY_DIR=${PROJECT_BINARY_DIR}"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/consumer-${mode}"
+            "-DGENERATOR=${CMAKE_GENERATOR}"
+            "-DCXX_COMPILER=${CMAKE_CXX_COMPILER}"
+            "-DBUILD_TYPE=$<CONFIG>"
+            "-DACN_WITH_GMP=${ACN_WITH_GMP}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/consumer/run.cmake")
+endforeach()
+
+# Every public header compiles on its own (PLAN.md §0, #24). One generated
+# TU per header includes it first, and twice (#pragma once), then the
+# usage in self_contained/<name>.inc if there is one: including a header
+# instantiates none of its templates, and that is where a declaration that
+# only another header provides goes missing. Compiled with the tests,
+# never linked.
+file(GLOB acn_public_headers RELATIVE "${PROJECT_SOURCE_DIR}/include" CONFIGURE_DEPENDS
+     "${PROJECT_SOURCE_DIR}/include/acn/*.hpp")
+file(GLOB acn_header_usages CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/self_contained/*.inc")
+set(acn_self_contained_sources "")
+foreach(header IN LISTS acn_public_headers)
+    get_filename_component(name "${header}" NAME_WE)
+    if(NOT ACN_WITH_GMP AND name MATCHES "^(bigint|convert)$")
+        continue()  # these two need GMP
+    endif()
+    set(content "// Generated by tests/CMakeLists.txt: ${header} compiles on its own.\n")
+    string(APPEND content "#include \"${header}\"\n#include \"${header}\"\n")
+    if("${CMAKE_CURRENT_SOURCE_DIR}/self_contained/${name}.inc" IN_LIST acn_header_usages)
+        string(APPEND content "#include \"self_contained/${name}.inc\"\n")
+    endif()
+    set(source "${CMAKE_CURRENT_BINARY_DIR}/self_contained/${name}.cpp")
+    file(CONFIGURE OUTPUT "${source}" CONTENT "${content}" @ONLY)  # rewritten only on change
+    list(APPEND acn_self_contained_sources "${source}")
+endforeach()
+add_library(acn_self_contained OBJECT ${acn_self_contained_sources})
+target_link_libraries(acn_self_contained PRIVATE acn::acn)
+target_include_directories(acn_self_contained PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(acn_self_contained PRIVATE ${ACN_TEST_WARNINGS})
