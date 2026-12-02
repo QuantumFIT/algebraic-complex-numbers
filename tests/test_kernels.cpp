@@ -701,12 +701,16 @@ void check_canonical_scale(const A& scaled, const A& expected) {
 
 // x + x at the minimum k: the sum 2 * x reduces to x at k - 2, which does
 // not fit, so canonicalize throws after the destination was written and
-// leaves (2 * x) at the minimum k there.
+// leaves (2 * x) at the minimum k there. x += x works in place through
+// add_into and leaves the same value.
 template <class A>
 void check_scale_after_throw(const A& x) {
     A d = x;
     REQUIRE_THROWS_AS(add_into(d, x, x), std::overflow_error);
     check_canonical_scale(d.scale(-2), x);
+    A sum = x;
+    REQUIRE_THROWS_AS(sum += x, std::overflow_error);
+    check_canonical_scale(sum.scale(-2), x);
 }
 
 // (1 - omega) * (1 + omega) = 1 - omega^2 = sqrt(2) * -omega^3 at n = 4:
