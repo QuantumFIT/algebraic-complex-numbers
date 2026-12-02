@@ -430,7 +430,7 @@ Let `n` be the precision and `M` the coefficient multiply cost.
 | `a * b` | negacyclic convolution, `c_l = sum_{j+j'=l} a_j b_j' - sum_{j+j'=l+n} a_j b_j'`; `k` adds | `O(n^2 * M)`, unrolled for small `n` |
 | `-a`, `conj(a)` | sign flips / index reversal | `O(n)`, no multiplies |
 | `a * w^j` | rotate by `j mod 2n` with sign flip on wrap | `O(n)`, no multiplies |
-| `a * sqrt(2)^(+-m)` | `k -= m` then canonicalize | `O(n)` amortized |
+| `a * sqrt(2)^(+-m)` | `k -= m`; a canonical value stays canonical, so no canonicalize | `O(n)` copy, no arithmetic |
 | `a * z` for integer `z` | `n` integer multiplies | `O(n*M)` |
 | `norm2(a) = a * conj(a)` | specialized (result is real: `n/2 + 1` distinct products) | ~half of a multiply |
 | `a == b` | componentwise compare on canonical values | `O(n)`, branch-predictable |
@@ -694,8 +694,8 @@ design:
 
 - **Invariant checks.** In debug builds (`ACN_DEBUG`, on unless `NDEBUG`),
   `canonicalize` checks its own result with `is_canonical`. Every operation that forms
-  a new numerator ends in `canonicalize`; negation, conjugation and rotation by
-  `omega^j` preserve canonical form.
+  a new numerator ends in `canonicalize`; negation, conjugation, rotation by
+  `omega^j` and `scale` (which only changes `k`) preserve canonical form.
 - **Differential testing.** `Acn<4, CheckedI64>` vs `Acn<4, BigInt>` vs `AcnDyn` vs a
   deliberately slow, obviously-correct reference (`tests/reference`: dense polynomial
   arithmetic modulo `x^n + 1` over `BigInt`, with the `sqrt(2)` power kept

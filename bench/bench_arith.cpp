@@ -8,9 +8,10 @@
 // per-iteration cost stays representative instead of drifting as
 // coefficient magnitude grows.
 //
-// canonicalize is measured twice: on an input that is already canonical
-// (a.scale(0), which copies a and runs canonicalize's checks) and on a
-// numerator 2*sqrt(2)*u that takes one even step and one 1/sqrt(2) step.
+// canonicalize is measured twice, on a copy of the coefficients: on an
+// input that is already canonical (only canonicalize's checks run; scale()
+// no longer canonicalizes, #48) and on a numerator 2*sqrt(2)*u that takes
+// one even step and one 1/sqrt(2) step.
 // operator== is measured on an equal pair (a copy, the unique-table hit,
 // which compares every coefficient) and on an unequal pair (which returns
 // at the first difference). Operands that a benchmark loop would otherwise
@@ -54,21 +55,31 @@ std::vector<Int> reducible_numerator(std::span<const Int> u) {
     return out;
 }
 
-// Benchmarks canonicalize on the numerator above; checks that it gives u.
+// Benchmarks canonicalize of start at k start_k (copied into a work
+// buffer on every iteration); checks that it gives (u, k).
 template <class Int>
-void bench_canonicalize_reducing(const char* name, std::span<const Int> u, acn::ScaleExp k) {
-    const std::vector<Int> start = reducible_numerator<Int>(u);
-    std::vector<Int> work = start, scratch(2 * u.size());
+void bench_canonicalize_of(const char* name, const std::vector<Int>& start, acn::ScaleExp start_k,
+                           std::span<const Int> u, acn::ScaleExp k) {
+    std::vector<Int> work = start;
     acn::ScaleExp work_k = 0;
     print_result(run(name, [&](std::uint64_t iters) {
         for (std::uint64_t i = 0; i < iters; ++i) {
             std::copy(start.begin(), start.end(), work.begin());
-            work_k = static_cast<acn::ScaleExp>(k + 3);
-            acn::canonicalize<Int>(std::span<Int>(work), work_k, std::span<Int>(scratch));
+            work_k = start_k;
+            launder(work_k);
+            acn::canonicalize<Int>(std::span<Int>(work), work_k);
             do_not_optimize(work[0]);
         }
     }));
     check(work_k == k && std::equal(work.begin(), work.end(), u.begin()), name);
+}
+
+// canonicalize of the canonical (u, k) itself, and of the numerator above.
+template <class Int>
+void bench_canonicalize(const char* canonical_name, const char* reducing_name, std::span<const Int> u,
+                        acn::ScaleExp k) {
+    bench_canonicalize_of<Int>(canonical_name, std::vector<Int>(u.begin(), u.end()), k, u, k);
+    bench_canonicalize_of<Int>(reducing_name, reducible_numerator<Int>(u), static_cast<acn::ScaleExp>(k + 3), u, k);
 }
 
 template <std::size_t N, class Int>
@@ -114,19 +125,11 @@ void bench_precision(const char* backend_name) {
         }
     }));
 
-    std::snprintf(name, sizeof(name), "canonicalize<%zu,%s> (canonical input, via scale(0))", N, backend_name);
-    acn::Acn<N, Int> scaled;
-    print_result(run(name, [&](std::uint64_t iters) {
-        for (std::uint64_t i = 0; i < iters; ++i) {
-            launder(a);
-            scaled = a.scale(0);
-            do_not_optimize(scaled);
-        }
-    }));
-    check(scaled == a, name);
-
-    std::snprintf(name, sizeof(name), "canonicalize<%zu,%s> (one even and one sqrt2 step)", N, backend_name);
-    bench_canonicalize_reducing<Int>(name, a.coeffs(), a.scale_exp());
+    std::snprintf(name, sizeof(name), "canonicalize<%zu,%s> (canonical input)", N, backend_name);
+    char reducing_name[128];
+    std::snprintf(reducing_name, sizeof(reducing_name), "canonicalize<%zu,%s> (one even and one sqrt2 step)", N,
+                  backend_name);
+    bench_canonicalize<Int>(name, reducing_name, a.coeffs(), a.scale_exp());
 
     auto a_copy = a;
     bool equal = false;
@@ -203,19 +206,10 @@ void bench_dyn(acn::u32 n) {
         }
     }));
 
-    std::snprintf(name, sizeof(name), "canonicalize<AcnDyn,n=%u> (canonical input, via scale(0))", n);
-    AcnDyn scaled;
-    print_result(run(name, [&](std::uint64_t iters) {
-        for (std::uint64_t i = 0; i < iters; ++i) {
-            launder(a);
-            scaled = a.scale(0);
-            do_not_optimize(scaled);
-        }
-    }));
-    check(scaled == a, name);
-
-    std::snprintf(name, sizeof(name), "canonicalize<AcnDyn,n=%u> (one even and one sqrt2 step)", n);
-    bench_canonicalize_reducing<Int>(name, a.coeffs(), a.scale_exp());
+    std::snprintf(name, sizeof(name), "canonicalize<AcnDyn,n=%u> (canonical input)", n);
+    char reducing_name[128];
+    std::snprintf(reducing_name, sizeof(reducing_name), "canonicalize<AcnDyn,n=%u> (one even and one sqrt2 step)", n);
+    bench_canonicalize<Int>(name, reducing_name, a.coeffs(), a.scale_exp());
 
     auto a_copy = a;
     bool equal = false;

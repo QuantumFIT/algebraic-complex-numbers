@@ -470,13 +470,13 @@ public:
         return result;
     }
 
-    /// Multiplies by sqrt(2)^d; d may be negative.
-    // See Acn<N,Int>::scale: zero keeps k == 0 for every d.
+    /// Multiplies by sqrt(2)^d; d may be negative. O(n), no arithmetic.
+    // See Acn<N,Int>::scale: only k changes, which keeps the value
+    // canonical, and zero keeps k == 0 for every d.
     AcnDyn scale(ScaleExp d) const {
         AcnDyn result = *this;
         if (!is_zero())
             result.k_ = detail::scale_exp_sub(k_, d);
-        result.canonicalize_self();
         return result;
     }
 

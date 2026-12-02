@@ -277,15 +277,16 @@ public:
         return result;
     }
 
-    /// Multiplies by sqrt(2)^d; d may be negative.
-    // Multiply by sqrt(2)^d: k -= d, then canonicalize. d may be negative.
-    // Zero keeps k == 0 for every d, so only a nonzero value can take k
-    // out of range (std::overflow_error).
+    /// Multiplies by sqrt(2)^d; d may be negative. O(N), no arithmetic.
+    // Multiply by sqrt(2)^d: k -= d. d may be negative. *this is
+    // canonical, so sqrt(2) does not divide its numerator (or, for N < 4,
+    // 2 does not), and changing k alone keeps it canonical: no
+    // canonicalize. Zero keeps k == 0 for every d, so only a nonzero value
+    // can take k out of range (std::overflow_error).
     Acn scale(ScaleExp d) const {
         Acn result = *this;
         if (!is_zero())
             result.k_ = detail::scale_exp_sub(k_, d);
-        result.canonicalize_self();
         return result;
     }
 
