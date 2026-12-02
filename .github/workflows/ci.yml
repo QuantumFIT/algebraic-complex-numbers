@@ -48,6 +48,15 @@ jobs:
             stats: OFF
             cmake_build_type: Release
             cmake_options: -DACN_SCALE_EXP_64=ON
+          # A multi-config generator, which builds each configuration into
+          # its own directory (the cmake_consumer_* tests run what they
+          # build from there).
+          - compiler: g++
+            build_type: Debug Ninja Multi-Config
+            gmp: ON
+            stats: OFF
+            cmake_build_type: Debug
+            generator: Ninja Multi-Config
 
     steps:
       - uses: actions/checkout@v4
@@ -76,7 +85,7 @@ jobs:
 
       - name: Configure
         run: |
-          cmake -S . -B build -G Ninja \
+          cmake -S . -B build -G "${{ matrix.generator || 'Ninja' }}" \
             -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} \
             -DCMAKE_BUILD_TYPE=${{ matrix.cmake_build_type || matrix.build_type }} \
             -DCMAKE_CXX_FLAGS="${{ matrix.cxx_flags }}" \
@@ -88,13 +97,13 @@ jobs:
             ${{ matrix.cmake_options }}
 
       - name: Build
-        run: cmake --build build
+        run: cmake --build build --config ${{ matrix.cmake_build_type || matrix.build_type }}
 
       - name: Test
         env:
           ASAN_OPTIONS: halt_on_error=1:print_stacktrace=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: ctest --test-dir build --output-on-failure -j "$(nproc)"
+        run: ctest --test-dir build -C ${{ matrix.cmake_build_type || matrix.build_type }} --output-on-failure -j "$(nproc)"
 
   # README's two ways to use acn from another CMake project, on a runner
   # without Catch2: add_subdirectory, and find_package after cmake --install.
