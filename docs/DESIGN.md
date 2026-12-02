@@ -704,7 +704,9 @@ canonicalization, and interning of frequently occurring amplitudes.
   `EchelonBasis::insert` returns the new row's index or `nullopt` for a dependent
   row; with a `Checked` backend it also returns `nullopt` (leaving the basis unchanged)
   when an overflow made a Bareiss division inexact, so callers check `overflow_seen()`
-  afterwards, as after any operation.
+  afterwards, as after any operation. Each basis row keeps its pivot's field norm,
+  computed the first time a later row is divided by that pivot (and kept only if it was
+  computed without an overflow), so a division costs one ring multiplication.
 - **Gate library** — `H`, `S`, `T`, `X/Y/Z`, `CNOT`, `CZ`, controlled phases,
   `Rz(2*pi/2^m)`, as matrices over `Acn<N>` with a `static_assert` that `N` is large
   enough for the requested angle. They are ordinary functions, not `constexpr` objects:
