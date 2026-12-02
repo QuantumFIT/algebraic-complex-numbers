@@ -54,7 +54,10 @@ public:
         mpz_init(other.value_);
     }
 
-    BigInt& operator=(const BigInt& other) {
+    // noexcept for the same reason as BigInt(): mpz_set aborts rather than
+    // throws. AcnDyn's copy assignment relies on it to reuse the limbs of
+    // a destination at the same precision (#30).
+    BigInt& operator=(const BigInt& other) noexcept {
         if (this != &other)
             mpz_set(value_, other.value_);
         return *this;

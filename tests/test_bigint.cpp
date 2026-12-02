@@ -4,6 +4,7 @@
 #include <limits>
 #include <random>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -107,6 +108,32 @@ TEST_CASE("BigInt copy/move semantics", "[bigint]") {
     BigInt e(0);
     e = std::move(d);
     REQUIRE(e == a);
+}
+
+// Review of #30: AcnDyn's copy assignment assigns the coefficients in place
+// only when that cannot throw; a throwing BigInt copy assignment sent every
+// AcnDyn<BigInt> assignment through a temporary copy.
+TEST_CASE("BigInt copy assignment is noexcept, so AcnDyn<BigInt> assigns in place", "[bigint][dynamic]") {
+    STATIC_REQUIRE(std::is_nothrow_copy_assignable_v<BigInt>);
+    STATIC_REQUIRE(std::is_nothrow_move_assignable_v<BigInt>);
+
+    const auto big = BigInt(1).shift_left(200) + BigInt(7);
+    for (const acn::u32 n : {4u, 16u}) {
+        std::vector<BigInt> src(n), dst(n);
+        for (acn::u32 j = 0; j < n; ++j) {
+            src[j] = big * BigInt(static_cast<i64>(j) + 1);
+            dst[j] = BigInt(-static_cast<i64>(j));
+        }
+        const auto a = AcnDyn<BigInt>::from_coeffs(n, src, 3);
+        auto d = AcnDyn<BigInt>::from_coeffs(n, dst, 0);
+        d = a;
+        REQUIRE(d == a);
+        REQUIRE(d.scale_exp() == a.scale_exp());
+        auto e = AcnDyn<BigInt>::from_coeffs(2 * n, std::vector<BigInt>(2 * n, BigInt(5)), 1);
+        e = a;  // a different precision
+        REQUIRE(e.precision() == n);
+        REQUIRE(e == a);
+    }
 }
 
 TEST_CASE("Acn<4, BigInt> passes the same identities as Acn<4, Checked<i64>>", "[bigint][static]") {
