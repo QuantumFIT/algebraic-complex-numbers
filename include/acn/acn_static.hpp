@@ -346,7 +346,9 @@ public:
     }
 
     // The _into forms are alias-safe, so these work in place (no temporary
-    // Acn, which for BigInt costs N allocations).
+    // Acn, which for BigInt costs N allocations). Like them, they give the
+    // basic guarantee (DESIGN.md §3.5): a canonicalize step whose k leaves
+    // the range throws with *this written and possibly not canonical.
     Acn& operator+=(const Acn& other) {
         add_into(*this, *this, other);
         return *this;
