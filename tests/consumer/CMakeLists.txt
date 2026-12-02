@@ -16,3 +16,9 @@ endif()
 
 add_executable(acn_consumer main.cpp)
 target_link_libraries(acn_consumer PRIVATE acn::acn)
+
+# Where the executable is, for run.cmake: a multi-config generator (Ninja
+# Multi-Config, Visual Studio, Xcode) puts it in a per-configuration
+# directory, not in the build directory itself.
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/acn_consumer_path_$<CONFIG>.txt"
+     CONTENT "$<TARGET_FILE:acn_consumer>")

@@ -37,4 +37,8 @@ endif()
 
 run(${CMAKE_COMMAND} ${configure_args})
 run(${CMAKE_COMMAND} --build "${WORK_DIR}/build" --config "${BUILD_TYPE}")
-run("${WORK_DIR}/build/acn_consumer")
+# The executable's path for BUILD_TYPE, which tests/consumer/CMakeLists.txt
+# writes: with a multi-config generator it is in a per-configuration
+# directory.
+file(READ "${WORK_DIR}/build/acn_consumer_path_${BUILD_TYPE}.txt" consumer)
+run("${consumer}")
