@@ -5,6 +5,20 @@
 // n <= kInlineN coefficients live inline in the object (no allocation);
 // larger n falls back to a heap array owned by the value.
 //
+// Values of different precisions mix (DESIGN.md §6): a binary operation
+// (+, -, *, the _into forms, divide_exact, divide_by_unit) widens the
+// narrower operand to the larger precision, and the result has that
+// precision (for fma_into, d's precision counts as well). R_n embeds into
+// R_m for n | m (widen()), so this is exact. It is a performance cliff (a
+// widened copy, allocated for n > kInlineN), so it runs out of line and
+// each widened operand counts in stats::Counters::widen_calls. == and <=>
+// compare values across precisions without widening (see compare_widened).
+//
+// For n < 4, R_n has no sqrt(2): a sum of two nonzero values whose k differ
+// by an odd amount, such as 1 + 1/sqrt(2), is computed at n = 4, the
+// smallest precision that has sqrt(2). (Acn<N, Int> with N < 4 cannot
+// change its precision and raises std::domain_error instead.)
+//
 // DESIGN.md §11 open question 1 is answered here the way PLAN.md §5.1
 // commits to: NumberContext is a thin factory that fixes n for the values
 // it creates, so ordinary construction/copy/assignment of AcnDyn itself
@@ -18,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <compare>
 #include <complex>
@@ -27,6 +42,8 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "acn/canonical.hpp"
@@ -39,14 +56,58 @@
 
 namespace acn {
 
+namespace detail {
+
+// A canonical AcnDyn value as ==, <=> and hash_value see it across
+// precisions: the canonical form widen() gives it at every precision >= 4,
+// up to the stride of its indices. From n = 1 or n >= 4, widen() is a
+// strided copy that keeps the canonical form, so that is the value's own
+// (c, k). The exception is an n = 2 value (a + b*i)/sqrt2^k with a and b
+// odd: 1 + i = sqrt(2) * omega_8 divides it, and widen(4) gives
+// (0, (a + b)/2, 0, (b - a)/2)/sqrt2^(k - 1). That form is computed here
+// without throwing (k - 1 may not fit ScaleExp, hence i128). The view must
+// not outlive c.
+template <class Int>
+class WidenedView {
+public:
+    WidenedView(std::span<const Int> c, ScaleExp k) : c_(c), k_(k) {
+        if (c.size() == 2 && !c[0].is_even() && !c[1].is_even()) {
+            rewritten_ = true;
+            n4_[1] = Int::half_sum(c[0], c[1]);
+            n4_[3] = Int::half_difference(c[1], c[0]);
+        }
+    }
+
+    i128 scale_exp() const { return static_cast<i128>(k_) - (rewritten_ ? 1 : 0); }
+    std::size_t precision() const { return rewritten_ ? 4 : c_.size(); }
+    const Int& operator[](std::size_t j) const { return rewritten_ ? n4_[j] : c_[j]; }
+
+private:
+    std::span<const Int> c_;
+    ScaleExp k_;
+    bool rewritten_ = false;
+    std::array<Int, 4> n4_{};
+};
+
+}  // namespace detail
+
 /// Runtime-precision element of Z[x]/(x^n+1)[1/sqrt2]; same semantics as
-/// Acn<N,Int> with n chosen at construction. n <= kInlineN is inline
-/// (no allocation).
+/// Acn<N,Int> with n chosen at construction. n is a power of two in
+/// [1, kMaxPrecision]; n <= kInlineN is inline (no allocation). A
+/// moved-from value is zero() (zero at precision 1).
 template <class Int>
 class AcnDyn {
 public:
     static constexpr u32 kInlineN = 8;
+    /// The largest precision n. 2^30 keeps index arithmetic such as 3n in u32.
+    static constexpr u32 kMaxPrecision = u32{1} << 30;
     using int_type = Int;
+
+    /// True iff n is a valid precision: a power of two in [1, kMaxPrecision].
+    // Only then is Z[x]/(x^n+1) the ring Z[omega]. For any other n it has
+    // zero divisors, and a nonzero numerator can denote 0 (1 - x + x^2 at
+    // n = 3), so canonical form and == would mean nothing.
+    static constexpr bool is_valid_precision(u64 n) { return std::has_single_bit(n) && n <= kMaxPrecision; }
 
 private:
     alignas(Int) unsigned char inline_storage_[sizeof(Int) * kInlineN];
@@ -76,8 +137,9 @@ private:
         c_ = nullptr;
     }
 
+    // Requires that *this holds no storage. n_ is set only once the
+    // storage exists. Int's default constructor (zero) does not throw.
     void allocate_zeroed(u32 n) {
-        n_ = n;
         if (n <= kInlineN) {
             c_ = inline_ptr();
             for (u32 i = 0; i < n; ++i)
@@ -85,13 +147,35 @@ private:
         } else {
             c_ = new Int[n];  // Int's own default constructor already zeros.
         }
+        n_ = n;
     }
 
-    void copy_from(const AcnDyn& other) {
-        allocate_zeroed(other.n_);
-        for (u32 i = 0; i < n_; ++i)
-            c_[i] = other.c_[i];
+    // Gives *this zeroed storage for n != n_ coefficients, with k_ = 0;
+    // the callers then write the value. Strong guarantee: the new storage
+    // is allocated before the old one is released, so if that throws,
+    // *this is unchanged.
+    void reallocate(u32 n) { *this = AcnDyn(ValidPrecision{}, n); }
+
+    // Moves other's value into *this, which holds no storage, and leaves
+    // other as zero() (zero at precision 1, k = 0): a canonical value like
+    // any other, whichever storage it had. Heap coefficients are handed
+    // over; inline ones are moved one by one, since the buffer is part of
+    // the object.
+    void take(AcnDyn& other) noexcept {
+        if (other.is_inline()) {
+            c_ = inline_ptr();
+            for (u32 i = 0; i < other.n_; ++i)
+                ::new (static_cast<void*>(&c_[i])) Int(std::move(other.c_[i]));
+            n_ = other.n_;
+            other.release();
+        } else {
+            c_ = other.c_;
+            n_ = other.n_;
+            other.c_ = nullptr;
+        }
         k_ = other.k_;
+        other.allocate_zeroed(1);
+        other.k_ = 0;
     }
 
     std::span<Int> coeff_span() { return std::span<Int>(c_, n_); }
@@ -103,48 +187,65 @@ private:
         acn::canonicalize<Int>(coeff_span(), k_, scratch);
     }
 
+    // std::invalid_argument unless n is a valid precision. Every public way
+    // to choose a precision checks it, in every build.
+    static void require_valid_precision(u64 n) {
+        ACN_REQUIRE(is_valid_precision(n), std::invalid_argument,
+                    "acn: AcnDyn precision n must be a power of two in [1, 2^30]");
+    }
+
+    // Zero at a precision that is already known to be valid (an operand's),
+    // so the operators do not check it again.
+    struct ValidPrecision {};
+    AcnDyn(ValidPrecision, u32 n) { allocate_zeroed(n); }
+
 public:
     AcnDyn() { allocate_zeroed(1); }
 
-    explicit AcnDyn(u32 n) { allocate_zeroed(n == 0 ? 1 : n); }
-
-    AcnDyn(const AcnDyn& other) { copy_from(other); }
-
-    AcnDyn(AcnDyn&& other) noexcept {
-        if (other.is_inline()) {
-            copy_from(other);
-        } else {
-            c_ = other.c_;
-            n_ = other.n_;
-            k_ = other.k_;
-            other.c_ = nullptr;
-            other.n_ = 0;
-            other.allocate_zeroed(1);
-        }
+    /// Zero at precision n; std::invalid_argument unless n is a power of
+    /// two in [1, kMaxPrecision].
+    explicit AcnDyn(u32 n) {
+        require_valid_precision(n);
+        allocate_zeroed(n);
     }
 
+    // Delegates the allocation, so the destructor frees it if a
+    // coefficient copy throws.
+    AcnDyn(const AcnDyn& other) : AcnDyn(ValidPrecision{}, other.n_) {
+        for (u32 i = 0; i < n_; ++i)
+            c_[i] = other.c_[i];
+        k_ = other.k_;
+    }
+
+    /// Leaves other as zero() (zero at precision 1, k = 0), whether its
+    /// coefficients were inline or on the heap.
+    AcnDyn(AcnDyn&& other) noexcept { take(other); }
+
+    /// Strong exception guarantee: if the copy throws (std::bad_alloc),
+    /// *this is unchanged.
+    // At the same precision the coefficients are assigned in place when
+    // that cannot throw (Checked). Otherwise the copy is made first and
+    // then moved in, which does not throw.
     AcnDyn& operator=(const AcnDyn& other) {
         if (this == &other)
             return *this;
-        release();
-        copy_from(other);
-        return *this;
+        if constexpr (std::is_nothrow_copy_assignable_v<Int>) {
+            if (n_ == other.n_) {
+                for (u32 i = 0; i < n_; ++i)
+                    c_[i] = other.c_[i];
+                k_ = other.k_;
+                return *this;
+            }
+        }
+        return *this = AcnDyn(other);
     }
 
+    /// Leaves other as zero(), like the move constructor.
     AcnDyn& operator=(AcnDyn&& other) noexcept {
         if (this == &other)
             return *this;
         release();
-        if (other.is_inline()) {
-            copy_from(other);
-        } else {
-            c_ = other.c_;
-            n_ = other.n_;
-            k_ = other.k_;
-            other.c_ = nullptr;
-            other.n_ = 0;
-            other.allocate_zeroed(1);
-        }
+        take(other);
         return *this;
     }
 
@@ -154,11 +255,21 @@ public:
     std::span<const Int> coeffs() const { return coeff_span(); }
     ScaleExp scale_exp() const { return k_; }
 
-    /// Additive identity at precision n.
-    static AcnDyn zero(u32 n) { return AcnDyn(n); }
+    // The factories below take a precision n and throw std::invalid_argument
+    // unless it is a power of two in [1, kMaxPrecision].
 
-    /// Multiplicative identity at precision n.
-    static AcnDyn one(u32 n) {
+    // zero() and one() default to precision 1. R_1 lies in every R_n, and a
+    // binary operation widens a precision-1 operand to the other operand's
+    // precision, so they are the identities for values of every precision.
+    // That is what generic code written against AlgebraicComplex
+    // (Matrix<AcnDyn>, EchelonBasis<AcnDyn>) needs from T::zero() and
+    // T::one().
+
+    /// Additive identity at precision n (default 1, see above).
+    static AcnDyn zero(u32 n = 1) { return AcnDyn(n); }
+
+    /// Multiplicative identity at precision n (default 1, see above).
+    static AcnDyn one(u32 n = 1) {
         AcnDyn result(n);
         result.c_[0] = Int(1);
         return result;
@@ -196,15 +307,16 @@ public:
     /// omega^j, j taken mod 2n.
     static AcnDyn omega(u32 n, long long j) {
         AcnDyn basis = one(n);
-        AcnDyn result(n);
+        AcnDyn result(ValidPrecision{}, n);
         ring::rotate<Int>(result.coeff_span(), basis.coeff_span(), j);
         return result;
     }
 
-    /// Builds sum(coeffs[j]*omega^j) / sqrt2^k from machine-word coefficients.
+    /// Builds sum(coeffs[j]*omega^j) / sqrt2^k from machine-word
+    /// coefficients; std::invalid_argument unless there are n of them.
     static AcnDyn from_ints(u32 n, std::span<const i64> coeffs, ScaleExp k) {
-        ACN_ASSERT(coeffs.size() == n);
         AcnDyn result(n);
+        ACN_REQUIRE(coeffs.size() == n, std::invalid_argument, "acn: from_ints(n, coeffs, k) needs n coefficients");
         for (u32 i = 0; i < n; ++i)
             result.c_[i] = Int(coeffs[i]);
         result.k_ = k;
@@ -216,8 +328,8 @@ public:
     // Like from_ints, but takes already-Int-typed coefficients (needed when
     // Int is BigInt and a coefficient may not fit in i64).
     static AcnDyn from_coeffs(u32 n, std::span<const Int> coeffs, ScaleExp k) {
-        ACN_ASSERT(coeffs.size() == n);
         AcnDyn result(n);
+        ACN_REQUIRE(coeffs.size() == n, std::invalid_argument, "acn: from_coeffs(n, coeffs, k) needs n coefficients");
         for (u32 i = 0; i < n; ++i)
             result.c_[i] = coeffs[i];
         result.k_ = k;
@@ -227,7 +339,9 @@ public:
 
     // Same as above with n taken from coeffs.size(), for generic code
     // (divide.hpp) that's written once against both Acn<N,Int> and AcnDyn.
+    // The size is checked before it is narrowed to u32.
     static AcnDyn from_coeffs(std::span<const Int> coeffs, ScaleExp k) {
+        require_valid_precision(coeffs.size());
         return from_coeffs(static_cast<u32>(coeffs.size()), coeffs, k);
     }
 
@@ -277,8 +391,10 @@ public:
         return seen_nonzero;
     }
 
+    /// Value equality, also across precisions: x == x.widen(m).
     friend bool operator==(const AcnDyn& a, const AcnDyn& b) {
-        ACN_ASSERT(a.n_ == b.n_);
+        if (a.n_ != b.n_) [[unlikely]]
+            return compare_widened(a, b) == 0;
         if (a.k_ != b.k_)
             return false;
         for (u32 j = 0; j < a.n_; ++j)
@@ -287,8 +403,16 @@ public:
         return true;
     }
 
+    /// A total order on values, consistent with == across precisions:
+    /// (k, c) compared lexicographically at a common precision >= 4. For
+    /// operands at the same precision n != 2 that is (k, c_0, ..., c_{n-1}).
+    // A larger common precision only inserts zeros at the same indices of
+    // both operands, so the order is the same at every common precision
+    // (see compare_widened). At n = 2 the n = 4 form can differ (see
+    // detail::WidenedView), so n = 2 compares like mixed precisions.
     friend std::strong_ordering operator<=>(const AcnDyn& a, const AcnDyn& b) {
-        ACN_ASSERT(a.n_ == b.n_);
+        if (a.n_ != b.n_ || a.n_ == 2) [[unlikely]]
+            return compare_widened(a, b);
         if (auto cmp = a.k_ <=> b.k_; cmp != 0)
             return cmp;
         for (u32 j = 0; j < a.n_; ++j)
@@ -298,7 +422,7 @@ public:
     }
 
     AcnDyn operator-() const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         ring::neg<Int>(result.coeff_span(), coeff_span());
         result.k_ = k_;
         return result;
@@ -306,7 +430,7 @@ public:
 
     /// Complex conjugate.
     AcnDyn conj() const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         ring::conj<Int>(result.coeff_span(), coeff_span());
         result.k_ = k_;
         return result;
@@ -314,7 +438,7 @@ public:
 
     /// Multiplies by omega^j (index/sign work only, exact, no canonicalize).
     AcnDyn mul_omega(long long j) const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         ring::rotate<Int>(result.coeff_span(), coeff_span(), j);
         result.k_ = k_;
         return result;
@@ -330,20 +454,22 @@ public:
         return result;
     }
 
+    // The result has the larger of the two precisions (see the file
+    // comment); the _into forms resize it when other's is the larger.
     AcnDyn operator+(const AcnDyn& other) const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         add_into(result, *this, other);
         return result;
     }
 
     AcnDyn operator-(const AcnDyn& other) const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         sub_into(result, *this, other);
         return result;
     }
 
     AcnDyn operator*(const AcnDyn& other) const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         mul_into(result, *this, other);
         return result;
     }
@@ -354,7 +480,7 @@ public:
 
     /// this * conj(this); fixed by conjugation (real-valued).
     AcnDyn norm2() const {
-        AcnDyn result(n_);
+        AcnDyn result(ValidPrecision{}, n_);
         auto scratch = detail::scratch_span<Int, detail::ScratchTag::Norm2>(n_);
         ring::norm2<Int>(result.coeff_span(), coeff_span(), scratch);
         result.k_ = detail::scale_exp_add(k_, k_);
@@ -374,6 +500,11 @@ public:
         return sum * factor;
     }
 
+    // The _into forms below are allocation-free for operands of one
+    // precision n <= kInlineN. For add_into, sub_into and mul_into d is a
+    // pure output and takes the result's precision; fma_into's d is an
+    // accumulator and is widened if a or b has a larger precision.
+
     /// d = a + b, allocation-free (n <= kInlineN). Performance API.
     friend void add_into(AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
         ACN_STAT_INC(add_count);
@@ -388,107 +519,55 @@ public:
 
     /// d = a * b, allocation-free (n <= kInlineN); safe if d aliases a or b.
     friend void mul_into(AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
-        ACN_ASSERT(a.n_ == b.n_);
         ACN_STAT_INC(mul_count);
-        const ScaleExp k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
-        const u32 n = a.n_;
-        if (&d == &a || &d == &b) {
-            // ring::mul clears its output before it reads the inputs, so
-            // an aliased product goes through scratch. a and b are not read
-            // after it.
-            auto product = detail::scratch_span<Int, detail::ScratchTag::MulProduct>(n);
-            ring::mul<Int>(product, a.coeff_span(), b.coeff_span());
-            if (d.n_ != n) {
-                d.release();
-                d.allocate_zeroed(n);
-            }
-            for (u32 i = 0; i < n; ++i)
-                d.c_[i] = product[i];
-        } else {
-            if (d.n_ != n) {
-                d.release();
-                d.allocate_zeroed(n);
-            }
-            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
-        }
-        d.k_ = k;
-        d.canonicalize_self();
+        if (a.n_ == b.n_) [[likely]]
+            mul_same_precision(d, a, b);
+        else
+            mul_at(d, a, b, std::max(a.n_, b.n_));
     }
 
     /// d += a*b, single canonicalize, allocation-free (n <= kInlineN);
     /// safe if d aliases a or b.
-    // See Acn<N,Int>::fma_into: one canonicalize instead of mul_into's-
-    // then-add_into's-two, by combining the convolution and the
-    // scale-alignment before ever calling canonicalize_self. Safe even
-    // when d aliases a or b (only read, via `product`/`dc`, before d's
-    // storage is resized/written).
     friend void fma_into(AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
-        ACN_ASSERT(a.n_ == b.n_);
         ACN_STAT_INC(fma_count);
-        // Unlike mul_into (where d is a pure output, freely resized to
-        // a.n_), d here is an accumulator whose existing value must
-        // survive, so a real precision mismatch is a caller bug, not a
-        // resize -- matching add_into/align_and_combine's own
-        // ACN_ASSERT(a.n_ == b.n_) contract.
-        ACN_ASSERT(d.n_ == a.n_);
-        // As in Acn<N,Int>::fma_into, a zero term or a zero accumulator
-        // takes no part in the scale alignment.
-        if (a.is_zero() || b.is_zero())
-            return;  // d + 0 == d
-        u32 n = a.n_;
-        ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
-        if (d.is_zero()) {
-            // 0 + a*b == a*b, computed into d as mul_into does. A zero d
-            // has no value to keep, so like mul_into this resizes it if a
-            // precision mismatch got past the assert above (Release). d is
-            // zero and a, b are not, so d aliases neither.
-            if (d.n_ != n) {
-                d.release();
-                d.allocate_zeroed(n);
-            }
-            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
-            d.k_ = product_k;
-            d.canonicalize_self();
-            return;
-        }
-        auto product = detail::scratch_span<Int, detail::ScratchTag::FmaProduct>(n);
-        ring::mul<Int>(product, a.coeff_span(), b.coeff_span());
-
-        auto dc = detail::scratch_span<Int, detail::ScratchTag::FmaAccumulator>(n);
-        for (u32 i = 0; i < n; ++i)
-            dc[i] = d.c_[i];
-        ScaleExp target_k = std::max(d.k_, product_k);
-        const long long distance_d = detail::scale_exp_distance(target_k, d.k_);
-        const long long distance_product = detail::scale_exp_distance(target_k, product_k);
-        require_even_gap(n, distance_d, distance_product);
-        apply_sqrt2_power(dc, distance_d);
-        apply_sqrt2_power(product, distance_product);
-
-        ring::add<Int>(d.coeff_span(), std::span<const Int>(dc), std::span<const Int>(product));
-        d.k_ = target_k;
-        d.canonicalize_self();
+        if (d.n_ == a.n_ && b.n_ == a.n_ && (a.n_ >= 4 || !fma_needs_sqrt2(d, a, b))) [[likely]]
+            fma_same_precision(d, a, b);
+        else
+            fma_at(d, a, b, fma_precision(d, a, b));
     }
 
     /// Ring embedding R_n -> R_target_n (n | target_n); a ring homomorphism.
-    // See Acn<N,Int>::widen/narrow. target_n must be a multiple of n_.
+    /// std::invalid_argument unless target_n is a valid precision >= n.
+    // See Acn<N,Int>::widen/narrow. Both are powers of two, so n_ divides
+    // target_n. Coefficient j moves to index j * target_n/n_. From n_ = 1
+    // or n_ >= 4 that keeps a canonical numerator canonical (sqrt(2) | u
+    // is a parity test on the pairs (c_j, c_{j+n/2}), which the stride
+    // maps to pairs of the same kind), so only a widening from n_ < 4
+    // canonicalizes: from n_ = 2 to target_n >= 4, 1 + i may divide u.
     AcnDyn widen(u32 target_n) const {
-        ACN_ASSERT(target_n % n_ == 0);
+        ACN_REQUIRE(is_valid_precision(target_n) && target_n >= n_, std::invalid_argument,
+                    "acn: widen(m) requires a power of two m with n <= m <= 2^30");
         ACN_STAT_INC(widen_calls);
-        std::vector<Int> dst(target_n, Int{});
-        u32 stride = target_n / n_;
+        AcnDyn result(ValidPrecision{}, target_n);
+        const u32 stride = target_n / n_;
         for (u32 j = 0; j < n_; ++j)
-            dst[j * stride] = c_[j];
-        return AcnDyn::from_coeffs(target_n, dst, k_);
+            result.c_[j * stride] = c_[j];
+        result.k_ = k_;
+        if (n_ < 4)
+            result.canonicalize_self();
+        return result;
     }
 
     /// Inverse of widen(): the value at precision target_n, or nullopt if it
     /// is not in widen's image (not representable at target_n).
-    // n_ must be a multiple of target_n. A value in the image has every
-    // coefficient outside the sublattice (index not a multiple of
-    // n_/target_n) zero, except from n_ >= 4 to target_n = 2 (see
+    /// std::invalid_argument unless target_n is a power of two <= n.
+    // target_n then divides n_. A value in the image has every coefficient
+    // outside the sublattice (index not a multiple of n_/target_n) zero,
+    // except from n_ >= 4 to target_n = 2 (see
     // Acn<N,Int>::narrow_off_sublattice).
     std::optional<AcnDyn> narrow(u32 target_n) const {
-        ACN_ASSERT(n_ % target_n == 0);
+        ACN_REQUIRE(std::has_single_bit(target_n) && target_n <= n_, std::invalid_argument,
+                    "acn: narrow(m) requires a power of two m <= n");
         ACN_STAT_INC(narrow_calls);
         u32 stride = n_ / target_n;
         for (u32 j = 0; j < n_; ++j)
@@ -537,7 +616,7 @@ private:
                     value = value.shift_left(1);
         }
         if (delta % 2 != 0) {
-            ACN_ASSERT(n >= 4);  // checked by the caller (require_even_gap)
+            ACN_ASSERT(n >= 4);  // see sum_needs_sqrt2
             auto rotated = detail::scratch_span<Int, detail::ScratchTag::Sqrt2Rotated>(n);
             auto scratch = detail::scratch_span<Int, detail::ScratchTag::Sqrt2Scratch>(n);
             ring::mul_by_sqrt2<Int>(rotated, std::span<const Int>(coeffs), scratch);
@@ -546,24 +625,41 @@ private:
         }
     }
 
-    // For n < 4 an odd alignment raises std::domain_error: the sum is not
-    // representable at that precision (see Acn<N,Int>::apply_sqrt2_power).
-    // The callers check it once, before anything is shifted; one of the two
-    // distances is 0.
-    static void require_even_gap(u32 n, long long distance_a, long long distance_b) {
-        ACN_REQUIRE(n >= 4 || ((distance_a | distance_b) & 1) == 0, std::domain_error,
-                    "acn: sum not representable at n < 4 (scale exponents differ by an odd amount; "
-                    "widen to n >= 4)");
+    // Whether a + b needs sqrt(2), given precisions below 4. There a
+    // nonzero value's k keeps its parity: canonicalize only divides out 2s,
+    // and widening from n = 1 to 2 copies k. A sum of nonzero terms whose
+    // k differ by an odd amount is x + y*sqrt(2) with x, y in Q(i) both
+    // nonzero, which no (c, k) at n < 4 denotes (see
+    // Acn<N,Int>::apply_sqrt2_power), so add, sub and fma_into compute it
+    // at n = 4 (sum_precision, fma_precision).
+    static bool sum_needs_sqrt2(const AcnDyn& a, const AcnDyn& b) {
+        return ((a.k_ ^ b.k_) & 1) != 0 && !a.is_zero() && !b.is_zero();
+    }
+
+    // The same for d + a*b: the product's k is a.k + b.k, and a product of
+    // nonzero values is nonzero.
+    static bool fma_needs_sqrt2(const AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
+        return ((d.k_ ^ a.k_ ^ b.k_) & 1) != 0 && !d.is_zero() && !a.is_zero() && !b.is_zero();
+    }
+
+    // The precision a + b and d + a*b are computed at: the largest operand
+    // precision, or 4 if that is below 4 and the sum needs sqrt(2).
+    static u32 sum_precision(const AcnDyn& a, const AcnDyn& b) {
+        const u32 n = std::max(a.n_, b.n_);
+        return n < 4 && sum_needs_sqrt2(a, b) ? 4 : n;
+    }
+
+    static u32 fma_precision(const AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
+        const u32 n = std::max(d.n_, std::max(a.n_, b.n_));
+        return n < 4 && fma_needs_sqrt2(d, a, b) ? 4 : n;
     }
 
     // d = src, or d = -src: the result of an add/sub with a zero operand.
     // Like the full path, it reuses d's storage when the precision already
     // matches. Safe if d aliases src.
     static void assign_operand(AcnDyn& d, const AcnDyn& src, bool negate) {
-        if (d.n_ != src.n_) {
-            d.release();
-            d.allocate_zeroed(src.n_);
-        }
+        if (d.n_ != src.n_)
+            d.reallocate(src.n_);
         if (negate) {
             for (u32 i = 0; i < d.n_; ++i)
                 d.c_[i] = -src.c_[i];
@@ -574,8 +670,84 @@ private:
         d.k_ = src.k_;
     }
 
+    // add_into/sub_into, dispatching on the precisions: the
+    // same-precision body below, or the out-of-line widening path. Neither
+    // calls back into this, so the hot path inlines as before.
     static void align_and_combine(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, bool subtract) {
-        ACN_ASSERT(a.n_ == b.n_);
+        if (a.n_ == b.n_ && (a.n_ >= 4 || !sum_needs_sqrt2(a, b))) [[likely]]
+            combine_same_precision(d, a, b, subtract);
+        else
+            combine_at(d, a, b, subtract, sum_precision(a, b));
+    }
+
+    // x at precision n >= x.n_: x itself, or x widened into storage.
+    static const AcnDyn& at_precision(const AcnDyn& x, u32 n, std::optional<AcnDyn>& storage) {
+        if (x.n_ == n)
+            return x;
+        return storage.emplace(x.widen(n));
+    }
+
+    // add/sub, mul_into and fma_into at precision n, for operands of
+    // different precisions (n is the largest of them), or for a sum below
+    // n = 4 that needs sqrt(2) (n = 4): each operand below n is widened
+    // first. The widened operands are copies, so d may alias a or b as
+    // usual. fma_into's accumulator d is widened into a copy that replaces
+    // d when the sum is done.
+    ACN_COLD static void combine_at(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, bool subtract, u32 n) {
+        std::optional<AcnDyn> wide_a, wide_b;
+        combine_same_precision(d, at_precision(a, n, wide_a), at_precision(b, n, wide_b), subtract);
+    }
+
+    ACN_COLD static void mul_at(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, u32 n) {
+        std::optional<AcnDyn> wide_a, wide_b;
+        mul_same_precision(d, at_precision(a, n, wide_a), at_precision(b, n, wide_b));
+    }
+
+    ACN_COLD static void fma_at(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, u32 n) {
+        std::optional<AcnDyn> wide_a, wide_b;
+        const AcnDyn& a_at_n = at_precision(a, n, wide_a);
+        const AcnDyn& b_at_n = at_precision(b, n, wide_b);
+        if (d.n_ == n) {
+            fma_same_precision(d, a_at_n, b_at_n);
+            return;
+        }
+        // d is widened into a copy, which is moved in once the sum is
+        // done, so a throw leaves d unchanged. a_at_n and b_at_n are not d
+        // here: an operand that aliases d has d's precision < n, so it was
+        // widened into a copy too.
+        AcnDyn wide_d = d.widen(n);
+        fma_same_precision(wide_d, a_at_n, b_at_n);
+        d = std::move(wide_d);
+    }
+
+    // == and <=> on operands of different precisions, and <=> at n = 2:
+    // (k, c) compared lexicographically at the larger precision n of the
+    // two detail::WidenedView forms, where coefficient j of a form at
+    // precision p sits at index j * n/p. Does not allocate for Checked
+    // and never throws.
+    ACN_COLD static std::strong_ordering compare_widened(const AcnDyn& a, const AcnDyn& b) {
+        const detail::WidenedView<Int> x(a.coeff_span(), a.k_);
+        const detail::WidenedView<Int> y(b.coeff_span(), b.k_);
+        if (auto cmp = x.scale_exp() <=> y.scale_exp(); cmp != 0)
+            return cmp;
+        const std::size_t n = std::max(x.precision(), y.precision());
+        const std::size_t stride_x = n / x.precision();
+        const std::size_t stride_y = n / y.precision();
+        const Int zero{};
+        for (std::size_t i = 0; i < n; ++i) {
+            const Int& cx = i % stride_x == 0 ? x[i / stride_x] : zero;
+            const Int& cy = i % stride_y == 0 ? y[i / stride_y] : zero;
+            if (auto cmp = cx <=> cy; cmp != 0)
+                return cmp;
+        }
+        return std::strong_ordering::equal;
+    }
+
+    // The bodies of add/sub, mul_into and fma_into for operands of one
+    // precision. Each is inlined into its dispatcher (the hot path) and into
+    // the widening path.
+
+    ACN_INLINE static void combine_same_precision(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, bool subtract) {
         // See Acn<N,Int>::align_and_combine: zero takes no part in the
         // alignment.
         if (b.is_zero()) {
@@ -598,18 +770,74 @@ private:
         const long long distance_b = detail::scale_exp_distance(target_k, b.k_);
         ACN_STAT_INC(scale_alignment_calls);
         ACN_STAT_ADD(scale_alignment_total_distance, distance_a + distance_b);
-        require_even_gap(n, distance_a, distance_b);
         apply_sqrt2_power(ca, distance_a);
         apply_sqrt2_power(cb, distance_b);
 
-        if (d.n_ != n) {
-            d.release();
-            d.allocate_zeroed(n);
-        }
+        if (d.n_ != n)
+            d.reallocate(n);
         if (subtract)
             ring::sub<Int>(d.coeff_span(), std::span<const Int>(ca), std::span<const Int>(cb));
         else
             ring::add<Int>(d.coeff_span(), std::span<const Int>(ca), std::span<const Int>(cb));
+        d.k_ = target_k;
+        d.canonicalize_self();
+    }
+
+    ACN_INLINE static void mul_same_precision(AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
+        const ScaleExp k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
+        const u32 n = a.n_;
+        if (&d == &a || &d == &b) {
+            // ring::mul clears its output before it reads the inputs, so
+            // an aliased product goes through scratch. a and b are not read
+            // after it.
+            auto product = detail::scratch_span<Int, detail::ScratchTag::MulProduct>(n);
+            ring::mul<Int>(product, a.coeff_span(), b.coeff_span());
+            if (d.n_ != n)
+                d.reallocate(n);
+            for (u32 i = 0; i < n; ++i)
+                d.c_[i] = product[i];
+        } else {
+            if (d.n_ != n)
+                d.reallocate(n);
+            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+        }
+        d.k_ = k;
+        d.canonicalize_self();
+    }
+
+    // See Acn<N,Int>::fma_into: one canonicalize instead of mul_into's-
+    // then-add_into's-two, by combining the convolution and the
+    // scale-alignment before ever calling canonicalize_self. Safe even
+    // when d aliases a or b (only read, via `product`/`dc`, before d's
+    // storage is written).
+    ACN_INLINE static void fma_same_precision(AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
+        // As in Acn<N,Int>::fma_into, a zero term or a zero accumulator
+        // takes no part in the scale alignment.
+        if (a.is_zero() || b.is_zero())
+            return;  // d + 0 == d
+        u32 n = a.n_;
+        ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
+        if (d.is_zero()) {
+            // 0 + a*b == a*b, computed into d as mul_into does. d is zero
+            // and a, b are not, so d aliases neither.
+            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+            d.k_ = product_k;
+            d.canonicalize_self();
+            return;
+        }
+        auto product = detail::scratch_span<Int, detail::ScratchTag::FmaProduct>(n);
+        ring::mul<Int>(product, a.coeff_span(), b.coeff_span());
+
+        auto dc = detail::scratch_span<Int, detail::ScratchTag::FmaAccumulator>(n);
+        for (u32 i = 0; i < n; ++i)
+            dc[i] = d.c_[i];
+        ScaleExp target_k = std::max(d.k_, product_k);
+        const long long distance_d = detail::scale_exp_distance(target_k, d.k_);
+        const long long distance_product = detail::scale_exp_distance(target_k, product_k);
+        apply_sqrt2_power(dc, distance_d);
+        apply_sqrt2_power(product, distance_product);
+
+        ring::add<Int>(d.coeff_span(), std::span<const Int>(dc), std::span<const Int>(product));
         d.k_ = target_k;
         d.canonicalize_self();
     }
@@ -627,9 +855,11 @@ class NumberContext {
     u32 n_;
 
 public:
-    /// std::invalid_argument if n is 0.
+    /// std::invalid_argument unless n is a power of two in
+    /// [1, AcnDyn<Int>::kMaxPrecision].
     explicit NumberContext(u32 n) : n_(n) {
-        ACN_REQUIRE(n > 0, std::invalid_argument, "acn: NumberContext precision n must be positive");
+        ACN_REQUIRE(AcnDyn<Int>::is_valid_precision(n), std::invalid_argument,
+                    "acn: NumberContext precision n must be a power of two in [1, 2^30]");
     }
 
     u32 precision() const { return n_; }

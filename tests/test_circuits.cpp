@@ -13,11 +13,15 @@
 // exact arithmetic correctly rejecting a genuinely different circuit; it
 // just doesn't also stage a numeric near-miss for double to fail.
 
+#include <random>
+#include <vector>
+
 #include <catch2/catch.hpp>
 
 #include "acn/acn.hpp"
 
 using acn::Acn;
+using acn::AcnDyn;
 using acn::CheckedI64;
 using acn::Matrix;
 
@@ -115,4 +119,100 @@ TEST_CASE("a known inequivalence: an uncancelled T gate is correctly rejected by
     auto lhs = (t * t).kron(id);
     auto rhs = id.kron(id);
     REQUIRE_FALSE(lhs == rhs);
+}
+
+namespace {
+
+using Acn8 = Acn<8, CheckedI64>;
+using Mat8 = Matrix<Acn8>;
+using Dyn = AcnDyn<CheckedI64>;
+using DynMat = Matrix<Dyn>;
+
+// m's entries as AcnDyn values at precision n, where each must lie.
+DynMat to_dyn(const Mat8& m, acn::u32 n) {
+    DynMat result(m.rows(), m.cols());
+    for (std::size_t r = 0; r < m.rows(); ++r)
+        for (std::size_t c = 0; c < m.cols(); ++c) {
+            const auto narrowed = Dyn::from_coeffs(8, m.at(r, c).coeffs(), m.at(r, c).scale_exp()).narrow(n);
+            REQUIRE(narrowed.has_value());
+            result.at(r, c) = *narrowed;
+        }
+    return result;
+}
+
+// Whether every entry of d equals the entry of s (as values: precisions may differ).
+bool same_values(const DynMat& d, const Mat8& s) {
+    if (d.rows() != s.rows() || d.cols() != s.cols())
+        return false;
+    for (std::size_t r = 0; r < s.rows(); ++r)
+        for (std::size_t c = 0; c < s.cols(); ++c)
+            if (!(d.at(r, c) == Dyn::from_coeffs(8, s.at(r, c).coeffs(), s.at(r, c).scale_exp())))
+                return false;
+    return true;
+}
+
+}  // namespace
+
+// M10 (#23): AcnDyn did not model AlgebraicComplex (it had zero(n) and
+// one(n), but no T::zero() and T::one()), so Matrix<AcnDyn> did not
+// compile. zero() and one() now default to precision 1, and the operations
+// widen (#9), so each gate can use the smallest precision that holds it.
+TEST_CASE("Matrix<AcnDyn> with gates at mixed precisions computes the same circuits as Matrix<Acn<8>>",
+          "[circuits][dynamic]") {
+    STATIC_REQUIRE(acn::AlgebraicComplex<Dyn>);
+    REQUIRE(Dyn::zero().precision() == 1);
+    REQUIRE(Dyn::one().precision() == 1);
+
+    // Each gate at the smallest precision that holds it: X, CNOT and CZ at
+    // n = 1, S and H at n = 2 (1/sqrt2 is ((1, 0), k = 1) there), T at 4,
+    // and the pi/8 phase gate at 8.
+    struct Gate {
+        Mat8 fixed;
+        DynMat dynamic;
+        int qubits;
+    };
+    const std::vector<Gate> gate_set{
+        {gates::X<8>(), to_dyn(gates::X<8>(), 1), 1},
+        {gates::S<8>(), to_dyn(gates::S<8>(), 2), 1},
+        {gates::H<8>(), to_dyn(gates::H<8>(), 2), 1},
+        {gates::T<8>(), to_dyn(gates::T<8>(), 4), 1},
+        {gates::phase<8, 4>(), to_dyn(gates::phase<8, 4>(), 8), 1},
+        {gates::CNOT<8>(), to_dyn(gates::CNOT<8>(), 1), 2},
+        {gates::CZ<8>(), to_dyn(gates::CZ<8>(), 1), 2},
+    };
+    REQUIRE(gate_set[2].dynamic.at(0, 0).precision() == 2);
+
+    // A gate on qubits q.. of a 3-qubit register: I^(x)q (x) gate (x) I^(x)rest.
+    auto embed = [](const auto& gate, int qubits, int first, const auto& id) {
+        auto full = first == 0 ? gate : id;
+        for (int q = 1; q < 3; ++q) {
+            if (q == first)
+                full = full.kron(gate);
+            else if (q < first || q >= first + qubits)
+                full = full.kron(id);
+        }
+        return full;
+    };
+
+    std::mt19937_64 rng(23);
+    std::uniform_int_distribution<std::size_t> pick_gate(0, gate_set.size() - 1);
+    for (int circuit = 0; circuit < 10; ++circuit) {
+        Mat8 u_fixed = Mat8::identity(8);
+        DynMat u_dynamic = DynMat::identity(8);
+        for (int step = 0; step < 12; ++step) {
+            const Gate& gate = gate_set[pick_gate(rng)];
+            const int first = std::uniform_int_distribution<int>(0, 3 - gate.qubits)(rng);
+            INFO("circuit " << circuit << ", step " << step << ": gate on qubit " << first);
+            u_fixed = embed(gate.fixed, gate.qubits, first, Mat8::identity(2)) * u_fixed;
+            u_dynamic = embed(gate.dynamic, gate.qubits, first, DynMat::identity(2)) * u_dynamic;
+            REQUIRE(same_values(u_dynamic, u_fixed));
+        }
+        REQUIRE(u_dynamic * u_dynamic.adjoint() == DynMat::identity(8));
+
+        DynMat state(8, 1);
+        state.at(0, 0) = Dyn::one();
+        Mat8 fixed_state(8, 1);
+        fixed_state.at(0, 0) = Acn8::one();
+        REQUIRE(same_values(u_dynamic * state, u_fixed * fixed_state));
+    }
 }

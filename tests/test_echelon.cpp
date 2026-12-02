@@ -1,11 +1,15 @@
 #include <array>
 #include <random>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 #include <catch2/catch.hpp>
 
 #include "acn/acn.hpp"
 
 using acn::Acn;
+using acn::AcnDyn;
 using acn::CheckedI64;
 using acn::EchelonBasis;
 using acn::i64;
@@ -156,6 +160,74 @@ TEST_CASE("insert keeps the basis consistent after Checked<i64> overflows (#10 M
     }
     REQUIRE(CheckedI64::overflow_seen());
     CheckedI64::clear_overflow();
+}
+
+// M10 (#23): AcnDyn did not model AlgebraicComplex (no T::zero() and
+// T::one()), so EchelonBasis<AcnDyn> did not compile. Rows whose entries
+// have different precisions are eliminated like the same rows of Acn<4>.
+TEST_CASE("EchelonBasis<AcnDyn> with entries at mixed precisions matches EchelonBasis<Acn<4>>",
+          "[echelon][dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    STATIC_REQUIRE(acn::AlgebraicComplex<Dyn>);
+    std::mt19937_64 rng(2323);
+    std::uniform_int_distribution<i64> coeff(-2, 2);
+    std::uniform_int_distribution<int> scale(-1, 2), pick_precision(0, 3), pick_kind(0, 2);
+    const std::array<acn::u32, 4> precisions{1, 2, 4, 8};
+
+    // A random entry at a random precision n, and the same value in Acn<4>
+    // (generated at min(n, 4), then widened to n).
+    auto random_entry = [&]() {
+        const acn::u32 n = precisions[pick_precision(rng)];
+        const acn::u32 base = n < 4 ? n : 4;
+        std::vector<i64> c(base);
+        for (auto& v : c)
+            v = coeff(rng);
+        const Dyn small = Dyn::from_ints(base, c, static_cast<acn::ScaleExp>(scale(rng)));
+        const Dyn at4 = small.widen(4);
+        return std::pair{Acn4::from_coeffs(at4.coeffs(), at4.scale_exp()), small.widen(n)};
+    };
+
+    CheckedI64::clear_overflow();
+    for (int trial = 0; trial < 30; ++trial) {
+        constexpr std::size_t width = 4;
+        EchelonBasis<Acn4> fixed(width);
+        EchelonBasis<Dyn> dynamic(width);
+        std::vector<std::vector<Acn4>> fixed_rows;
+        std::vector<std::vector<Dyn>> dynamic_rows;
+        for (int r = 0; r < 6; ++r) {
+            std::vector<Acn4> fixed_row(width);
+            std::vector<Dyn> dynamic_row(width);
+            const bool combination = pick_kind(rng) != 0 && fixed_rows.size() >= 2;
+            if (combination) {  // x * row_a + y * row_b of earlier rows
+                const auto [x, xd] = random_entry();
+                const auto [y, yd] = random_entry();
+                const std::size_t a = rng() % fixed_rows.size(), b = rng() % fixed_rows.size();
+                for (std::size_t j = 0; j < width; ++j) {
+                    fixed_row[j] = x * fixed_rows[a][j] + y * fixed_rows[b][j];
+                    dynamic_row[j] = xd * dynamic_rows[a][j] + yd * dynamic_rows[b][j];
+                }
+            } else {  // a random row
+                for (std::size_t j = 0; j < width; ++j)
+                    std::tie(fixed_row[j], dynamic_row[j]) = random_entry();
+            }
+            for (std::size_t j = 0; j < width; ++j)
+                REQUIRE(dynamic_row[j] == Dyn::from_coeffs(4, fixed_row[j].coeffs(), fixed_row[j].scale_exp()));
+            fixed_rows.push_back(fixed_row);
+            dynamic_rows.push_back(dynamic_row);
+            INFO("trial " << trial << ", row " << r);
+            const auto fixed_index = fixed.insert(fixed_row);
+            REQUIRE(dynamic.insert(dynamic_row) == fixed_index);
+            if (combination)  // in the span of the rows inserted before it
+                REQUIRE_FALSE(fixed_index.has_value());
+        }
+        REQUIRE(dynamic.rank() == fixed.rank());
+        for (std::size_t i = 0; i < fixed.rank(); ++i)
+            for (std::size_t j = 0; j < width; ++j) {
+                const Acn4& entry = fixed.basis_row(i)[j];
+                REQUIRE(dynamic.basis_row(i)[j] == Dyn::from_coeffs(4, entry.coeffs(), entry.scale_exp()));
+            }
+    }
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
 
 #if defined(ACN_WITH_GMP)
