@@ -39,8 +39,8 @@ class Acn {
     std::array<Int, N> c_{};
     ScaleExp k_ = 0;
 
-    std::span<Int> coeff_span() { return std::span<Int>(c_); }
-    std::span<const Int> coeff_span() const { return std::span<const Int>(c_); }
+    constexpr std::span<Int> coeff_span() { return std::span<Int>(c_); }
+    constexpr std::span<const Int> coeff_span() const { return std::span<const Int>(c_); }
 
     void canonicalize_self() {
         std::array<Int, 2 * N> scratch{};
@@ -51,13 +51,13 @@ public:
     static constexpr std::size_t precision = N;
     using int_type = Int;
 
-    Acn() = default;
+    constexpr Acn() = default;
 
     /// Additive identity.
-    static Acn zero() { return Acn(); }
+    static constexpr Acn zero() { return Acn(); }
 
     /// Multiplicative identity.
-    static Acn one() {
+    static constexpr Acn one() {
         Acn result;
         result.c_[0] = Int(1);
         return result;
