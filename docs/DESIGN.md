@@ -560,9 +560,10 @@ and how the implementation (`approx.hpp`) avoids them:
   coefficients beyond the `double` range are pre-scaled by a power of two.
 
 The roots `w^j` come from a per-precision table, built once per process and shared by
-all threads: `1` and `i` (and their reflections) are exact, and every other root is
-reduced exactly to the first octant before libm's `cos`/`sin` are called, so
-`to_complex(i)` is exactly `(0, 1)`. `to_complex`, `to_interval` and `operator<<`
+all threads, for `n <= 2^16` (48 bytes per root, kept until exit); above that, the root
+of each nonzero coefficient is computed when it is needed. `1` and `i` (and their
+reflections) are exact, and every other root is reduced exactly to the first octant
+before libm's `cos`/`sin` are called, so `to_complex(i)` is exactly `(0, 1)`. `to_complex`, `to_interval` and `operator<<`
 raise `std::invalid_argument` for an `AcnDyn` whose precision is not a power of two
 (which `AcnDyn`'s own validation already rules out).
 

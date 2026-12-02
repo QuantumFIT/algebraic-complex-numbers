@@ -2,9 +2,12 @@
 // executable: the replacement operator new and delete below apply to the
 // whole program.
 
+#include <cmath>
+#include <complex>
 #include <cstddef>
 #include <cstdlib>
 #include <new>
+#include <numbers>
 #include <optional>
 #include <vector>
 
@@ -226,4 +229,32 @@ TEST_CASE("Acn<N, CheckedI64> arithmetic allocates nothing", "[static][alloc]") 
     REQUIRE_FALSE(predicates);
     REQUIRE_FALSE(acc.is_zero());
     REQUIRE_FALSE(narrowed.has_value());
+}
+
+// Review of #7: the root table of a precision is kept for the lifetime of
+// the process, 48 bytes per root, so one to_complex() at n = 2^24 kept
+// 768 MiB allocated. Above detail::kMaxRootTable the roots of the nonzero
+// coefficients are computed instead, and nothing is allocated.
+TEST_CASE("to_complex and to_interval cache no roots above kMaxRootTable", "[dynamic][alloc][interval]") {
+    static_assert(acn::detail::kMaxRootTable < (u32{1} << 18));
+    for (const u32 n : {u32{1} << 18, u32{1} << 20}) {
+        INFO(n);
+        volatile i64 opaque = 3;
+        std::vector<i64> c(n);
+        c[0] = opaque;
+        c[n / 4] = -1;           // omega^(n/4) = e^(i*pi/4)
+        c[n / 2 + 1] = opaque;   // a root computed from the first octant
+        const Dyn x = Dyn::from_ints(n, c, 2);
+        const std::size_t before = allocation_count;
+        const std::complex<double> z = x.to_complex();
+        const acn::ComplexInterval iv = acn::to_interval(x);
+        REQUIRE(allocation_count == before);
+        REQUIRE(iv.contains(z));
+        // pi*(n/2 + 1)/n = pi/2 + pi/n.
+        const double angle = std::numbers::pi / n;
+        const std::complex<double> expected =
+            (3.0 - std::complex<double>(std::numbers::sqrt2 / 2, std::numbers::sqrt2 / 2) +
+             3.0 * std::complex<double>(-std::sin(angle), std::cos(angle))) / 2.0;
+        REQUIRE(std::abs(z - expected) < 1e-15);
+    }
 }
