@@ -55,8 +55,9 @@ class Acn {
     void canonicalize_self() { acn::canonicalize<Int>(coeff_span(), k_); }
 
     // out = a * b (ring::mul's contract). For a Checked backend and N >= 8
-    // the fixed-N kernel, which accumulates in locals: about 2x fewer
-    // instructions at -O2 and -O3 (#53). At N = 4, GCC's -O3 code for
+    // the fixed-N kernel, which accumulates in locals (#53): with GCC 15
+    // about a third fewer instructions at N = 8 and half at N = 16, less
+    // with GCC 13 and Clang (DESIGN.md §3.1). At N = 4, GCC's -O3 code for
     // ring::mul is faster than the fixed kernel (which only wins at -O2),
     // so N = 4 keeps ring::mul. Both compute the same terms in the same
     // order: equal results and overflow flag.

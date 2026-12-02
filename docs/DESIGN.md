@@ -153,8 +153,10 @@ verification workloads:
   `N/2` are constants. This is the difference between a handful of nanoseconds and a
   function call with loop overhead and bignum bookkeeping. For a `Checked` backend and
   `N >= 8` the product uses a fixed-`N` kernel that keeps the accumulators in
-  registers (`ring::mul_fixed`, about half the instructions at `-O2` and `-O3`); at
-  `N = 4` GCC's `-O3` code for the generic loop is faster, so `N = 4` keeps it.
+  registers (`ring::mul_fixed`): with GCC 15 at `-O3` about a third fewer instructions
+  at `N = 8` and half at `N = 16`, less with GCC 13 (`N = 8`: 0.8x) and Clang 20
+  (`N = 8`: 0.9x, `N = 16`: 0.7x). At `N = 4`
+  GCC's `-O3` code for the generic loop is faster, so `N = 4` keeps it.
 - **Static checks.** `static_assert(std::has_single_bit(N))`; conversions
   `Acn<N> -> Acn<M>` only compile when `N` divides `M`.
 - **Constexpr constants.** `zero()`, `one()`, `imag()`, `sqrt2()` and `inv_sqrt2()` are
