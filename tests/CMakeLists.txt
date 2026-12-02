@@ -153,6 +153,7 @@ target_compile_definitions(test_config_acn_debug_1 PRIVATE NDEBUG ACN_DEBUG=1 AC
 if(ACN_WITH_GMP)
     acn_add_test(test_bigint)
     acn_add_test(test_overflow)
+    acn_add_test(test_boundary)
 
     # tests/reference: PLAN.md §9.5's independent oracle. BigInt-based
     # throughout, so it only exists when GMP is available, same as the
