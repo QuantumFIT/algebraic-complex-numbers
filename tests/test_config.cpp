@@ -60,6 +60,8 @@ TEST_CASE("ACN_ASSERT evaluates its condition iff ACN_DEBUG is set", "[config]")
 #else
     STATIC_REQUIRE(ACN_DEBUG == 1);
 #endif
+#else
+    STATIC_REQUIRE(ACN_DEBUG == ACN_TEST_EXPECTED_DEBUG);
 #endif
     evaluations = 0;
     ACN_ASSERT(count_evaluation(true));
