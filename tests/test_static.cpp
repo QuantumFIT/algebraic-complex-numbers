@@ -38,6 +38,21 @@ TEST_CASE("constants", "[static]") {
     REQUIRE(Acn4::omega(4) == -Acn4::one());  // omega^n == -1
 }
 
+// M12 (#25): is_one had no direct test.
+TEST_CASE("is_one is true exactly for one", "[static]") {
+    REQUIRE(Acn4::one().is_one());
+    REQUIRE((Acn4::inv_sqrt2() * Acn4::sqrt2()).is_one());
+    REQUIRE((Acn4::omega(3) * Acn4::omega(5)).is_one());
+    REQUIRE_FALSE(Acn4::zero().is_one());
+    REQUIRE_FALSE((-Acn4::one()).is_one());
+    REQUIRE_FALSE(Acn4::imag().is_one());
+    REQUIRE_FALSE((Acn4::one() + Acn4::one()).is_one());          // (1, k = -2)
+    REQUIRE_FALSE(Acn4::from_ints({1, 0, 0, 0}, 2).is_one());     // 1/2
+    REQUIRE_FALSE(Acn4::from_ints({1, 0, 0, 2}, 0).is_one());
+    REQUIRE(acn::AcnDyn<CheckedI64>::one(16).is_one());
+    REQUIRE_FALSE(acn::AcnDyn<CheckedI64>::sqrt2(16).is_one());
+}
+
 TEST_CASE("addition and multiplication with rescaling, sqrt(2) = omega - omega^3", "[static]") {
     // 1/sqrt(2) + 1/sqrt(2) == sqrt(2)
     auto half = Acn4::inv_sqrt2();
@@ -136,17 +151,33 @@ TEST_CASE("every operation returns a canonical value", "[static]") {
     }
 }
 
-TEST_CASE("equality matches byte-representation and hash agreement", "[static]") {
+// M12 (#25): this test was named "byte-representation" but compared no
+// representation, and its 300 trials computed the same value. Now: values
+// derived in different ways are == iff their (c, k) are equal, and equal
+// values hash equally.
+TEST_CASE("equality matches the representation, and equal values hash equally", "[static]") {
     std::mt19937_64 rng(31);
-    std::unordered_set<Acn4, std::hash<Acn4>> seen_hashes_via_std_hash;
+    auto same_representation = [](const Acn4& x, const Acn4& y) {
+        if (x.scale_exp() != y.scale_exp())
+            return false;
+        for (std::size_t j = 0; j < 4; ++j)
+            if (x.coeffs()[j].value() != y.coeffs()[j].value())
+                return false;
+        return true;
+    };
+    std::unordered_set<Acn4, std::hash<Acn4>> seen;
     for (int trial = 0; trial < 300; ++trial) {
-        auto h = Acn4::inv_sqrt2();
-        auto derived = (h * h) * Acn4::sqrt2();  // == 1/sqrt2, but derived differently
-        REQUIRE(derived == h);
-        REQUIRE(acn::hash_value(derived) == acn::hash_value(h));
-        seen_hashes_via_std_hash.insert(derived);
+        const Acn4 x = random_acn(rng, 3), y = random_acn(rng, 3);
+        const Acn4 h = Acn4::inv_sqrt2();
+        const Acn4 derived = ((x * h) * Acn4::sqrt2() + y) - y;  // == x, derived differently
+        REQUIRE(derived == x);
+        REQUIRE(same_representation(derived, x));
+        REQUIRE(acn::hash_value(derived) == acn::hash_value(x));
+        REQUIRE((x == y) == same_representation(x, y));
+        seen.insert(derived);
+        seen.insert(x);
     }
-    REQUIRE(seen_hashes_via_std_hash.size() == 1);
+    REQUIRE(seen.size() <= 300);
 }
 
 // L7 (#33): hash_value started with mix64(mix64(k) ^ mix64(c_0)), which is
@@ -374,13 +405,9 @@ TEST_CASE("N = 2 runs the Clifford circuit H S H |0>", "[static][matrix]") {
     REQUIRE(h * h == M2::identity(2));
 }
 
-TEST_CASE("no allocation during Acn<4, CheckedI64> arithmetic", "[static]") {
-    // Trivial-copyability plus the absence of any pointer/owning member in
-    // Acn is the structural guarantee; this test just exercises a chain of
-    // operations under ASan/UBSan (run via CI) as a smoke check.
-    std::mt19937_64 rng(51);
-    Acn4 acc = Acn4::zero();
-    for (int i = 0; i < 1000; ++i)
-        acc = acc + random_acn(rng, 3) * random_acn(rng, 3);
-    SUCCEED();
+TEST_CASE("Acn<4, CheckedI64> owns no storage", "[static]") {
+    // The structural guarantee: trivially copyable, so no owning member.
+    // test_alloc counts the allocations of a chain of operations.
+    STATIC_REQUIRE(std::is_trivially_copyable_v<Acn4>);
+    STATIC_REQUIRE(sizeof(Acn4) == 4 * sizeof(i64) + sizeof(ScaleExp) + (sizeof(ScaleExp) == 4 ? 4 : 0));
 }

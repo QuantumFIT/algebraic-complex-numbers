@@ -1,8 +1,11 @@
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <limits>
 #include <numbers>
 #include <random>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -130,6 +133,85 @@ TEST_CASE("to_interval excludes zero for random nonzero values (soundness for pr
             ++checked;
     }
     REQUIRE(checked == 500);
+}
+
+namespace {
+
+// The long-double value of (c, k) at precision n.
+template <class Int>
+std::complex<long double> oracle_value(std::span<const Int> c, acn::ScaleExp k) {
+    const std::size_t n = c.size();
+    std::complex<long double> sum(0.0L, 0.0L);
+    for (std::size_t j = 0; j < n; ++j) {
+        const long double angle =
+            std::numbers::pi_v<long double> * static_cast<long double>(j) / static_cast<long double>(n);
+        sum += static_cast<long double>(c[j].value()) * std::complex<long double>(std::cos(angle), std::sin(angle));
+    }
+    return sum * std::pow(1.0L / std::numbers::sqrt2_v<long double>, static_cast<long double>(k));
+}
+
+// x, x + conj(x) (real) or x - conj(x) (purely imaginary), with
+// coefficients up to 2^40 and k in [-60, 60]: to_interval encloses the
+// long-double value up to the oracle's own error (cos(pi/2) is not 0 in
+// long double), at most sum|c_j| / sqrt2^k * 2^-58 here, which is 1/17 of
+// a double rounding of cos(pi/2) (C2's error); and the zero component of
+// a real or imaginary value is enclosed exactly.
+template <class Value, class Make>
+void check_complex_values(std::mt19937_64& rng, std::size_t n, Make make) {
+    std::uniform_int_distribution<i64> dist(-(i64(1) << 40), i64(1) << 40);
+    std::uniform_int_distribution<int> k_dist(-60, 60);
+    for (int trial = 0; trial < 200; ++trial) {
+        std::vector<i64> c(n);
+        for (auto& v : c)
+            v = (rng() % 4 == 0) ? 0 : dist(rng);
+        const Value x = make(c, static_cast<acn::ScaleExp>(k_dist(rng)));
+        const int shape = trial % 3;
+        const Value value = shape == 0 ? x : shape == 1 ? x + x.conj() : x - x.conj();
+        INFO("value " << value);
+        const auto iv = to_interval(value);
+        const auto expected = oracle_value(value.coeffs(), value.scale_exp());
+        long double magnitude = 0.0L;
+        for (const auto& coeff : value.coeffs())
+            magnitude += std::fabs(static_cast<long double>(coeff.value()));
+        const long double tolerance = std::ldexp(
+            magnitude * std::pow(1.0L / std::numbers::sqrt2_v<long double>, static_cast<long double>(value.scale_exp())),
+            -58);
+        REQUIRE(static_cast<long double>(iv.re.lo) - tolerance <= expected.real());
+        REQUIRE(expected.real() <= static_cast<long double>(iv.re.hi) + tolerance);
+        REQUIRE(static_cast<long double>(iv.im.lo) - tolerance <= expected.imag());
+        REQUIRE(expected.imag() <= static_cast<long double>(iv.im.hi) + tolerance);
+        if (shape == 1)
+            REQUIRE(iv.im.contains_zero());
+        if (shape == 2)
+            REQUIRE(iv.re.contains_zero());
+        if (!value.is_zero())
+            REQUIRE((!iv.re.contains_zero() || !iv.im.contains_zero()));
+    }
+}
+
+}  // namespace
+
+// M12 (#25): the oracle tests above use k = 0 and |c_j| <= 30 only, and
+// never a purely imaginary value, which is where C2 (#7) showed (an
+// unsound Re of i-multiples).
+TEST_CASE("to_interval encloses complex, real and purely imaginary values at k != 0", "[interval]") {
+    std::mt19937_64 rng(25);
+    auto make_static = [](auto tag) {
+        using A = decltype(tag);
+        return [](const std::vector<i64>& c, acn::ScaleExp k) {
+            std::array<i64, A::precision()> coeffs{};
+            std::copy(c.begin(), c.end(), coeffs.begin());
+            return A::from_ints(coeffs, k);
+        };
+    };
+    check_complex_values<Acn4>(rng, 4, make_static(Acn4{}));
+    check_complex_values<Acn8>(rng, 8, make_static(Acn8{}));
+    check_complex_values<Acn16>(rng, 16, make_static(Acn16{}));
+    check_complex_values<Acn<32, CheckedI64>>(rng, 32, make_static(Acn<32, CheckedI64>{}));
+    for (acn::u32 n : {64u, 256u})
+        check_complex_values<AcnDyn<CheckedI64>>(rng, n, [n](const std::vector<i64>& c, acn::ScaleExp k) {
+            return AcnDyn<CheckedI64>::from_ints(n, c, k);
+        });
 }
 
 TEST_CASE("to_interval agrees between Acn<N> and AcnDyn", "[interval][dynamic]") {
