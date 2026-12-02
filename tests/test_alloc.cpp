@@ -194,3 +194,36 @@ TEST_CASE("AcnDyn narrow, widen, is_integer and is_real allocate nothing for an 
     REQUIRE_FALSE(integer);
     REQUIRE_FALSE(real);
 }
+
+// M12 (#25): test_static's "no allocation" test ran a chain of Acn<4>
+// operations and ended in SUCCEED(), so it could not fail. Here the
+// allocations are counted. The inputs are opaque, so the chain runs at run
+// time in Release too. divide_exact is not included: its norm uses
+// std::vector scratch (it is O(N^3) and not meant for inner loops).
+TEST_CASE("Acn<N, CheckedI64> arithmetic allocates nothing", "[static][alloc]") {
+    using A4 = acn::Acn<4, acn::CheckedI64>;
+    using A8 = acn::Acn<8, acn::CheckedI64>;
+    volatile i64 opaque = 3;
+    const A4 a = A4::from_ints({opaque, 1, -2, 0}, 1), b = A4::from_ints({1, opaque, 0, -1}, -2);
+    const A8 c = A8::from_ints({opaque, 0, 1, 0, 0, -1, 0, 2}, 3);
+
+    const std::size_t before = allocation_count;
+    A4 acc = A4::zero();
+    for (int i = 0; i < 100; ++i) {
+        acc = acc + a * b - b.scale(1);
+        fma_into(acc, a, b.mul_omega(i));
+        acc = acc.conj().norm2() == acc ? acc : -acc;
+    }
+    A8 acc8 = c.widen<8>() * c + A8::inv_sqrt2();
+    fma_into(acc8, c, c);
+    const A4 quotient = acn::divide_by_unit(a * b, A4::inv_sqrt2().mul_omega(3));
+    const auto narrowed = acc8.narrow<4>();
+    const bool predicates = a.is_real() || a.is_integer() || a.is_unit() || a.is_monomial_unit();
+    const std::size_t allocations = allocation_count - before;
+
+    REQUIRE(allocations == 0);
+    REQUIRE(quotient == a * b * A4::sqrt2().mul_omega(-3));
+    REQUIRE_FALSE(predicates);
+    REQUIRE_FALSE(acc.is_zero());
+    REQUIRE_FALSE(narrowed.has_value());
+}
