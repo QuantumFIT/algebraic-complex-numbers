@@ -92,6 +92,28 @@ struct NormDivisor {
     }
 };
 
+// NormDivisor(u), out of line. Inlined into divide_by_unit for Acn<1>
+// and Acn<2>, field_norm draws false -Warray-bounds reports from GCC 15 at
+// -O3 on its subscripts for n > 2, in code that cannot run there, which
+// fails a -Werror build. Opaque to the optimizer, this does not know n.
+template <class Int>
+ACN_OPAQUE NormDivisor<Int> norm_divisor_out_of_line(std::span<const Int> u) {
+    return NormDivisor<Int>(u);
+}
+
+// NormDivisor(u) for divide_by_unit: out of line for Acn<N> with N < 4
+// (see above), where it is rare (the units at N = 2 other than
+// +-omega^j * sqrt(2)^m, such as 1 + i), and inlined otherwise (out of
+// line, dividing an Acn<4> by 1 + sqrt(2) ran 1.7x the instructions).
+template <class AcnT, class Int>
+NormDivisor<Int> unit_norm_divisor(std::span<const Int> u) {
+    if constexpr (!RuntimePrecision<AcnT>) {
+        if constexpr (AcnT::precision() < 4)
+            return norm_divisor_out_of_line<Int>(u);
+    }
+    return NormDivisor<Int>(u);
+}
+
 }  // namespace detail
 
 /// a / u for a unit u (see is_unit()); std::invalid_argument if u is not
@@ -139,7 +161,7 @@ AcnT divide_by_unit(const AcnT& a, const AcnT& u) {
     // Zero is not a unit, and neither is c * omega^j with c != +-1: c is
     // odd in canonical form, and N(u) == +-c^n.
     if (nonzero > 1) {
-        const detail::NormDivisor<Int> divisor(uc);
+        const detail::NormDivisor<Int> divisor = detail::unit_norm_divisor<AcnT, Int>(uc);
         // +-1 divides every coefficient. 0 / u is 0 at k = 0, whatever u's k.
         if (divisor.is_unit())
             return a.is_zero() ? a : *divisor.divide(a, u.scale_exp());
