@@ -193,19 +193,25 @@ public:
     // (state vector, generally non-square as a 2^q x 1 matrix) case,
     // which is exactly where a width/height swap would corrupt the shape
     // rather than just silently transposing a square result.
+    //
+    // A square operator permutes its rows and its columns by the same
+    // index map, computed once (O(rows * q)) rather than once per cell
+    // (O(rows * cols * q)). A state vector needs each index once.
     Matrix apply_qubit_permutation(std::span<const std::size_t> perm) const {
         check_qubit_permutation(perm);
         Matrix result(rows_, cols_);
+        if (cols_ == 1) {
+            for (std::size_t a = 0; a < rows_; ++a)
+                result.at(permute_bits(a, perm), 0) = at(a, 0);
+            return result;
+        }
+        std::vector<std::size_t> index_map(rows_);
+        for (std::size_t a = 0; a < rows_; ++a)
+            index_map[a] = permute_bits(a, perm);
         for (std::size_t a = 0; a < rows_; ++a) {
-            std::size_t pa = permute_bits(a, perm);
-            if (cols_ == 1) {
-                result.at(pa, 0) = at(a, 0);
-            } else {
-                for (std::size_t b = 0; b < cols_; ++b) {
-                    std::size_t pb = permute_bits(b, perm);
-                    result.at(pa, pb) = at(a, b);
-                }
-            }
+            const std::size_t pa = index_map[a];
+            for (std::size_t b = 0; b < cols_; ++b)
+                result.at(pa, index_map[b]) = at(a, b);
         }
         return result;
     }
