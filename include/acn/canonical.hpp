@@ -102,12 +102,13 @@ template <class Int>
 
 }  // namespace detail
 
-/// Reduces (c, k) to the unique canonical form in place. scratch must
-/// have size 2*c.size() and must not alias c. If the canonical k would
-/// leave ScaleExp, raises std::overflow_error and leaves (c, k) unchanged.
-// canonicalize(c, k): in place. `scratch` must have size 2 * c.size() and
-// must not alias c. It is no longer used (the sqrt(2) step works in place)
-// but stays in the signature, so callers are unchanged. Never flags a
+/// Reduces (c, k) to the unique canonical form in place. scratch is not
+/// used: it may be empty, or else must have size 2*c.size() and must not
+/// alias c. If the canonical k would leave ScaleExp, raises
+/// std::overflow_error and leaves (c, k) unchanged.
+// canonicalize(c, k): in place. `scratch` is no longer used (the sqrt(2)
+// step works in place) but stays in the signature, so callers are
+// unchanged; the library's own pass an empty span. Never flags a
 // Checked overflow: the even reduction only shifts right, and the sqrt(2)
 // step is a parity test and divide_by_sqrt2. The even reduction
 // range-checks its new k before it changes c. If the sqrt(2) step's k is
@@ -116,8 +117,8 @@ template <class Int>
 template <class Int>
 void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
     const std::size_t n = c.size();
-    ACN_ASSERT(scratch.size() == 2 * n);
-    ACN_ASSERT(scratch.data() != c.data());
+    ACN_ASSERT(scratch.empty() || scratch.size() == 2 * n);
+    ACN_ASSERT(scratch.empty() || scratch.data() != c.data());
     (void)scratch;
     ACN_STAT_INC(canonicalize_calls);
 

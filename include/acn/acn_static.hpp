@@ -52,10 +52,7 @@ class Acn {
     constexpr std::span<Int> coeff_span() { return std::span<Int>(c_); }
     constexpr std::span<const Int> coeff_span() const { return std::span<const Int>(c_); }
 
-    void canonicalize_self() {
-        std::array<Int, 2 * N> scratch{};
-        acn::canonicalize<Int>(coeff_span(), k_, std::span<Int>(scratch));
-    }
+    void canonicalize_self() { acn::canonicalize<Int>(coeff_span(), k_, {}); }
 
 public:
     using int_type = Int;
