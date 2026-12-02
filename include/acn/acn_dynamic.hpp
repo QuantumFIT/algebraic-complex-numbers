@@ -6,12 +6,13 @@
 // larger n falls back to a heap array owned by the value.
 //
 // Values of different precisions mix (DESIGN.md §6): a binary operation
-// (+, -, *, the _into forms, ==, <=>, divide_exact, divide_by_unit)
-// widens the narrower operand to the larger precision, and the result has
-// that precision (for fma_into, d's precision counts as well). R_n embeds
-// into R_m for n | m (widen()), so this is exact. It is a performance cliff
-// (a widened copy, allocated for n > kInlineN), so it runs out of line and
-// each widened operand counts in stats::Counters::widen_calls.
+// (+, -, *, the _into forms, divide_exact, divide_by_unit) widens the
+// narrower operand to the larger precision, and the result has that
+// precision (for fma_into, d's precision counts as well). R_n embeds into
+// R_m for n | m (widen()), so this is exact. It is a performance cliff (a
+// widened copy, allocated for n > kInlineN), so it runs out of line and
+// each widened operand counts in stats::Counters::widen_calls. == and <=>
+// compare values across precisions without widening (see compare_widened).
 //
 // For n < 4, R_n has no sqrt(2): a sum of two nonzero values whose k differ
 // by an odd amount, such as 1 + 1/sqrt(2), is computed at n = 4, the
