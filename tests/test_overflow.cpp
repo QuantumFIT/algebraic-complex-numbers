@@ -44,6 +44,31 @@ TEST_CASE("repeated squaring overflows i64 at a known step, flagged and not sile
     CheckedI64::clear_overflow();
 }
 
+// L14 (#41): promote() was documented as the way to widen a value "after
+// overflow", but a value computed after the flag fired holds wrapped
+// coefficients. The documented recipe is to promote the inputs and run the
+// computation again with BigInt.
+TEST_CASE("after an overflow, promote the inputs and recompute, not the result", "[overflow][convert]") {
+    volatile i64 three = 3;  // opaque, so the squarings run at run time
+    const Acn4Checked input = Acn4Checked::from_ints({three, three, three, three}, 0);
+    auto sixth_power_of_two = [](auto x) {
+        for (int i = 0; i < 6; ++i)
+            x = x * x;  // x^64: overflows i64
+        return x;
+    };
+
+    CheckedI64::clear_overflow();
+    const Acn4Checked wrapped = sixth_power_of_two(input);
+    REQUIRE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
+
+    const Acn4Big exact = sixth_power_of_two(promote<4>(input));  // the recipe
+    REQUIRE(exact == sixth_power_of_two(Acn4Big::from_ints({3, 3, 3, 3}, 0)));
+    REQUIRE_FALSE(promote<4>(wrapped) == exact);  // what the old comment suggested
+    REQUIRE_FALSE(acn::try_narrow<4>(exact).has_value());
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
 // C1 (#6): fma_into aligns the raw, uncanonicalized product, so a product
 // coefficient of exactly -2^63 reaches Checked<i64>::shift_left. Its overflow
 // check used to be compiled away at -O1 and above (Release returned a wrong

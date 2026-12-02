@@ -238,6 +238,44 @@ int main() {
 }
 ```
 
+### Overflow: retrying with `BigInt`
+
+`CheckedI64` arithmetic never wraps silently: an operation whose exact
+result does not fit 64 bits sets a sticky, thread-local flag
+(`CheckedI64::overflow_seen()`), and every value computed from then on is
+meaningless. Poll the flag at a checkpoint; if it is set, run the
+computation again from its *inputs* with `BigInt` coefficients.
+`acn::promote` (in `acn/convert.hpp`) converts a `CheckedI64` value to
+`BigInt`, but only a value computed while the flag was clear: promoting a
+result computed after an overflow gives a wrong `BigInt` value.
+
+```cpp
+#include "acn/acn.hpp"  // with ACN_WITH_GMP
+
+using A = acn::Acn<4, acn::CheckedI64>;
+using B = acn::Acn<4, acn::BigInt>;
+
+template <class T>
+T power_of_two_power(T x, int squarings) {
+    for (int i = 0; i < squarings; ++i)
+        x = x * x;
+    return x;
+}
+
+B exact_power(const A& input, int squarings) {
+    acn::CheckedI64::clear_overflow();
+    A fast = power_of_two_power(input, squarings);
+    if (!acn::CheckedI64::overflow_seen())
+        return acn::promote<4>(fast);                            // exact
+    acn::CheckedI64::clear_overflow();
+    return power_of_two_power(acn::promote<4>(input), squarings);  // retry from the input
+}
+```
+
+The flag is per thread and per word type (`CheckedI64` and `CheckedI128`
+have separate flags), so a parallel driver polls it in every worker.
+`acn::try_narrow` converts back from `BigInt` when the coefficients fit.
+
 More worked examples — `H^{(x)q}` state preparation, a hand-derived 2-qubit
 QFT circuit, `CNOT == (I⊗H) CZ (I⊗H)`, echelon-basis rank tracking — live in
 `tests/test_circuits.cpp`, `tests/test_echelon.cpp`, and `tests/test_gates.cpp`.
