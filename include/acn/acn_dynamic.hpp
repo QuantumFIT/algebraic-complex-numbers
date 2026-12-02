@@ -37,6 +37,7 @@
 #include <compare>
 #include <complex>
 #include <cstddef>
+#include <cstring>
 #include <new>
 #include <numbers>
 #include <optional>
@@ -163,23 +164,30 @@ private:
     // Moves other's value into *this, which holds no storage, and leaves
     // other as zero() (zero at precision 1, k = 0): a canonical value like
     // any other, whichever storage it had. Heap coefficients are handed
-    // over; inline ones are moved one by one, since the buffer is part of
-    // the object.
+    // over; inline ones are moved, since the buffer is part of the object.
     void take(AcnDyn& other) noexcept {
-        if (other.is_inline()) {
-            c_ = inline_ptr();
-            for (u32 i = 0; i < other.n_; ++i)
-                ::new (static_cast<void*>(&c_[i])) Int(std::move(other.c_[i]));
-            n_ = other.n_;
-            other.release();
-        } else {
-            c_ = other.c_;
-            n_ = other.n_;
-            other.c_ = nullptr;
-        }
         k_ = other.k_;
-        other.allocate_zeroed(1);
+        n_ = other.n_;
         other.k_ = 0;
+        if (!other.is_inline()) {
+            c_ = other.c_;
+            other.c_ = nullptr;
+            other.allocate_zeroed(1);
+            return;
+        }
+        c_ = inline_ptr();
+        if constexpr (std::is_trivially_copyable_v<Int>) {
+            // One fixed-size copy of the whole buffer (Checked): no loop
+            // over n, and other's coefficient 0 stays a live object.
+            std::memcpy(inline_storage_, other.inline_storage_, sizeof(inline_storage_));
+            other.c_[0] = Int();
+            other.n_ = 1;
+        } else {
+            for (u32 i = 0; i < n_; ++i)
+                ::new (static_cast<void*>(&c_[i])) Int(std::move(other.c_[i]));
+            other.release();
+            other.allocate_zeroed(1);
+        }
     }
 
     std::span<Int> coeff_span() { return std::span<Int>(c_, n_); }
@@ -508,9 +516,21 @@ public:
         return result;
     }
 
-    AcnDyn& operator+=(const AcnDyn& other) { return *this = *this + other; }
-    AcnDyn& operator-=(const AcnDyn& other) { return *this = *this - other; }
-    AcnDyn& operator*=(const AcnDyn& other) { return *this = *this * other; }
+    // In place, through the _into forms (which allow d to alias an
+    // operand), so x += y at n > kInlineN does not allocate a temporary.
+    // Like them, they give the basic guarantee (DESIGN.md §3.5).
+    AcnDyn& operator+=(const AcnDyn& other) {
+        add_into(*this, *this, other);
+        return *this;
+    }
+    AcnDyn& operator-=(const AcnDyn& other) {
+        sub_into(*this, *this, other);
+        return *this;
+    }
+    AcnDyn& operator*=(const AcnDyn& other) {
+        mul_into(*this, *this, other);
+        return *this;
+    }
 
     /// this * conj(this); fixed by conjugation (real-valued).
     AcnDyn norm2() const {

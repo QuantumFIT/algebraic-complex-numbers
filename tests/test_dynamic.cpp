@@ -788,3 +788,198 @@ TEST_CASE("AcnDyn scratch buffers reach a stable capacity (amortized zero alloca
     REQUIRE(scratch_capacity<CheckedI64, ScratchTag::FmaProduct>() == cap_fp);
     REQUIRE(scratch_capacity<CheckedI64, ScratchTag::FmaAccumulator>() == cap_fa);
 }
+
+namespace {
+
+// The raw state of a value: equal iff the coefficients and k are
+// bit-identical (== would treat equal values at different precisions as
+// equal, and a value computed after an overflow is meaningless anyway).
+template <class Int>
+void require_same_state(const AcnDyn<Int>& x, const AcnDyn<Int>& y) {
+    REQUIRE(x.precision() == y.precision());
+    REQUIRE(x.scale_exp() == y.scale_exp());
+    for (std::size_t j = 0; j < x.coeffs().size(); ++j)
+        REQUIRE(x.coeffs()[j] == y.coeffs()[j]);
+}
+
+// x op= y against the binary operator x op y it replaced (#47): the same
+// coefficients, k, precision and overflow flag, also when x aliases y.
+// Returns how many of the six operations flagged overflow.
+template <class Int>
+int require_compound_matches_binary(const AcnDyn<Int>& x, const AcnDyn<Int>& y) {
+    using Dyn = AcnDyn<Int>;
+    int flagged = 0;
+    for (int op = 0; op < 3; ++op) {
+        CAPTURE(op);
+        for (bool aliased : {false, true}) {
+            CAPTURE(aliased);
+            const Dyn& rhs = aliased ? x : y;
+            Int::clear_overflow();
+            const Dyn expected = op == 0 ? x + rhs : op == 1 ? x - rhs : x * rhs;
+            const bool expected_flag = Int::overflow_seen();
+            Int::clear_overflow();
+            Dyn actual = x;
+            if (aliased) {
+                if (op == 0)
+                    actual += actual;
+                else if (op == 1)
+                    actual -= actual;
+                else
+                    actual *= actual;
+            } else if (op == 0) {
+                actual += rhs;
+            } else if (op == 1) {
+                actual -= rhs;
+            } else {
+                actual *= rhs;
+            }
+            REQUIRE(Int::overflow_seen() == expected_flag);
+            require_same_state(actual, expected);
+            flagged += expected_flag ? 1 : 0;
+        }
+    }
+    Int::clear_overflow();
+    return flagged;
+}
+
+template <class Int>
+AcnDyn<Int> random_dyn(std::mt19937_64& rng, acn::u32 n, i64 lo, i64 hi) {
+    std::uniform_int_distribution<i64> dist(lo, hi);
+    std::uniform_int_distribution<int> k_dist(-3, 3);
+    std::vector<i64> c(n);
+    for (auto& v : c)
+        v = dist(rng);
+    return AcnDyn<Int>::from_ints(n, c, k_dist(rng));
+}
+
+template <class Int>
+void run_compound_differential() {
+    std::mt19937_64 rng(47);
+    const acn::u32 precisions[] = {1, 2, 4, 8, 16, 32};
+    for (acn::u32 nx : precisions)
+        for (acn::u32 ny : precisions)
+            for (int trial = 0; trial < 8; ++trial) {
+                CAPTURE(nx, ny, trial);
+                const auto x = random_dyn<Int>(rng, nx, -9, 9);
+                const auto y = trial == 0 ? AcnDyn<Int>::zero(ny) : random_dyn<Int>(rng, ny, -9, 9);
+                require_compound_matches_binary(x, y);
+                require_compound_matches_binary(y, x);
+            }
+}
+
+}  // namespace
+
+TEST_CASE("AcnDyn +=, -= and *= match the binary operators", "[dynamic][differential]") {
+    run_compound_differential<CheckedI64>();
+#if defined(ACN_WITH_GMP)
+    run_compound_differential<acn::BigInt>();
+#endif
+}
+
+// Coefficients at and near the i64 limits, where the scale alignment, the
+// sum and the product overflow or just fit: the compound forms must set
+// the flag exactly when the binary operators do.
+TEST_CASE("AcnDyn compound assignment flags overflow exactly like the binary operators", "[dynamic][overflow]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    constexpr i64 kMax = std::numeric_limits<i64>::max();
+    constexpr i64 kMin = std::numeric_limits<i64>::min();
+    const i64 edges[] = {kMin, kMin + 1, kMin / 2, kMin / 2 - 1, -1, 1, kMax / 2, kMax / 2 + 1, kMax - 1, kMax};
+    int flagged = 0, cases = 0;
+    for (acn::u32 n : {acn::u32{1}, acn::u32{4}, acn::u32{16}}) {
+        for (i64 a : edges)
+            for (i64 b : edges)
+                for (acn::ScaleExp kb : {0, 1, 2, -2}) {
+                    CAPTURE(n, a, b, kb);
+                    std::vector<i64> ca(n, 0), cb(n, 0);
+                    ca[0] = a;
+                    ca[n - 1] = n > 1 ? 1 : a;
+                    cb[0] = b;
+                    if (n >= 4)
+                        cb[n / 2] = b;
+                    // n = 1 cannot hold sqrt(2): an odd kb would move the sum to n = 4.
+                    const acn::ScaleExp k = n < 4 && kb % 2 != 0 ? kb + 1 : kb;
+                    CheckedI64::clear_overflow();
+                    const Dyn x = Dyn::from_ints(n, ca, 0);
+                    const Dyn y = Dyn::from_ints(n, cb, k);
+                    REQUIRE_FALSE(CheckedI64::overflow_seen());
+                    flagged += require_compound_matches_binary(x, y);
+                    cases += 6;
+                }
+    }
+    // Both outcomes occur, so the comparison means something.
+    REQUIRE(flagged > 0);
+    REQUIRE(flagged < cases);
+    CheckedI64::clear_overflow();
+}
+
+// A k that leaves ScaleExp's range throws before *this is written, as it
+// did when x *= y assigned a temporary.
+TEST_CASE("AcnDyn *= with an out-of-range k throws and leaves the value unchanged", "[dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    for (acn::u32 n : {acn::u32{4}, acn::u32{16}}) {
+        std::vector<i64> c(n, 0);
+        c[0] = 3;
+        c[1] = 1;
+        const Dyn big_k = Dyn::from_ints(n, c, std::numeric_limits<acn::ScaleExp>::max());
+        Dyn x = big_k;
+        REQUIRE_THROWS_AS(x *= big_k, std::overflow_error);
+        require_same_state(x, big_k);
+        REQUIRE_THROWS_AS(x *= x, std::overflow_error);
+        require_same_state(x, big_k);
+    }
+}
+
+namespace {
+
+template <class Int>
+void run_move_round_trip(i64 scale) {
+    using Dyn = AcnDyn<Int>;
+    for (acn::u32 n : {acn::u32{1}, acn::u32{2}, acn::u32{4}, acn::u32{8}, acn::u32{16}, acn::u32{32}}) {
+        for (acn::u32 dst_n : {acn::u32{1}, acn::u32{8}, acn::u32{32}}) {
+            CAPTURE(n, dst_n);
+            std::vector<Int> c(n);
+            for (acn::u32 j = 0; j < n; ++j)
+                c[j] = Int(scale) * Int(static_cast<i64>(2 * j + 3)) + Int(static_cast<i64>(j % 2));
+            const Dyn value = Dyn::from_coeffs(n, std::span<const Int>(c), 5);
+
+            Dyn source = value;
+            Dyn constructed(std::move(source));
+            require_same_state(constructed, value);
+            require_same_state(source, Dyn::zero());
+
+            source = value;
+            Dyn assigned = Dyn::one(dst_n);
+            assigned = std::move(source);
+            require_same_state(assigned, value);
+            require_same_state(source, Dyn::zero());
+
+            // The moved-from value is reusable, at any precision.
+            source = Dyn::one(dst_n);
+            require_same_state(source, Dyn::one(dst_n));
+            source = std::move(assigned);
+            require_same_state(source, value);
+        }
+    }
+}
+
+}  // namespace
+
+// #47: inline coefficients are moved with one fixed-size copy (Checked)
+// or one by one (BigInt); either way the value moves and the source is
+// left as zero().
+TEST_CASE("AcnDyn moves keep the value at every precision and storage kind", "[dynamic]") {
+    run_move_round_trip<CheckedI64>(std::numeric_limits<i64>::max() / 128);
+#if defined(ACN_WITH_GMP)
+    run_move_round_trip<acn::BigInt>(std::numeric_limits<i64>::max());
+#endif
+    std::vector<AcnDyn<CheckedI64>> sorted, expected;
+    std::mt19937_64 rng(5);
+    for (int i = 0; i < 200; ++i)
+        sorted.push_back(random_dyn<CheckedI64>(rng, i % 3 == 0 ? 16 : 4, -3, 3));
+    expected = sorted;
+    std::sort(sorted.begin(), sorted.end());
+    std::stable_sort(expected.begin(), expected.end());
+    REQUIRE(std::is_sorted(sorted.begin(), sorted.end()));
+    for (std::size_t i = 0; i < sorted.size(); ++i)
+        REQUIRE(sorted[i] == expected[i]);
+}
