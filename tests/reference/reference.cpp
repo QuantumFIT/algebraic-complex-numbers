@@ -1,6 +1,6 @@
 #include "reference.hpp"
 
-#include "acn/canonical.hpp"
+#include <algorithm>
 
 namespace acn::reference {
 
@@ -83,11 +83,13 @@ RefValue ref_mul_by_sqrt2(const RefValue& a) {
 }
 
 namespace {
+// u / sqrt(2)^k == (sqrt(2) * u) / sqrt(2)^(k+1). (This used to lower k
+// instead, which never mattered while every test used k = 0.)
 RefValue align_up(const RefValue& a, ScaleExp target_k) {
     RefValue result = a;
     while (result.k < target_k) {
         result = ref_mul_by_sqrt2(result);
-        result.k = static_cast<ScaleExp>(result.k - 1);
+        result.k = static_cast<ScaleExp>(result.k + 1);
     }
     return result;
 }
@@ -115,12 +117,71 @@ RefValue ref_sub(const RefValue& a, const RefValue& b) {
     return result;
 }
 
+namespace {
+bool all_zero(const RefValue& a) {
+    return std::all_of(a.coeffs.begin(), a.coeffs.end(), [](const BigInt& c) { return c == BigInt(0); });
+}
+
+bool all_even(const RefValue& a) {
+    return std::all_of(a.coeffs.begin(), a.coeffs.end(), [](const BigInt& c) { return c.is_even(); });
+}
+
+RefValue halved(const RefValue& a) {
+    RefValue result = a;
+    for (auto& c : result.coeffs)
+        c = c.halve_exact();
+    return result;
+}
+
+// u / sqrt(2)^k == (2u) / sqrt(2)^(k+2): lift by two at a time.
+RefValue lift_by_two(const RefValue& a, ScaleExp target_k) {
+    RefValue result = a;
+    while (result.k + 2 <= target_k) {
+        for (auto& c : result.coeffs)
+            c = c * BigInt(2);
+        result.k = static_cast<ScaleExp>(result.k + 2);
+    }
+    return result;
+}
+}  // namespace
+
+bool ref_same_value(const RefValue& a, const RefValue& b) {
+    if (a.n() != b.n())
+        return false;
+    const ScaleExp target_k = std::max(a.k, b.k);
+    RefValue aa, bb;
+    if (a.n() >= 4) {
+        aa = align_up(a, target_k);
+        bb = align_up(b, target_k);
+    } else {
+        if ((a.k - b.k) % 2 != 0)
+            return all_zero(a) && all_zero(b);
+        aa = lift_by_two(a, target_k);
+        bb = lift_by_two(b, target_k);
+    }
+    return aa.coeffs == bb.coeffs;
+}
+
 std::pair<std::vector<BigInt>, ScaleExp> canonicalize_ref(const RefValue& ref) {
-    std::vector<BigInt> coeffs = ref.coeffs;
-    ScaleExp k = ref.k;
-    std::vector<BigInt> scratch(2 * coeffs.size());
-    acn::canonicalize<BigInt>(std::span<BigInt>(coeffs), k, std::span<BigInt>(scratch));
-    return {std::move(coeffs), k};
+    RefValue value = ref;
+    if (all_zero(value))
+        return {std::move(value.coeffs), 0};
+    if (value.n() < 4) {
+        while (all_even(value)) {
+            value = halved(value);
+            value.k = static_cast<ScaleExp>(value.k - 2);
+        }
+        return {std::move(value.coeffs), value.k};
+    }
+    for (;;) {
+        RefValue times_sqrt2 = ref_mul_by_sqrt2(value);  // sqrt(2) * u
+        if (!all_even(times_sqrt2))
+            break;                                         // sqrt(2) does not divide u
+        const ScaleExp k = static_cast<ScaleExp>(value.k - 1);
+        value = halved(times_sqrt2);                       // u / sqrt(2) = sqrt(2) * u / 2
+        value.k = k;
+    }
+    return {std::move(value.coeffs), value.k};
 }
 
 }  // namespace acn::reference
