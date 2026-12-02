@@ -190,6 +190,20 @@ private:
     // canonicalizes it keeps the strong guarantee of reallocate.
     void canonicalize_self() { acn::canonicalize<Int>(coeff_span(), k_, {}); }
 
+    // *this = (c, k) canonicalized, at precision c.size(); c is scratch,
+    // not *this's storage. c is canonicalized where it is, and only then is
+    // *this resized (strong guarantee, see reallocate) and written, so a
+    // throw leaves *this unchanged.
+    void assign_canonicalized(std::span<Int> c, ScaleExp k) {
+        acn::canonicalize<Int>(c, k, {});
+        const u32 n = static_cast<u32>(c.size());
+        if (n_ != n)
+            reallocate(n);
+        for (u32 i = 0; i < n; ++i)
+            c_[i] = std::move(c[i]);
+        k_ = k;
+    }
+
     // std::invalid_argument unless n is a valid precision. Every public way
     // to choose a precision checks it, in every build.
     static void require_valid_precision(u64 n) {
@@ -790,6 +804,10 @@ private:
     // precision. Each is inlined into its dispatcher (the hot path) and into
     // the widening path.
 
+    // NearMinCheck = false: the result is known not to be near the
+    // minimum k (the near_min forms below), which keeps them from calling
+    // back into each other.
+    template <bool NearMinCheck = true>
     ACN_INLINE static void combine_same_precision(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, bool subtract) {
         // See Acn<N,Int>::align_and_combine: zero takes no part in the
         // alignment.
@@ -808,7 +826,13 @@ private:
             ca[i] = a.c_[i];
             cb[i] = b.c_[i];
         }
-        ScaleExp target_k = std::max(a.k_, b.k_);
+        ScaleExp target_k = std::max(a.k_, b.k_);  // the sum's raw k
+        if constexpr (kBounded && NearMinCheck) {
+            if (!detail::canonicalize_cannot_throw<Int>(target_k)) [[unlikely]] {
+                combine_near_min(d, a, b, subtract);
+                return;
+            }
+        }
         const long long distance_a = detail::scale_exp_distance(target_k, a.k_);
         const long long distance_b = detail::scale_exp_distance(target_k, b.k_);
         ACN_STAT_INC(scale_alignment_calls);
@@ -816,19 +840,38 @@ private:
         apply_sqrt2_power(ca, distance_a);
         apply_sqrt2_power(cb, distance_b);
 
-        if (d.n_ != n)
-            d.reallocate(n);
-        if (subtract)
-            ring::sub<Int>(d.coeff_span(), std::span<const Int>(ca), std::span<const Int>(cb));
-        else
-            ring::add<Int>(d.coeff_span(), std::span<const Int>(ca), std::span<const Int>(cb));
-        d.k_ = target_k;
-        d.canonicalize_self();
+        if constexpr (kBounded) {
+            if (d.n_ != n)
+                d.reallocate(n);
+            if (subtract)
+                ring::sub<Int>(d.coeff_span(), std::span<const Int>(ca), std::span<const Int>(cb));
+            else
+                ring::add<Int>(d.coeff_span(), std::span<const Int>(ca), std::span<const Int>(cb));
+            d.k_ = target_k;
+            d.canonicalize_self();
+        } else {
+            // out[j] depends on ca[j] and cb[j] only, so out may be ca.
+            if (subtract)
+                ring::sub<Int>(ca, std::span<const Int>(ca), std::span<const Int>(cb));
+            else
+                ring::add<Int>(ca, std::span<const Int>(ca), std::span<const Int>(cb));
+            d.assign_canonicalized(ca, target_k);
+        }
     }
 
+    template <bool NearMinCheck = true>
     ACN_INLINE static void mul_same_precision(AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
         const ScaleExp k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
         const u32 n = a.n_;
+        if constexpr (!kBounded) {
+            auto product = detail::scratch_span<Int, detail::ScratchTag::MulProduct>(n);
+            ring::mul<Int>(product, a.coeff_span(), b.coeff_span());
+            d.assign_canonicalized(product, k);
+            return;
+        } else if (NearMinCheck && !detail::canonicalize_cannot_throw<Int>(k)) [[unlikely]] {
+            mul_near_min(d, a, b);
+            return;
+        }
         if (&d == &a || &d == &b) {
             // ring::mul clears its output before it reads the inputs, so
             // an aliased product goes through scratch. a and b are not read
@@ -853,6 +896,7 @@ private:
     // scale-alignment before ever calling canonicalize_self. Safe even
     // when d aliases a or b (only read, via `product`/`dc`, before d's
     // storage is written).
+    template <bool NearMinCheck = true>
     ACN_INLINE static void fma_same_precision(AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
         // As in Acn<N,Int>::fma_into, a zero term or a zero accumulator
         // takes no part in the scale alignment.
@@ -860,12 +904,27 @@ private:
             return;  // d + 0 == d
         u32 n = a.n_;
         ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
+        // The sum's raw k is the product's if d is zero, and otherwise the
+        // larger of d's and the product's.
+        if constexpr (kBounded && NearMinCheck) {
+            if (!detail::canonicalize_cannot_throw<Int>(product_k) &&
+                (d.is_zero() || !detail::canonicalize_cannot_throw<Int>(d.k_))) [[unlikely]] {
+                fma_near_min(d, a, b);
+                return;
+            }
+        }
         if (d.is_zero()) {
             // 0 + a*b == a*b, computed into d as mul_into does. d is zero
             // and a, b are not, so d aliases neither.
-            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
-            d.k_ = product_k;
-            d.canonicalize_self();
+            if constexpr (kBounded) {
+                ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+                d.k_ = product_k;
+                d.canonicalize_self();
+            } else {
+                auto product = detail::scratch_span<Int, detail::ScratchTag::FmaProduct>(n);
+                ring::mul<Int>(product, a.coeff_span(), b.coeff_span());
+                d.assign_canonicalized(product, product_k);
+            }
             return;
         }
         auto product = detail::scratch_span<Int, detail::ScratchTag::FmaProduct>(n);
@@ -880,9 +939,47 @@ private:
         apply_sqrt2_power(dc, distance_d);
         apply_sqrt2_power(product, distance_product);
 
-        ring::add<Int>(d.coeff_span(), std::span<const Int>(dc), std::span<const Int>(product));
-        d.k_ = target_k;
-        d.canonicalize_self();
+        if constexpr (kBounded) {
+            ring::add<Int>(d.coeff_span(), std::span<const Int>(dc), std::span<const Int>(product));
+            d.k_ = target_k;
+            d.canonicalize_self();
+        } else {
+            // out[j] depends on dc[j] and product[j] only, so out may be dc.
+            ring::add<Int>(dc, std::span<const Int>(dc), std::span<const Int>(product));
+            d.assign_canonicalized(dc, target_k);
+        }
+    }
+
+    // See Acn<N,Int>::kBounded and its near_min forms of the _into forms;
+    // these work on operands of one precision.
+    static constexpr bool kBounded = detail::kMaxCanonicalReduction<Int> != 0;
+    static constexpr ScaleExp kLift = static_cast<ScaleExp>(detail::kMaxCanonicalReduction<Int>);
+
+    // *this with k + by; zero stays zero (k = 0). std::overflow_error if
+    // k + by leaves ScaleExp.
+    AcnDyn with_k_raised(ScaleExp by) const {
+        AcnDyn result = *this;
+        if (!is_zero())
+            result.k_ = detail::scale_exp_add(k_, by);
+        return result;
+    }
+
+    ACN_COLD ACN_FLATTEN static void combine_near_min(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, bool subtract) {
+        AcnDyn result(ValidPrecision{}, a.n_);
+        combine_same_precision<false>(result, a.with_k_raised(kLift), b.with_k_raised(kLift), subtract);
+        d = result.with_k_raised(-kLift);
+    }
+
+    ACN_COLD ACN_FLATTEN static void mul_near_min(AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
+        AcnDyn result(ValidPrecision{}, a.n_);
+        mul_same_precision<false>(result, a.with_k_raised(kLift), b.with_k_raised(kLift));
+        d = result.with_k_raised(-2 * kLift);
+    }
+
+    ACN_COLD ACN_FLATTEN static void fma_near_min(AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
+        AcnDyn result = d.with_k_raised(2 * kLift);
+        fma_same_precision<false>(result, a.with_k_raised(kLift), b.with_k_raised(kLift));
+        d = result.with_k_raised(-2 * kLift);
     }
 };
 

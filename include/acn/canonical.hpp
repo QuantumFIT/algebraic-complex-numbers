@@ -5,11 +5,14 @@
 // or sqrt(2) does not divide the numerator u. Canonicalizing never clamps k
 // at zero; k may go negative.
 
+#include <cstddef>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <utility>
 
 #include "acn/config.hpp"
+#include "acn/int_backend.hpp"
 #include "acn/scale_exp.hpp"
 #include "acn/stats.hpp"
 #include "acn/types.hpp"
@@ -97,6 +100,31 @@ template <class Int>
         if (!value.is_zero())
             value = value.shift_left(shift);
     require_failed<std::overflow_error>(kScaleExpOutOfRange);
+}
+
+// An upper bound on how far canonicalize can lower k for coefficients of
+// type Int, or 0 if there is none (BigInt, or a backend not listed here).
+// Every nonzero value of a fixed-width Int has ctz() < its bit width w: the
+// even reduction lowers k by 2 * ctz() <= 2w - 2, and the sqrt(2) step by
+// at most one more. That holds for any coefficients, also for those of a
+// result that overflowed.
+template <class Int>
+inline constexpr long long kMaxCanonicalReduction = 0;
+
+template <class Word>
+inline constexpr long long kMaxCanonicalReduction<Checked<Word>> = 2 * 8 * static_cast<long long>(sizeof(Word)) - 1;
+
+/// True if canonicalize cannot raise std::overflow_error for a value whose
+/// k is raw_k: raw_k is at least kMaxCanonicalReduction above the minimum.
+/// Always false for a backend without such a bound. The _into forms of Acn
+/// and AcnDyn test it to keep the strong exception guarantee (DESIGN.md
+/// §3.5) without a temporary in the common case.
+template <class Int>
+constexpr bool canonicalize_cannot_throw(ScaleExp raw_k) {
+    if constexpr (kMaxCanonicalReduction<Int> == 0)
+        return false;
+    else
+        return raw_k >= std::numeric_limits<ScaleExp>::min() + kMaxCanonicalReduction<Int>;
 }
 
 }  // namespace detail

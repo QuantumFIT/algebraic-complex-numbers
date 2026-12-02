@@ -54,6 +54,14 @@ class Acn {
 
     void canonicalize_self() { acn::canonicalize<Int>(coeff_span(), k_, {}); }
 
+    // *this = (c, k) canonicalized. c is canonicalized where it is, and
+    // only then moved in, so a throw leaves *this unchanged.
+    void assign_canonicalized(std::array<Int, N>& c, ScaleExp k) {
+        acn::canonicalize<Int>(std::span<Int>(c), k, {});
+        c_ = std::move(c);
+        k_ = k;
+    }
+
 public:
     using int_type = Int;
 
@@ -325,6 +333,17 @@ public:
     /// use to_interval() for soundness-critical comparisons.
     std::complex<double> to_complex() const { return detail::approximate(coeff_span(), k_); }
 
+    // The _into forms give the strong exception guarantee: if one throws
+    // (std::overflow_error for a k that leaves ScaleExp, std::domain_error
+    // at N < 4), d is unchanged. Each range-checks the result's raw k
+    // before it writes d. Canonicalizing can still lower k below the
+    // minimum, but only by kMaxCanonicalReduction (2 * 64 - 1 for
+    // CheckedI64) at most, so a result whose raw k is that far above the
+    // minimum is computed in d as before, at the cost of one comparison.
+    // Closer to the minimum (out of line, see near_min), or for a backend
+    // without such a bound (BigInt: see kBounded), the result is
+    // canonicalized before it is written to d.
+
     /// d = a + b, allocation-free. Performance API; see class docs.
     friend void add_into(Acn& d, const Acn& a, const Acn& b) {
         ACN_STAT_INC(add_count);
@@ -340,21 +359,44 @@ public:
     /// d = a * b, allocation-free; safe if d aliases a or b.
     friend void mul_into(Acn& d, const Acn& a, const Acn& b) {
         ACN_STAT_INC(mul_count);
+        mul(d, a, b);
+    }
+
+    /// d += a*b, single canonicalize, allocation-free; safe if d aliases a or b.
+    friend void fma_into(Acn& d, const Acn& a, const Acn& b) {
+        ACN_STAT_INC(fma_count);
+        fma(d, a, b);
+    }
+
+private:
+    // mul_into and fma_into, without the statistics.
+    // NearMinCheck = false: the result is known not to be near the
+    // minimum k (the near_min forms below), which keeps them from calling
+    // back into each other.
+    template <bool NearMinCheck = true>
+    static void mul(Acn& d, const Acn& a, const Acn& b) {
         const ScaleExp k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
-        if (&d == &a || &d == &b) {
+        if constexpr (!kBounded) {
+            std::array<Int, N> product{};
+            ring::mul<Int>(std::span<Int>(product), a.coeff_span(), b.coeff_span());
+            d.assign_canonicalized(product, k);
+        } else if (NearMinCheck && !detail::canonicalize_cannot_throw<Int>(k)) [[unlikely]] {
+            mul_near_min(d, a, b);
+        } else if (&d == &a || &d == &b) {
             // ring::mul clears its output before it reads the inputs, so
             // an aliased product goes through a temporary.
             std::array<Int, N> product{};
             ring::mul<Int>(std::span<Int>(product), a.coeff_span(), b.coeff_span());
             d.c_ = std::move(product);
+            d.k_ = k;
+            d.canonicalize_self();
         } else {
             ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+            d.k_ = k;
+            d.canonicalize_self();
         }
-        d.k_ = k;
-        d.canonicalize_self();
     }
 
-    /// d += a*b, single canonicalize, allocation-free; safe if d aliases a or b.
     // d += a*b with a single canonicalize (not mul_into's canonicalize
     // followed by add_into's), by combining mul_into's convolution and
     // add_into's scale-alignment into one pass before ever calling
@@ -365,16 +407,31 @@ public:
     // the scale alignment: zero's canonical k is 0, and aligning to it
     // would lift the other side to k = 0 (overflowing a Checked backend
     // for a value with k << 0).
-    friend void fma_into(Acn& d, const Acn& a, const Acn& b) {
-        ACN_STAT_INC(fma_count);
+    // The sum's raw k is the product's if d is zero, and otherwise the
+    // larger of d's and the product's.
+    template <bool NearMinCheck = true>
+    static void fma(Acn& d, const Acn& a, const Acn& b) {
         if (a.is_zero() || b.is_zero())
             return;  // d + 0 == d
         ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
+        if constexpr (kBounded && NearMinCheck) {
+            if (!detail::canonicalize_cannot_throw<Int>(product_k) &&
+                (d.is_zero() || !detail::canonicalize_cannot_throw<Int>(d.k_))) [[unlikely]] {
+                fma_near_min(d, a, b);
+                return;
+            }
+        }
         if (d.is_zero()) {
             // 0 + a*b == a*b. d is zero and a, b are not, so d aliases neither.
-            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
-            d.k_ = product_k;
-            d.canonicalize_self();
+            if constexpr (kBounded) {
+                ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+                d.k_ = product_k;
+                d.canonicalize_self();
+            } else {
+                std::array<Int, N> product{};
+                ring::mul<Int>(std::span<Int>(product), a.coeff_span(), b.coeff_span());
+                d.assign_canonicalized(product, product_k);
+            }
             return;
         }
         std::array<Int, N> product{};
@@ -385,10 +442,62 @@ public:
         apply_sqrt2_power(dc, detail::scale_exp_distance(target_k, d.k_));
         apply_sqrt2_power(product, detail::scale_exp_distance(target_k, product_k));
 
-        ring::add<Int>(d.coeff_span(), std::span<const Int>(dc), std::span<const Int>(product));
-        d.k_ = target_k;
-        d.canonicalize_self();
+        if constexpr (kBounded) {
+            ring::add<Int>(d.coeff_span(), std::span<const Int>(dc), std::span<const Int>(product));
+            d.k_ = target_k;
+            d.canonicalize_self();
+        } else {
+            // out[j] depends on dc[j] and product[j] only, so out may be dc.
+            ring::add<Int>(std::span<Int>(dc), std::span<const Int>(dc), std::span<const Int>(product));
+            d.assign_canonicalized(dc, target_k);
+        }
     }
+
+    // Whether canonicalize can lower k by at most a known amount
+    // (detail::kMaxCanonicalReduction), so that the _into forms can tell
+    // a result whose canonicalize cannot throw from its raw k.
+    static constexpr bool kBounded = detail::kMaxCanonicalReduction<Int> != 0;
+
+    // The _into forms for a result whose raw k is within
+    // kMaxCanonicalReduction of the minimum, so that canonicalizing it may
+    // throw. sqrt(2)^-s * x is x with k + s and the same coefficients, also
+    // canonical, and +, * commute with that scaling: these compute the
+    // result with every operand's k raised by kLift (d's and a product's by
+    // 2 * kLift), where the hot path handles it, and lower the result's k
+    // again, range-checked, before d is written. Neither raised k can
+    // overflow, since the operands' k are small enough for a result this
+    // close to the minimum. Out of line and flattened, so that they leave
+    // the inlining of the hot path alone.
+    static constexpr ScaleExp kLift = static_cast<ScaleExp>(detail::kMaxCanonicalReduction<Int>);
+
+    // *this with k + by; zero stays zero (k = 0). std::overflow_error if
+    // k + by leaves ScaleExp.
+    Acn with_k_raised(ScaleExp by) const {
+        Acn result = *this;
+        if (!is_zero())
+            result.k_ = detail::scale_exp_add(k_, by);
+        return result;
+    }
+
+    ACN_COLD ACN_FLATTEN static void combine_near_min(Acn& d, const Acn& a, const Acn& b, bool subtract) {
+        Acn result;
+        align_and_combine<false>(result, a.with_k_raised(kLift), b.with_k_raised(kLift), subtract);
+        d = result.with_k_raised(-kLift);
+    }
+
+    ACN_COLD ACN_FLATTEN static void mul_near_min(Acn& d, const Acn& a, const Acn& b) {
+        Acn result;
+        mul<false>(result, a.with_k_raised(kLift), b.with_k_raised(kLift));
+        d = result.with_k_raised(-2 * kLift);
+    }
+
+    ACN_COLD ACN_FLATTEN static void fma_near_min(Acn& d, const Acn& a, const Acn& b) {
+        Acn result = d.with_k_raised(2 * kLift);
+        fma<false>(result, a.with_k_raised(kLift), b.with_k_raised(kLift));
+        d = result.with_k_raised(-2 * kLift);
+    }
+
+public:
 
     // R_N embeds into R_M when N | M via omega_N -> omega_M^(M/N)
     // (DESIGN.md §2.2/§6): coefficient j moves to index j*(M/N), the rest
@@ -494,6 +603,7 @@ private:
         }
     }
 
+    template <bool NearMinCheck = true>
     static void align_and_combine(Acn& d, const Acn& a, const Acn& b, bool subtract) {
         // Zero is neutral and takes no part in the alignment (see fma_into):
         // the result is the other operand as it is. Safe if d aliases a or b.
@@ -507,19 +617,34 @@ private:
         }
         std::array<Int, N> ca = a.c_;
         std::array<Int, N> cb = b.c_;
-        ScaleExp target_k = std::max(a.k_, b.k_);
+        ScaleExp target_k = std::max(a.k_, b.k_);  // the sum's raw k
+        if constexpr (kBounded && NearMinCheck) {
+            if (!detail::canonicalize_cannot_throw<Int>(target_k)) [[unlikely]] {
+                combine_near_min(d, a, b, subtract);
+                return;
+            }
+        }
         const long long distance_a = detail::scale_exp_distance(target_k, a.k_);
         const long long distance_b = detail::scale_exp_distance(target_k, b.k_);
         ACN_STAT_INC(scale_alignment_calls);
         ACN_STAT_ADD(scale_alignment_total_distance, distance_a + distance_b);
         apply_sqrt2_power(ca, distance_a);
         apply_sqrt2_power(cb, distance_b);
-        if (subtract)
-            ring::sub<Int>(std::span<Int>(d.c_), std::span<const Int>(ca), std::span<const Int>(cb));
-        else
-            ring::add<Int>(std::span<Int>(d.c_), std::span<const Int>(ca), std::span<const Int>(cb));
-        d.k_ = target_k;
-        d.canonicalize_self();
+        if constexpr (kBounded) {
+            if (subtract)
+                ring::sub<Int>(std::span<Int>(d.c_), std::span<const Int>(ca), std::span<const Int>(cb));
+            else
+                ring::add<Int>(std::span<Int>(d.c_), std::span<const Int>(ca), std::span<const Int>(cb));
+            d.k_ = target_k;
+            d.canonicalize_self();
+        } else {
+            // out[j] depends on ca[j] and cb[j] only, so out may be ca.
+            if (subtract)
+                ring::sub<Int>(std::span<Int>(ca), std::span<const Int>(ca), std::span<const Int>(cb));
+            else
+                ring::add<Int>(std::span<Int>(ca), std::span<const Int>(ca), std::span<const Int>(cb));
+            d.assign_canonicalized(ca, target_k);
+        }
     }
 };
 

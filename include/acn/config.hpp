@@ -50,13 +50,17 @@
 #endif
 
 // ACN_INLINE forces inlining of a hot helper; ACN_COLD keeps an error or
-// slow path out of line.
+// slow path out of line. ACN_FLATTEN inlines everything a (cold) function
+// calls into it, so that its calls do not change how the compiler inlines
+// those functions into the hot path.
 #if defined(__GNUC__) || defined(__clang__)
 #define ACN_INLINE inline __attribute__((always_inline))
 #define ACN_COLD __attribute__((cold, noinline))
+#define ACN_FLATTEN __attribute__((flatten))
 #else
 #define ACN_INLINE inline
 #define ACN_COLD
+#define ACN_FLATTEN
 #endif
 
 // ACN_ASSERT checks internal invariants and is compiled out unless

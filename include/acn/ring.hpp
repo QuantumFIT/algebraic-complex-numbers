@@ -18,7 +18,7 @@
 
 namespace acn::inline ACN_ABI_NAMESPACE::ring {
 
-/// out = a + b, componentwise.
+/// out = a + b, componentwise; out may be a or b.
 template <class Int>
 void add(std::span<Int> out, std::span<const Int> a, std::span<const Int> b) {
     ACN_ASSERT(out.size() == a.size() && a.size() == b.size());
@@ -26,7 +26,7 @@ void add(std::span<Int> out, std::span<const Int> a, std::span<const Int> b) {
         out[j] = a[j] + b[j];
 }
 
-/// out = a - b, componentwise.
+/// out = a - b, componentwise; out may be a or b.
 template <class Int>
 void sub(std::span<Int> out, std::span<const Int> a, std::span<const Int> b) {
     ACN_ASSERT(out.size() == a.size() && a.size() == b.size());

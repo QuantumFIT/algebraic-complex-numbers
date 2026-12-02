@@ -3,12 +3,14 @@
 // value became ~2 or ~inf. Now the operation raises std::overflow_error.
 // Built twice: with the default 32-bit ScaleExp and with ACN_SCALE_EXP_64.
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -434,4 +436,157 @@ TEST_CASE("AcnDyn mul_into and fma_into do not widen the other factor of a zero 
         REQUIRE_THROWS_AS(fma_into(acc, zero, odd2), std::overflow_error);  // acc itself cannot be widened
         REQUIRE(acc == odd2);
     }
+}
+
+// Review of #18 (CodeRabbit on PR #56): the _into forms wrote the result
+// into d and then canonicalized it there, so when canonicalize raised
+// std::overflow_error (the canonical k is below the minimum), d was left
+// holding a correct but non-canonical value: only the basic guarantee.
+// They now leave d unchanged, and still compute every result near the
+// minimum k that is representable. Each operation runs on operands near
+// the minimum k and is compared with the same operation on the operands
+// scaled by 1/sqrt2^kLiftForTest, far from the minimum, whose result is
+// scaled back.
+namespace {
+
+constexpr ScaleExp kLiftForTest = 1000;
+
+// x / sqrt2^s, that is x with k + s.
+template <class T>
+T lifted(const T& x, ScaleExp s) {
+    return s == 0 ? x : x.scale(opaque(-s));
+}
+
+// op(d, a, b) with d = d0. lift_d, lift_a, lift_b: how far to lift d0, a
+// and b for the reference; lift_r: how far that lifts the result.
+template <class T, class Op>
+void check_near_min(const T& d0, const T& a, const T& b, Op op, ScaleExp lift_d, ScaleExp lift_a, ScaleExp lift_b,
+                    ScaleExp lift_r) {
+    T reference = lifted(d0, lift_d);
+    bool domain_error = false;
+    try {
+        op(reference, lifted(a, lift_a), lifted(b, lift_b));
+    } catch (const std::domain_error&) {  // a sum Acn<N < 4> cannot represent
+        domain_error = true;
+    }
+    T d = d0;
+    CAPTURE(a, b, d0);
+    if (domain_error) {
+        REQUIRE_THROWS_AS(op(d, a, b), std::domain_error);
+        REQUIRE(d == d0);
+    } else if (reference.is_zero() || reference.scale_exp() - kMinK >= lift_r) {
+        op(d, a, b);
+        REQUIRE(d == reference.scale(opaque(lift_r)));
+    } else {
+        REQUIRE_THROWS_AS(op(d, a, b), std::overflow_error);
+        REQUIRE(d == d0);
+        REQUIRE(acn::is_canonical<typename T::int_type>(d.coeffs(), d.scale_exp(), {}));
+    }
+}
+
+// A canonical value with the coefficients of c, reduced, at k.
+template <class T>
+T value_at(const std::vector<i64>& c, ScaleExp k) {
+    if constexpr (requires { T::precision(); }) {
+        std::array<i64, T::precision()> coeffs{};
+        std::copy(c.begin(), c.end(), coeffs.begin());
+        const T reduced = T::from_ints(coeffs, 0);
+        return reduced.is_zero() ? reduced : T::from_coeffs(reduced.coeffs(), opaque(k));
+    } else {
+        const auto n = static_cast<acn::u32>(c.size());
+        const T reduced = T::from_ints(n, c, 0);
+        return reduced.is_zero() ? reduced : T::from_coeffs(n, reduced.coeffs(), opaque(k));
+    }
+}
+
+// min_offset: AcnDyn computes a sum at n = 2 whose terms' k differ by an
+// odd amount at n = 4, and widening an operand whose coefficients are both
+// odd lowers its k by one (DESIGN.md §6): at the minimum k that raises,
+// and it can take a product's raw k below the minimum, where fma_into
+// raises (see small_k_nonnegative). So its operands start at min + 2.
+template <class T>
+void check_into_forms_near_min(std::size_t n, const T& other_d, int min_offset = 0) {
+    std::mt19937_64 rng(4242 + n);
+    std::uniform_int_distribution<i64> coefficient(-3, 3);
+    // k = min + base + spread: the window that takes the slow path is
+    // 2 * 64 - 1 wide for CheckedI64, and the operands' k differ by at most
+    // 40, so that the scale alignment does not overflow.
+    // Half the time at the minimum, where results that do not fit are.
+    std::uniform_int_distribution<int> base(min_offset, 200);
+    std::uniform_int_distribution<int> spread(0, 40);
+    std::uniform_int_distribution<int> small_k(-3, 3);
+    // fma_into raises for a product whose raw k is below the minimum
+    // before it looks at d (like a product whose raw k is above the
+    // maximum, DESIGN.md §4.4), even where d + a*b is representable, so
+    // its b has k >= 0.
+    std::uniform_int_distribution<int> small_k_nonnegative(0, 3);
+    auto random_coeffs = [&] {
+        std::vector<i64> c(n);
+        for (auto& x : c)
+            x = coefficient(rng);
+        return c;
+    };
+    int k_base = 0;
+    auto near_min = [&] { return value_at<T>(random_coeffs(), kMinK + k_base + spread(rng)); };
+    const ScaleExp L = kLiftForTest;
+    auto add = [](T& d, const T& a, const T& b) { add_into(d, a, b); };
+    auto sub = [](T& d, const T& a, const T& b) { sub_into(d, a, b); };
+    auto mul = [](T& d, const T& a, const T& b) { mul_into(d, a, b); };
+    auto fma = [](T& d, const T& a, const T& b) { fma_into(d, a, b); };
+    // d aliases an operand: d0 is that operand.
+    auto add_aliased = [](T& d, const T&, const T& b) { add_into(d, d, b); };
+    auto mul_aliased = [](T& d, const T&, const T& b) { mul_into(d, b, d); };
+    auto fma_aliased = [](T& d, const T&, const T& b) { fma_into(d, d, b); };
+    for (int i = 0; i < 400; ++i) {
+        k_base = i % 2 == 0 ? min_offset : base(rng);
+        const T a = near_min();
+        const T b = i % 4 == 0 ? value_at<T>(random_coeffs(), kMinK + k_base) : near_min();
+        const T small = value_at<T>(random_coeffs(), small_k(rng));
+        const T small_nonnegative = value_at<T>(random_coeffs(), small_k_nonnegative(rng));
+        const T acc = i % 4 == 0 ? T::zero() : near_min();
+        for (const T& d0 : {T::one(), other_d}) {
+            check_near_min(d0, a, b, add, 0, L, L, L);
+            check_near_min(d0, a, b, sub, 0, L, L, L);
+            check_near_min(d0, a, small, mul, 0, L, 0, L);
+        }
+        check_near_min(acc, a, small_nonnegative, fma, L, L, 0, L);
+        check_near_min(a, a, b, add_aliased, L, L, L, L);
+        check_near_min(a, a, small, mul_aliased, L, L, 0, L);
+        check_near_min(a, a, small_nonnegative, fma_aliased, L, L, 0, L);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("the _into forms leave d unchanged when the result's k leaves ScaleExp", "[scale_exp]") {
+    CheckedI64::clear_overflow();
+    // The example of the review: (1 + i)(1 - i) = 2 at n = 2 and k = min
+    // canonicalizes to k = min - 2.
+    using Acn2 = Acn<2, CheckedI64>;
+    const Acn2 x = Acn2::from_ints({1, 1}, opaque(kMinK));
+    const Acn2 y = Acn2::from_ints({1, -1}, opaque(0));
+    Acn2 d = Acn2::one();
+    REQUIRE_THROWS_AS(mul_into(d, x, y), std::overflow_error);
+    REQUIRE(d == Acn2::one());
+    d = x;
+    REQUIRE_THROWS_AS(mul_into(d, d, y), std::overflow_error);
+    REQUIRE(d == x);
+    Acn4 acc = Acn4::zero();
+    REQUIRE_THROWS_AS(fma_into(acc, unit_at(kMinK), make({2, 0, 0, 0}, 0)), std::overflow_error);
+    REQUIRE(acc == Acn4::zero());
+    Dyn dyn_d = Dyn::one(8);  // a resize, too
+    REQUIRE_THROWS_AS(add_into(dyn_d, dyn_unit_at(kMinK), dyn_unit_at(kMinK)), std::overflow_error);
+    REQUIRE(dyn_d == Dyn::one(8));
+    REQUIRE(dyn_d.precision() == 8);
+
+    check_into_forms_near_min<Acn<2, CheckedI64>>(2, Acn<2, CheckedI64>::imag());
+    check_into_forms_near_min<Acn4>(4, Acn4::sqrt2());
+    check_into_forms_near_min<Acn<8, CheckedI64>>(8, Acn<8, CheckedI64>::sqrt2());
+    check_into_forms_near_min<AcnDyn<CheckedI64>>(4, Dyn::sqrt2(8));  // a different precision
+    check_into_forms_near_min<AcnDyn<CheckedI64>>(2, Dyn::one(2), 2);
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+#if defined(ACN_WITH_GMP)
+    check_into_forms_near_min<Acn<4, acn::BigInt>>(4, Acn<4, acn::BigInt>::sqrt2());
+    check_into_forms_near_min<AcnDyn<acn::BigInt>>(4, AcnDyn<acn::BigInt>::sqrt2(8));
+#endif
 }

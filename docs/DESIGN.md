@@ -189,9 +189,8 @@ Design consequences:
   `AcnDyn` model `AlgebraicComplex` (whose `T::zero()` takes no argument), so
   `Matrix<AcnDyn>` and `EchelonBasis<AcnDyn>` work.
 - A moved-from `AcnDyn` is `zero()` (precision 1, `k = 0`), for inline and heap
-  storage alike. Copy assignment and every operation that resizes its destination
-  give the strong exception guarantee for that resize; an operation as a whole gives
-  the basic guarantee (§3.5).
+  storage alike. Copy assignment and every operation give the strong exception
+  guarantee, also when they resize their destination (§3.5).
 - Allocation is the dominant cost, so: (a) a **small-buffer optimization** keeping
   `n <= 8` coefficients inline covers the Clifford+T case with no allocation at all;
   (b) every operation has an `_into(dst, a, b)` form that writes into an existing value,
@@ -302,13 +301,25 @@ Three kinds of failure, kept apart:
 The untrusted-input decoders (`parse`, `deserialize` and their `_dyn` forms) never
 throw on malformed input; see §7.
 
-Exception guarantees: an operation that throws leaves its destination either unchanged
-or holding a correct value that may not be canonical (basic guarantee). The new `k` is
-computed and checked before anything is written, so `mul_into`, `fma_into` and the
-alignment of `add_into`/`sub_into` throw `std::overflow_error` with the destination
-unchanged, and so do the `N < 4` `domain_error` checks. A `canonicalize` step whose
-`k` would leave the range throws after the destination was written. `AcnDyn`'s copy
-assignment, and every resize of a destination, give the strong guarantee.
+Exception guarantees: the operations of `Acn` and `AcnDyn` give the strong guarantee.
+One that throws leaves its destination unchanged, also when the destination aliases an
+operand (with the library's backends, whose moves and copies do not throw).
+
+- The `_into` forms compute the result's raw `k` (for `fma_into`, a lower bound on it)
+  and range-check it before they write the destination, as do the `N < 4`
+  `domain_error` checks. Canonicalizing the result can then only lower `k`, and by at
+  most `2w - 1` for a `w`-bit `Checked` backend (`detail::kMaxCanonicalReduction`,
+  127 for `CheckedI64`). A result whose raw `k` is further than that above the minimum
+  is computed in the destination as before, which costs one comparison. One closer to
+  the minimum takes an out-of-line path: it is computed with every operand's `k`
+  raised by that bound (the coefficients stay the same, and `+` and `*` commute with
+  the scaling), and its `k` is lowered again, range-checked, before it is written.
+  `BigInt` has no such bound, so its results are always canonicalized in a temporary
+  (`AcnDyn`: in scratch) and then moved into the destination.
+- `canonicalize` itself leaves `(c, k)` unchanged when it throws (§4.2).
+- `AcnDyn` borrows its scratch buffers before it writes the destination, resizes it by
+  allocating the new storage before it frees the old, and canonicalizes without
+  scratch, so a `std::bad_alloc` leaves the destination unchanged too.
 
 ---
 
