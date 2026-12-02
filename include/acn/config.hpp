@@ -49,18 +49,14 @@
 #define ACN_ABI_NAMESPACE cfg_k32
 #endif
 
+// ACN_INLINE forces inlining of a hot helper; ACN_COLD keeps an error or
+// slow path out of line.
 #if defined(__GNUC__) || defined(__clang__)
 #define ACN_INLINE inline __attribute__((always_inline))
 #define ACN_COLD __attribute__((cold, noinline))
-#define ACN_ASSUME(condition) \
-    do {                      \
-        if (!(condition))     \
-            __builtin_unreachable(); \
-    } while (0)
 #else
 #define ACN_INLINE inline
 #define ACN_COLD
-#define ACN_ASSUME(condition) ((void)0)
 #endif
 
 // ACN_ASSERT checks internal invariants and is compiled out unless

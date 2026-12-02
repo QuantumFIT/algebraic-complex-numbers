@@ -23,8 +23,8 @@
 // commits to: NumberContext is a thin factory that fixes n for the values
 // it creates, so ordinary construction/copy/assignment of AcnDyn itself
 // does not need a context. (PLAN.md §5.1/§5.3's full bump-allocator Arena
-// for a value's *own* coefficient storage is still deferred — see
-// PROGRESS.md. Internal *scratch* temporaries -- canonicalize's 2n
+// for a value's *own* coefficient storage is not implemented: a value with
+// n > kInlineN owns a plain new[] array. Internal *scratch* temporaries -- canonicalize's 2n
 // buffer, the scale-aligned copies add/sub/fma need, fma_into's product
 // and accumulator copies -- now come from acn/scratch.hpp's thread-local
 // reusable slots instead of a fresh std::vector<Int> per call, which is
@@ -878,12 +878,11 @@ u64 hash_value(const AcnDyn<Int>& a) {
 }
 
 /// Thin factory fixing the precision n for the AcnDyn<Int> values it
-/// creates. Not yet arena-backed (each AcnDyn still owns its own
-/// storage) -- see PROGRESS.md.
+/// creates. Not arena-backed: each AcnDyn owns its own storage.
 // A thin factory that fixes n for the values it creates. PLAN.md §5.1
 // commits to context-owned precision as the primary model; the bump
-// allocator / arena it also describes is not implemented yet (each AcnDyn
-// still owns its own storage) — see PROGRESS.md.
+// allocator / arena it also describes is not implemented (each AcnDyn
+// owns its own storage).
 template <IntBackend Int = CheckedI64>
 class NumberContext {
     u32 n_;

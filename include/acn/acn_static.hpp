@@ -65,6 +65,10 @@ public:
 
     constexpr Acn() = default;
 
+    // The constants, the queries is_zero/is_one/coeffs/scale_exp and the
+    // comparisons are constexpr: with a Checked backend, constexpr
+    // Acn<4> h = Acn<4>::inv_sqrt2(); is a compile-time constant.
+
     /// Additive identity.
     static constexpr Acn zero() { return Acn(); }
 
@@ -76,7 +80,7 @@ public:
     }
 
     /// i = omega^(N/2).
-    static Acn imag() {
+    static constexpr Acn imag() {
         static_assert(N >= 2, "omega^(N/2) requires N >= 2");
         Acn result;
         result.c_[N / 2] = Int(1);
@@ -84,17 +88,18 @@ public:
     }
 
     /// sqrt(2) = omega^(N/4) - omega^(3N/4).
-    static Acn sqrt2() {
+    // That numerator is divisible by sqrt(2) twice: its canonical form is
+    // 2 / sqrt(2) = 1 / sqrt(2)^-1, i.e. c = (1, 0, ...), k = -1.
+    static constexpr Acn sqrt2() {
         static_assert(N >= 4, "sqrt(2) = omega^(N/4) - omega^(3N/4) requires N >= 4");
         Acn result;
-        result.c_[N / 4] = Int(1);
-        result.c_[3 * N / 4] = Int(-1);
-        result.canonicalize_self();
+        result.c_[0] = Int(1);
+        result.k_ = -1;
         return result;
     }
 
     /// 1/sqrt(2).
-    static Acn inv_sqrt2() {
+    static constexpr Acn inv_sqrt2() {
         static_assert(N >= 4, "1/sqrt(2) requires N >= 4");
         Acn result;
         result.c_[0] = Int(1);
@@ -137,14 +142,14 @@ public:
         return result;
     }
 
-    std::span<const Int> coeffs() const { return coeff_span(); }
-    ScaleExp scale_exp() const { return k_; }
+    constexpr std::span<const Int> coeffs() const { return coeff_span(); }
+    constexpr ScaleExp scale_exp() const { return k_; }
 
     /// True iff this value is exactly zero.
-    bool is_zero() const { return all_zero<Int>(coeff_span()); }
+    constexpr bool is_zero() const { return all_zero<Int>(coeff_span()); }
 
     /// True iff this value is exactly one.
-    bool is_one() const {
+    constexpr bool is_one() const {
         if (k_ != 0)
             return false;
         if (!(c_[0] == Int(1)))
@@ -232,7 +237,7 @@ public:
         return seen_nonzero;
     }
 
-    friend bool operator==(const Acn& a, const Acn& b) {
+    friend constexpr bool operator==(const Acn& a, const Acn& b) {
         if (a.k_ != b.k_)
             return false;
         for (std::size_t j = 0; j < N; ++j)
@@ -241,7 +246,7 @@ public:
         return true;
     }
 
-    friend std::strong_ordering operator<=>(const Acn& a, const Acn& b) {
+    friend constexpr std::strong_ordering operator<=>(const Acn& a, const Acn& b) {
         if (auto cmp = a.k_ <=> b.k_; cmp != 0)
             return cmp;
         for (std::size_t j = 0; j < N; ++j)

@@ -1,7 +1,9 @@
 # Algebraic Complex Numbers — Design Document
 
-Status: **draft, targets a from-scratch rewrite** (the current `src/` tree is treated
-as a prototype and a source of lessons, not as a codebase to evolve).
+Status: the design the header-only library in `include/acn/` implements. It was
+written before the code, as a from-scratch rewrite of an earlier prototype (not part of
+this repository) whose bugs it mentions as lessons. Where the implementation differs,
+the text says so.
 
 ---
 
@@ -99,7 +101,7 @@ Let `w = omega`. All of these are exact and cheap.
 | `sqrt(2) = w^(n/4) - w^(3n/4)` (valid for `n >= 4`) | Scale changes by an odd amount are two shifted adds/subs, not a general multiply. |
 | `i = w^(n/2)` | Multiplication by `i` is a rotation. |
 | `conj(w^j) = w^(-j) = -w^(n-j)` (for `0 < j < n`) | Conjugation is an index reversal with sign flips. |
-| `2 = -i * (sqrt(2))^2`, and `(1 - w)^n ~ 2` up to a unit | `sqrt(2)` is invertible once `k` is allowed to be negative; the prime above 2 is `lambda = 1 - w`, and `sqrt(2)` is a unit times `lambda^(n/2)`. Underlies the canonicalization test in §4.2. |
+| `2 = -i * (1 + i)^2`, and `(1 - w)^n ~ 2` up to a unit | `sqrt(2)` is invertible once `k` is allowed to be negative; the prime above 2 is `lambda = 1 - w`, and `sqrt(2)` is a unit times `lambda^(n/2)`. Underlies the canonicalization test in §4.2. |
 | `R_n` embeds in `R_m` whenever `n \| m`, via `w_n -> w_m^(m/n)` | Values of different precision can be combined by **index stretching** (§6), no re-derivation. |
 
 > **Prototype discrepancy to fix.** The two prototype implementations disagree on what
@@ -143,8 +145,11 @@ verification workloads:
   function call with loop overhead and bignum bookkeeping.
 - **Static checks.** `static_assert(std::has_single_bit(N))`; conversions
   `Acn<N> -> Acn<M>` only compile when `N` divides `M`.
-- **Constexpr constants.** `zero()`, `one()`, `i()`, `omega<j>()`, `inv_sqrt2()` are
-  `constexpr`, so gate matrices can be built at compile time.
+- **Constexpr constants.** `zero()`, `one()`, `imag()`, `sqrt2()` and `inv_sqrt2()` are
+  `constexpr` (with a `Checked` backend), and so are `is_zero()`, `is_one()`,
+  `coeffs()`, `scale_exp()`, `==` and `<=>`; an overflow during constant evaluation is
+  a compile error. Gate matrices are not: `Matrix<T>` is `std::vector`-backed, and
+  memory allocated during constant evaluation cannot outlive it.
 
 This is the type tools should use by default, with `N` fixed by the gate set
 (`N = 4` for Clifford+T).
@@ -485,8 +490,10 @@ Exact arithmetic is worth nothing if it is exactly wrong, and §2.2/§5.1 show t
 prototype has silent sign and scale errors. The rewrite treats testing as part of the
 design:
 
-- **Invariant checks.** A debug-only `assert_canonical()` runs at the exit of every
-  public operation.
+- **Invariant checks.** In debug builds (`ACN_DEBUG`, on unless `NDEBUG`),
+  `canonicalize` checks its own result with `is_canonical`. Every operation that forms
+  a new numerator ends in `canonicalize`; negation, conjugation and rotation by
+  `omega^j` preserve canonical form.
 - **Differential testing.** `Acn<4, i64>` vs `Acn<4, BigInt>` vs `AcnDyn` vs a
   deliberately slow, obviously-correct reference (dense polynomial arithmetic modulo
   `x^n + 1` over rationals, with the `sqrt(2)` power kept symbolically).
@@ -519,3 +526,32 @@ design:
 4. Exact division: is a norm-based `divide_exact` fast enough for DD normalization, or
    should DD callers be restricted to `divide_by_unit`?
 5. Interning/hash-consing of amplitudes — belongs here, or in the client DD package?
+
+---
+
+## 12. Known limitations
+
+Recorded from the code review of the first implementation (#42); none of these shows up
+in the supported configurations.
+
+- `BigInt` converts from and to `i64` through GMP's `long` functions, so it needs a
+  64-bit `long` (LP64). A `static_assert` rejects LLP64 platforms (64-bit Windows),
+  where it would silently truncate; an `mpz_import`-based fallback would lift this.
+- `AcnDyn` keeps up to `kInlineN` coefficients in an `unsigned char` buffer and reads
+  them through `reinterpret_cast<Int*>` without `std::launder`. This is the usual
+  small-buffer idiom and works with every supported compiler, but it is not strictly
+  conforming.
+- `Checked::ctz()` requires a nonzero value (`ACN_ASSERT`); on 0 it would loop forever
+  in a release build. The library never calls it with 0.
+- GCC 15 at `-O2` once reported a `-Wstringop-overflow` false positive in `divide.hpp`
+  for `Acn<8>`. It is not reproduced by the current code (the tests build with
+  `-Werror`), but a new one of its kind may need a targeted suppression.
+- `AcnDyn`'s thread-local scratch buffers never shrink: each keeps the largest size a
+  thread asked for (with any `BigInt` limbs) until the thread exits.
+- The `Checked` overflow flag is per thread and per word type: `CheckedI64` and
+  `CheckedI128` have separate flags. A parallel driver (§8) must poll the flag in
+  every worker.
+- `deserialize` used to accept trailing bytes after the last coefficient; it now
+  rejects them, like the text parser rejects anything but whitespace and a `#`
+  comment after `k`.
+

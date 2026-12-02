@@ -11,10 +11,9 @@
 // thread_local access to elide.
 //
 // Deliberately does not track "arena bytes" from PLAN.md's list: there is
-// no arena yet (see PROGRESS.md -- AcnDyn's own coefficient storage is
-// still plain new/delete; only its *scratch* temporaries were moved to
-// acn/scratch.hpp's thread-local reuse, which isn't itself an allocator
-// with a byte-budget concept to report).
+// no arena (AcnDyn's own coefficient storage is plain new/delete; only its
+// *scratch* temporaries use acn/scratch.hpp's thread-local reuse, which
+// isn't itself an allocator with a byte-budget concept to report).
 
 #include <cstddef>
 #include <ostream>

@@ -22,11 +22,4 @@ using ScaleExp = i64;
 using ScaleExp = i32;
 #endif
 
-enum class Status {
-    ok,
-    overflow,
-    not_divisible,
-    precision_mismatch,
-};
-
 }  // namespace acn

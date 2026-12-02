@@ -16,7 +16,7 @@
 namespace acn::inline ACN_ABI_NAMESPACE {
 
 template <class Int>
-bool all_zero(std::span<const Int> c) {
+constexpr bool all_zero(std::span<const Int> c) {
     for (const auto& value : c)
         if (!value.is_zero())
             return false;
@@ -70,6 +70,19 @@ void divide_by_sqrt2(std::span<Int> c) {
     }
 }
 
+/// True iff (c, k) is already in canonical form.
+// scratch is unused, as in canonicalize.
+template <class Int>
+bool is_canonical(std::span<const Int> c, ScaleExp k, std::span<Int> scratch) {
+    (void)scratch;
+    const std::size_t n = c.size();
+    if (all_zero<Int>(c))
+        return k == 0;
+    if (n < 4)
+        return !all_even<Int>(c);
+    return !sqrt2_divides<Int>(c);
+}
+
 /// Reduces (c, k) to the unique canonical form in place. scratch must
 /// have size 2*c.size() and must not alias c.
 // canonicalize(c, k): in place. `scratch` must have size 2 * c.size() and
@@ -109,8 +122,11 @@ void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
         k = reduced_k;
     }
 
-    if (n < 4)
-        return;  // no omega^(n/4); the bulk-even path above is all there is.
+    if (n < 4) {
+        // No omega^(n/4); the bulk-even path above is all there is.
+        ACN_ASSERT(is_canonical<Int>(std::span<const Int>(c), k, scratch));
+        return;
+    }
 
     // A hidden common 1/sqrt(2) factor. There is at most one: some
     // coefficient is odd now, so 2 = sqrt(2)^2 does not divide u.
@@ -123,19 +139,8 @@ void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
     // rejects the other cases multiplies nothing.
     ACN_STAT_INC(mul_by_sqrt2_calls);
     ACN_STAT_INC(canonicalize_iterations);
-}
-
-/// True iff (c, k) is already in canonical form.
-// scratch is unused, as in canonicalize.
-template <class Int>
-bool is_canonical(std::span<const Int> c, ScaleExp k, std::span<Int> scratch) {
-    (void)scratch;
-    const std::size_t n = c.size();
-    if (all_zero<Int>(c))
-        return k == 0;
-    if (n < 4)
-        return !all_even<Int>(c);
-    return !sqrt2_divides<Int>(c);
+    // The debug check of DESIGN.md §10: the result is canonical.
+    ACN_ASSERT(is_canonical<Int>(std::span<const Int>(c), k, scratch));
 }
 
 }  // namespace acn

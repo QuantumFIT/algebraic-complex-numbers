@@ -31,7 +31,7 @@ namespace {
 
 // Independent long-double oracle (same shape as test_ring.cpp's), included
 // here rather than shared so this file doesn't need tests/reference/ (which
-// doesn't exist yet -- see PROGRESS.md).
+// needs GMP).
 template <std::size_t N, class Int>
 std::complex<long double> oracle_value(const Acn<N, Int>& a) {
     std::complex<long double> sum(0.0L, 0.0L);
@@ -113,6 +113,21 @@ TEST_CASE("to_interval of zero contains zero exactly", "[interval]") {
     auto iv = to_interval(Acn4::zero());
     REQUIRE(iv.re.contains(0.0));
     REQUIRE(iv.im.contains(0.0));
+    REQUIRE(iv.contains(0));  // D1 (#42): interval.hpp's contract, as written there
+    REQUIRE(iv.may_be_zero());
+}
+
+// D1 (#42): interval.hpp stated its contract as to_interval(x).contains(0),
+// which did not compile: ComplexInterval had no contains().
+TEST_CASE("ComplexInterval::contains and may_be_zero", "[interval]") {
+    const auto i = to_interval(Acn4::imag());
+    REQUIRE(i.contains(std::complex<double>(0.0, 1.0)));
+    REQUIRE_FALSE(i.contains(std::complex<double>(1.0, 0.0)));
+    REQUIRE_FALSE(i.contains(0));
+    REQUIRE_FALSE(i.may_be_zero());
+    const auto h = to_interval(Acn4::inv_sqrt2());
+    REQUIRE(h.contains(std::complex<double>(1.0 / std::numbers::sqrt2, 0.0)));
+    REQUIRE_FALSE(h.may_be_zero());
 }
 
 TEST_CASE("to_interval excludes zero for random nonzero values (soundness for pruning)", "[interval][property]") {

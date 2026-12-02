@@ -3,21 +3,16 @@
 // PLAN.md §9.3: fixed gate matrices over Acn<N,Int>, as Matrix<Acn<N,Int>>
 // values.
 //
-// Not literally `constexpr` per PLAN.md's sketch. Two independent
-// blockers: (1) Acn<N,Int>'s own factories (zero/one/imag/omega/...) are
-// not constexpr yet -- a gap documented since the Phase 0-3 session,
-// caused by Checked<Word>'s overflow path touching a thread_local, which
-// C++20 flatly disallows inside a constexpr function regardless of
-// whether that branch is ever taken at compile time; (2) even with that
-// fixed, Matrix<T> is std::vector-backed, and C++20's "no exposed
-// pointers into transient constexpr allocation" rule means a
-// *persistent* `constexpr Matrix<...> H = ...;` object still couldn't
-// exist -- only a vector used and discarded entirely within one constant
-// expression can. Reaching real constexpr gate matrices would need
-// Acn<N,Int>'s factories fixed *and* a fixed-capacity (std::array-backed)
-// small-matrix type instead of/alongside Matrix<T>. Neither is attempted
-// here; these are ordinary functions, computed fresh (and cheaply -- at
-// most 8x8) on every call.
+// Not `constexpr` objects as PLAN.md's sketch has them. Acn<N,Int>'s
+// constants (zero/one/imag/sqrt2/inv_sqrt2) are constexpr, and so are
+// Checked's arithmetic operators: calling a non-constexpr function (the
+// overflow path's mark_overflow) on a branch that constant evaluation does
+// not take is allowed. But Matrix<T> is std::vector-backed, and C++20 does
+// not let memory allocated during constant evaluation outlive it, so a
+// persistent `constexpr Matrix<...> H = ...;` cannot exist; that would
+// need a fixed-capacity (std::array-backed) small-matrix type. These are
+// ordinary functions, computed fresh (and cheaply -- at most 8x8) on every
+// call.
 //
 // Qubit-ordering convention (no prototype exists in this repo to inherit
 // one from, so this is fixed here, once): for a k-qubit gate, basis state
