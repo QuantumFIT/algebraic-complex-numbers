@@ -33,6 +33,9 @@ struct Counters {
     // canonicalize() calls -- the number PLAN.md's canonicalization-cost
     // risk mitigation wants watched for regressions.
     u64 canonicalize_iterations = 0;
+    // Multiplications by sqrt(2): an odd-distance scale alignment, or one
+    // canonicalize 1/sqrt(2) step (sqrt(2) * u / 2). The parity test that
+    // rejects a step costs none.
     u64 mul_by_sqrt2_calls = 0;
 
     u64 scale_alignment_calls = 0;

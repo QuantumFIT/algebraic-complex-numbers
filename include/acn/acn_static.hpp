@@ -24,6 +24,7 @@
 #include "acn/canonical.hpp"
 #include "acn/config.hpp"
 #include "acn/ring.hpp"
+#include "acn/scale_exp.hpp"
 #include "acn/stats.hpp"
 #include "acn/types.hpp"
 
@@ -38,8 +39,8 @@ class Acn {
     std::array<Int, N> c_{};
     ScaleExp k_ = 0;
 
-    std::span<Int> coeff_span() { return std::span<Int>(c_); }
-    std::span<const Int> coeff_span() const { return std::span<const Int>(c_); }
+    constexpr std::span<Int> coeff_span() { return std::span<Int>(c_); }
+    constexpr std::span<const Int> coeff_span() const { return std::span<const Int>(c_); }
 
     void canonicalize_self() {
         std::array<Int, 2 * N> scratch{};
@@ -50,13 +51,13 @@ public:
     static constexpr std::size_t precision = N;
     using int_type = Int;
 
-    Acn() = default;
+    constexpr Acn() = default;
 
     /// Additive identity.
-    static Acn zero() { return Acn(); }
+    static constexpr Acn zero() { return Acn(); }
 
     /// Multiplicative identity.
-    static Acn one() {
+    static constexpr Acn one() {
         Acn result;
         result.c_[0] = Int(1);
         return result;
@@ -251,9 +252,12 @@ public:
 
     /// Multiplies by sqrt(2)^d; d may be negative.
     // Multiply by sqrt(2)^d: k -= d, then canonicalize. d may be negative.
+    // Zero keeps k == 0 for every d, so only a nonzero value can take k
+    // out of range (std::overflow_error).
     Acn scale(ScaleExp d) const {
         Acn result = *this;
-        result.k_ = static_cast<ScaleExp>(result.k_ - d);
+        if (!is_zero())
+            result.k_ = detail::scale_exp_sub(k_, d);
         result.canonicalize_self();
         return result;
     }
@@ -285,7 +289,7 @@ public:
         Acn result;
         std::array<Int, N> scratch{};
         ring::norm2<Int>(result.coeff_span(), coeff_span(), std::span<Int>(scratch));
-        result.k_ = static_cast<ScaleExp>(2 * k_);
+        result.k_ = detail::scale_exp_add(k_, k_);
         result.canonicalize_self();
         return result;
     }
@@ -318,8 +322,9 @@ public:
     friend void mul_into(Acn& d, const Acn& a, const Acn& b) {
         ACN_ASSERT(&d != &a && &d != &b);
         ACN_STAT_INC(mul_count);
+        const ScaleExp k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
         ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
-        d.k_ = static_cast<ScaleExp>(a.k_ + b.k_);
+        d.k_ = k;
         d.canonicalize_self();
     }
 
@@ -334,12 +339,12 @@ public:
         ACN_STAT_INC(fma_count);
         std::array<Int, N> product{};
         ring::mul<Int>(std::span<Int>(product), a.coeff_span(), b.coeff_span());
-        ScaleExp product_k = static_cast<ScaleExp>(a.k_ + b.k_);
+        ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);
 
         std::array<Int, N> dc = d.c_;
         ScaleExp target_k = std::max(d.k_, product_k);
-        apply_sqrt2_power(dc, static_cast<long long>(target_k) - static_cast<long long>(d.k_));
-        apply_sqrt2_power(product, static_cast<long long>(target_k) - static_cast<long long>(product_k));
+        apply_sqrt2_power(dc, detail::scale_exp_distance(target_k, d.k_));
+        apply_sqrt2_power(product, detail::scale_exp_distance(target_k, product_k));
 
         ring::add<Int>(d.coeff_span(), std::span<const Int>(dc), std::span<const Int>(product));
         d.k_ = target_k;
@@ -418,12 +423,12 @@ private:
         std::array<Int, N> ca = a.c_;
         std::array<Int, N> cb = b.c_;
         ScaleExp target_k = std::max(a.k_, b.k_);
+        const long long distance_a = detail::scale_exp_distance(target_k, a.k_);
+        const long long distance_b = detail::scale_exp_distance(target_k, b.k_);
         ACN_STAT_INC(scale_alignment_calls);
-        ACN_STAT_ADD(scale_alignment_total_distance,
-                     (static_cast<long long>(target_k) - static_cast<long long>(a.k_)) +
-                         (static_cast<long long>(target_k) - static_cast<long long>(b.k_)));
-        apply_sqrt2_power(ca, static_cast<long long>(target_k) - static_cast<long long>(a.k_));
-        apply_sqrt2_power(cb, static_cast<long long>(target_k) - static_cast<long long>(b.k_));
+        ACN_STAT_ADD(scale_alignment_total_distance, distance_a + distance_b);
+        apply_sqrt2_power(ca, distance_a);
+        apply_sqrt2_power(cb, distance_b);
         if (subtract)
             ring::sub<Int>(std::span<Int>(d.c_), std::span<const Int>(ca), std::span<const Int>(cb));
         else

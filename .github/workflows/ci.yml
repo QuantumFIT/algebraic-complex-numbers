@@ -16,19 +16,31 @@ env:
 
 jobs:
   test:
-    name: ${{ matrix.compiler }} / GMP=${{ matrix.gmp }} / STATS=${{ matrix.stats }}
+    name: ${{ matrix.compiler }} / ${{ matrix.build_type }} / GMP=${{ matrix.gmp }} / STATS=${{ matrix.stats }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         compiler: [g++, clang++]
+        # Release is -O3 -DNDEBUG: asserts are off and the optimizer exploits
+        # UB, which is where a silent wrong result shows up.
+        build_type: [Debug, Release]
         gmp: [ON, OFF]
         stats: [OFF]
         include:
           # Instrumentation build: also compiles test_stats and the benchmarks.
           - compiler: g++
+            build_type: Debug
             gmp: ON
             stats: ON
+          # AddressSanitizer + UndefinedBehaviorSanitizer: a Debug build at
+          # -O1; any finding fails the test (halt_on_error, no recovery).
+          - compiler: g++
+            build_type: ASan+UBSan
+            gmp: ON
+            stats: OFF
+            cmake_build_type: Debug
+            cxx_flags: -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
 
     steps:
       - uses: actions/checkout@v4
@@ -59,13 +71,19 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} \
+            -DCMAKE_BUILD_TYPE=${{ matrix.cmake_build_type || matrix.build_type }} \
+            -DCMAKE_CXX_FLAGS="${{ matrix.cxx_flags }}" \
             -DCMAKE_PREFIX_PATH="$CATCH2_PREFIX" \
             -DACN_WITH_GMP=${{ matrix.gmp }} \
             -DACN_STATS=${{ matrix.stats }} \
-            -DACN_BUILD_BENCH=${{ matrix.stats }}
+            -DACN_BUILD_BENCH=${{ matrix.stats }} \
+            -DACN_WERROR=ON
 
       - name: Build
         run: cmake --build build
 
       - name: Test
+        env:
+          ASAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: ctest --test-dir build --output-on-failure -j "$(nproc)"

@@ -4,13 +4,20 @@ include(Catch)
 add_library(acn_test_main OBJECT test_main.cpp)
 target_link_libraries(acn_test_main PUBLIC acn::acn Catch2::Catch2)
 
+# Warning flags of every test target; ACN_WERROR (on in CI) makes them errors.
+set(ACN_TEST_WARNINGS -Wall -Wextra -Wpedantic -Wshadow)
+if(ACN_WERROR)
+    list(APPEND ACN_TEST_WARNINGS -Werror)
+endif()
+
 function(acn_add_test name)
     add_executable(${name} ${name}.cpp)
     target_link_libraries(${name} PRIVATE acn::acn Catch2::Catch2 acn_test_main)
-    target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+    target_compile_options(${name} PRIVATE ${ACN_TEST_WARNINGS})
     catch_discover_tests(${name})
 endfunction()
 
+acn_add_test(test_config)
 acn_add_test(test_int_backend)
 acn_add_test(test_ring)
 acn_add_test(test_canonical)
@@ -24,6 +31,26 @@ acn_add_test(test_matrix)
 acn_add_test(test_gates)
 acn_add_test(test_circuits)
 acn_add_test(test_echelon)
+acn_add_test(test_scale_exp)
+
+# The same scale-exponent tests with a 64-bit ScaleExp. A separate
+# executable: ACN_SCALE_EXP_64 changes every type, so it must not be mixed
+# with other acn TUs in one program (test_main.cpp includes only Catch2).
+add_executable(test_scale_exp64 test_scale_exp.cpp)
+target_link_libraries(test_scale_exp64 PRIVATE acn::acn Catch2::Catch2 acn_test_main)
+target_compile_definitions(test_scale_exp64 PRIVATE ACN_SCALE_EXP_64)
+target_compile_options(test_scale_exp64 PRIVATE ${ACN_TEST_WARNINGS})
+catch_discover_tests(test_scale_exp64 TEST_SUFFIX " (ScaleExp=i64)")
+
+# ACN_REQUIRE's no-exceptions path: prints the message and aborts. Plain
+# executable (no Catch2, which needs exceptions); see require_abort.cpp.
+add_executable(require_abort require_abort.cpp)
+target_link_libraries(require_abort PRIVATE acn::acn)
+target_compile_options(require_abort PRIVATE -fno-exceptions ${ACN_TEST_WARNINGS})
+add_test(NAME require_abort COMMAND require_abort)
+set_tests_properties(require_abort PROPERTIES
+    PASS_REGULAR_EXPRESSION "acn: ACN_REQUIRE abort path[\r\n]+caught SIGABRT"
+    FAIL_REGULAR_EXPRESSION "ACN_REQUIRE returned")
 
 if(ACN_WITH_GMP)
     acn_add_test(test_bigint)
@@ -34,12 +61,12 @@ if(ACN_WITH_GMP)
     # rest of the BigInt-gated tests.
     add_library(acn_reference_oracle OBJECT reference/reference.cpp)
     target_link_libraries(acn_reference_oracle PUBLIC acn::acn)
-    target_compile_options(acn_reference_oracle PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+    target_compile_options(acn_reference_oracle PRIVATE ${ACN_TEST_WARNINGS})
 
     add_executable(test_reference_oracle test_reference_oracle.cpp)
     target_link_libraries(test_reference_oracle PRIVATE acn::acn Catch2::Catch2 acn_test_main acn_reference_oracle)
     target_include_directories(test_reference_oracle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/reference)
-    target_compile_options(test_reference_oracle PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+    target_compile_options(test_reference_oracle PRIVATE ${ACN_TEST_WARNINGS})
     catch_discover_tests(test_reference_oracle)
 endif()
 

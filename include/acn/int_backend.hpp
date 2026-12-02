@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <compare>
 #include <limits>
 #include <optional>
@@ -14,6 +15,24 @@
 #include "acn/types.hpp"
 
 namespace acn {
+
+namespace detail {
+
+// Number of leading zero bits of an unsigned word. std::countl_zero does not
+// accept unsigned __int128 in strict ISO mode, so wider words are counted
+// over their two 64-bit halves.
+template <class Unsigned>
+constexpr int leading_zeros(Unsigned bits) {
+    if constexpr (sizeof(Unsigned) <= sizeof(u64)) {
+        return std::countl_zero(bits);
+    } else {
+        static_assert(sizeof(Unsigned) == 2 * sizeof(u64));
+        const u64 high = static_cast<u64>(bits >> 64);
+        return high != 0 ? std::countl_zero(high) : 64 + std::countl_zero(static_cast<u64>(bits));
+    }
+}
+
+}  // namespace detail
 
 // A machine-word integer wrapped with overflow-checked arithmetic. Overflow
 // does not throw or abort; it sets a thread-local sticky flag that a driver
@@ -72,10 +91,13 @@ public:
         return Checked(result);
     }
 
+    // -min does not fit: flagged, and the result wraps to min (computed as
+    // 0 - word_ with the overflow builtin, so there is no signed-overflow UB).
     Checked operator-() const {
-        if (word_ == std::numeric_limits<Word>::min())
+        Word result;
+        if (__builtin_sub_overflow(Word(0), word_, &result))
             mark_overflow();
-        return Checked(static_cast<Word>(-word_));
+        return Checked(result);
     }
 
     Checked& operator+=(Checked other) { return *this = *this + other; }
@@ -97,26 +119,49 @@ public:
     }
 
     // Same requirements and guarantees as halve_exact.
-    // Exact division by 2^shift where shift >= 0 and shift < bit_width.
+    // Exact division by 2^shift where shift >= 0. Total: a shift by
+    // bit_width or more is floor division too (0, or -1 for a negative value).
     Checked shift_right(int amount) const {
         ACN_ASSERT(is_even());
         ACN_ASSERT(amount >= 0);
-        ACN_ASSERT(amount < bit_width);
-        return Checked(static_cast<Word>(word_ >> amount));
+        if (amount <= 0)
+            return *this;
+        return Checked(static_cast<Word>(word_ >> (amount < bit_width ? amount : bit_width - 1)));
     }
 
+    // (a + b) / 2 and (a - b) / 2 for a and b of equal parity (canonicalize's
+    // 1/sqrt(2) step). The results always fit in Word but a + b and a - b
+    // may not, so those are never formed: >> is floor division by 2, and
+    // with a = 2h + p, b = 2l + p (p the shared low bit) the results are
+    // h + l + p and h - l. Never flags overflow.
+    static Checked half_sum(Checked a, Checked b) {
+        ACN_ASSERT(((a.word_ ^ b.word_) & 1) == 0);
+        return Checked(static_cast<Word>((a.word_ >> 1) + (b.word_ >> 1) + (a.word_ & 1)));
+    }
+
+    static Checked half_difference(Checked a, Checked b) {
+        ACN_ASSERT(((a.word_ ^ b.word_) & 1) == 0);
+        return Checked(static_cast<Word>((a.word_ >> 1) - (b.word_ >> 1)));
+    }
+
+    // Multiplication by 2^amount, amount >= 0, flagging overflow like *.
+    // Total: any amount is accepted (a nonzero value shifted by bit_width or
+    // more overflows and wraps to 0).
     Checked shift_left(int amount) const {
         ACN_ASSERT(amount >= 0);
-        if (amount == 0)
+        if (amount <= 0 || word_ == 0)
             return *this;
-        Unsigned magnitude = static_cast<Unsigned>(word_ < 0 ? -word_ : word_);
-        int leading_zeros = 0;
-        while (leading_zeros < bit_width &&
-               ((magnitude >> (bit_width - 1 - leading_zeros)) & 1u) == 0)
-            ++leading_zeros;
-        if (magnitude != 0 && amount > leading_zeros - 1)
+        // word_ * 2^amount fits iff amount is less than the leading zeros of
+        // word_ ^ sign, which is |word_| for word_ >= 0 and |word_| - 1 (no
+        // negation, so no overflow at min) for word_ < 0.
+        const Unsigned bits = static_cast<Unsigned>(word_);
+        const Unsigned sign = static_cast<Unsigned>(word_ >> (bit_width - 1));
+        if (amount >= detail::leading_zeros(static_cast<Unsigned>(bits ^ sign))) {
             mark_overflow();
-        return Checked(static_cast<Word>(word_ << amount));
+            if (amount >= bit_width)
+                return Checked(Word(0));
+        }
+        return Checked(static_cast<Word>(bits << amount));
     }
 
     // Number of trailing zero bits of the two's-complement representation.
@@ -137,6 +182,9 @@ public:
     // need not be 2.
     std::optional<Checked> divide_exact(Checked divisor) const {
         ACN_ASSERT(!divisor.is_zero());
+        // min / -1 does not fit (and traps on x86): negate, which flags it.
+        if (divisor.word_ == Word(-1))
+            return -*this;
         Word quotient = word_ / divisor.word_;
         Word remainder = word_ % divisor.word_;
         if (remainder != 0)
@@ -167,6 +215,9 @@ public:
         return digits;
     }
 
+    // nullopt for malformed text. A well-formed number outside Word's range
+    // marks the overflow flag and is nullopt too (the caller can retry with
+    // BigInt), rather than wrapping.
     static std::optional<Checked> parse(std::string_view text) {
         if (text.empty())
             return std::nullopt;
@@ -174,17 +225,27 @@ public:
         std::size_t start = negative ? 1 : 0;
         if (start >= text.size())
             return std::nullopt;
+        // Unsigned holds every magnitude up to max + 1 (the magnitude of min).
+        // Each step is cast back to Unsigned: a Word narrower than int
+        // promotes to int, where ~Unsigned(0) is -1.
+        const Unsigned max_magnitude = static_cast<Unsigned>(static_cast<Unsigned>(~Unsigned(0)) >> 1);
+        const Unsigned limit = static_cast<Unsigned>(max_magnitude + (negative ? 1u : 0u));
         Unsigned magnitude = 0;
+        bool out_of_range = false;
         for (std::size_t i = start; i < text.size(); ++i) {
             char ch = text[i];
             if (ch < '0' || ch > '9')
                 return std::nullopt;
-            magnitude = static_cast<Unsigned>(magnitude * 10 + static_cast<Unsigned>(ch - '0'));
+            if (__builtin_mul_overflow(magnitude, Unsigned(10), &magnitude) ||
+                __builtin_add_overflow(magnitude, static_cast<Unsigned>(ch - '0'), &magnitude))
+                out_of_range = true;
         }
-        Word value = static_cast<Word>(magnitude);
-        if (negative)
-            value = static_cast<Word>(-value);
-        return Checked(value);
+        if (out_of_range || magnitude > limit) {
+            mark_overflow();
+            return std::nullopt;
+        }
+        // Negate in Unsigned: the magnitude of min does not fit in Word.
+        return Checked(static_cast<Word>(negative ? Unsigned(0) - magnitude : magnitude));
     }
 };
 

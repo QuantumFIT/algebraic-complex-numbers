@@ -124,6 +124,24 @@ public:
         return result;
     }
 
+    // (a + b) / 2 and (a - b) / 2 for a and b of equal parity, as
+    // Checked<Word>::half_sum/half_difference. Exact, like halve_exact.
+    static BigInt half_sum(const BigInt& a, const BigInt& b) {
+        BigInt result;
+        mpz_add(result.value_, a.value_, b.value_);
+        ACN_ASSERT(result.is_even());
+        mpz_tdiv_q_2exp(result.value_, result.value_, 1);
+        return result;
+    }
+
+    static BigInt half_difference(const BigInt& a, const BigInt& b) {
+        BigInt result;
+        mpz_sub(result.value_, a.value_, b.value_);
+        ACN_ASSERT(result.is_even());
+        mpz_tdiv_q_2exp(result.value_, result.value_, 1);
+        return result;
+    }
+
     BigInt shift_left(int amount) const {
         ACN_ASSERT(amount >= 0);
         BigInt result;

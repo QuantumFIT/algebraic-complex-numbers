@@ -13,6 +13,7 @@ option(ACN_WITH_GMP "Build the BigInt backend against GMP" ON)
 option(ACN_BUILD_TESTS "Build tests" ON)
 option(ACN_BUILD_BENCH "Build benchmarks" OFF)
 option(ACN_STATS "Enable instrumentation counters" OFF)
+option(ACN_WERROR "Treat compiler warnings in the tests as errors" OFF)
 
 add_library(acn INTERFACE)
 add_library(acn::acn ALIAS acn)
