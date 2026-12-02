@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -11,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -576,3 +578,129 @@ TEST_CASE("to_complex and to_interval of BigInt values with coefficients beyond 
 }
 
 #endif
+
+namespace {
+
+// Same bits, or both NaN (nextafter may return a different NaN).
+bool same_double(double x, double y) {
+    if (std::isnan(x) || std::isnan(y))
+        return std::isnan(x) && std::isnan(y);
+    return std::bit_cast<acn::u64>(x) == std::bit_cast<acn::u64>(y);
+}
+
+void require_next_matches_nextafter(double v) {
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    INFO("v = " << v << " (bits " << std::bit_cast<acn::u64>(v) << ")");
+    REQUIRE(same_double(acn::detail::next_up(v), std::nextafter(v, inf)));
+    REQUIRE(same_double(acn::detail::next_down(v), std::nextafter(v, -inf)));
+}
+
+}  // namespace
+
+// #51: next_up/next_down replace std::nextafter (an out-of-line libm call)
+// in every outward rounding, so they must agree with it bit for bit:
+// across zero (both signs), the subnormal range, the normal range's ends
+// and the infinities.
+TEST_CASE("next_up and next_down equal std::nextafter bit for bit", "[interval]") {
+    using limits = std::numeric_limits<double>;
+    const double denorm = limits::denorm_min();
+    const double specials[] = {0.0,
+                               denorm,
+                               2 * denorm,
+                               3 * denorm,
+                               limits::min() - denorm,  // the largest subnormal
+                               limits::min(),
+                               limits::min() + denorm,
+                               0x1p-1000,
+                               0.5,
+                               1.0 - limits::epsilon() / 2,
+                               1.0,
+                               1.0 + limits::epsilon(),
+                               1.5,
+                               2.0,
+                               1e300,
+                               limits::max() / 2,
+                               limits::max() - 0x1p970,
+                               limits::max(),
+                               limits::infinity(),
+                               limits::quiet_NaN()};
+    for (double v : specials) {
+        require_next_matches_nextafter(v);
+        require_next_matches_nextafter(-v);
+        // Applied repeatedly, as rounded(v, ulps) does, crossing zero and
+        // the subnormal/normal boundary.
+        double up = v, down = v;
+        for (int i = 0; i < 4; ++i) {
+            up = acn::detail::next_up(up);
+            down = acn::detail::next_down(down);
+            require_next_matches_nextafter(up);
+            require_next_matches_nextafter(down);
+        }
+    }
+    // Random bit patterns: every exponent, both signs, NaN payloads.
+    std::mt19937_64 rng(51);
+    for (int i = 0; i < 200000; ++i)
+        require_next_matches_nextafter(std::bit_cast<double>(rng()));
+}
+
+// The interval primitives with the inlined steps against the same
+// formulas written with std::nextafter, bit for bit, for random bounds
+// of every magnitude (products that overflow or underflow included).
+TEST_CASE("Interval rounding equals the std::nextafter formulas bit for bit", "[interval]") {
+    using I = acn::Interval<double>;
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    auto down = [](double v) { return std::nextafter(v, -inf); };
+    auto up = [](double v) { return std::nextafter(v, inf); };
+    auto product = [](double x, double y) { return (x == 0.0 || y == 0.0) ? 0.0 : x * y; };
+    std::mt19937_64 rng(5151);
+    std::uniform_int_distribution<int> exponent(-1080, 1030);
+    std::uniform_real_distribution<double> mantissa(-2.0, 2.0);
+    auto random_double = [&]() {
+        switch (rng() % 8) {
+        case 0:
+            return 0.0;
+        case 1:
+            return -0.0;
+        case 2:
+            return (rng() % 2 ? 1 : -1) * std::numeric_limits<double>::denorm_min() * static_cast<double>(rng() % 5);
+        default:
+            return std::ldexp(mantissa(rng), exponent(rng));
+        }
+    };
+    for (int i = 0; i < 100000; ++i) {
+        double a = random_double(), b = random_double(), c = random_double(), d = random_double();
+        if (b < a)
+            std::swap(a, b);
+        if (d < c)
+            std::swap(c, d);
+        const I x(a, b), y(c, d);
+        INFO("[" << a << ", " << b << "] and [" << c << ", " << d << "]");
+
+        const I r = I::rounded(a);
+        REQUIRE(same_double(r.lo, down(a)));
+        REQUIRE(same_double(r.hi, up(a)));
+        const I r4 = I::rounded(a, 4);
+        REQUIRE(same_double(r4.lo, down(down(down(down(a))))));
+        REQUIRE(same_double(r4.hi, up(up(up(up(a))))));
+
+        const I sum = x + y;
+        REQUIRE(same_double(sum.lo, down(a + c)));
+        REQUIRE(same_double(sum.hi, up(b + d)));
+
+        const double p[] = {product(a, c), product(a, d), product(b, c), product(b, d)};
+        const I prod = x * y;
+        REQUIRE(same_double(prod.lo, down(std::min({p[0], p[1], p[2], p[3]}))));
+        REQUIRE(same_double(prod.hi, up(std::max({p[0], p[1], p[2], p[3]}))));
+
+        // times_pow2: exact unless the result leaves the normal range.
+        const int e = exponent(rng);
+        double lo = std::ldexp(a, e), hi = std::ldexp(b, e);
+        if (a != 0.0 && !std::isnormal(lo))
+            lo = a > 0.0 ? std::max(down(lo), 0.0) : down(lo);
+        if (b != 0.0 && !std::isnormal(hi))
+            hi = b < 0.0 ? std::min(up(hi), 0.0) : up(hi);
+        const I scaled = acn::interval_detail::times_pow2(x, e);
+        REQUIRE(same_double(scaled.lo, lo));
+        REQUIRE(same_double(scaled.hi, hi));
+    }
+}

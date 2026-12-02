@@ -31,8 +31,9 @@
 //     Apple's libm are; the C++ standard sets no bound). An ulp is at most
 //     2^-52 of the value, so the computed double is within
 //     (2 + 1.52)*2^-53 of the exact value, relatively.
-//   - A nextafter step moves a double x by at least 2^-53*|x|, so
-//     kRootUlpMargin = 4 steps on each side enclose the exact value.
+//   - A nextafter step (next_up, next_down below) moves a double x by at
+//     least 2^-53*|x|, so kRootUlpMargin = 4 steps on each side enclose the
+//     exact value.
 
 #include <algorithm>
 #include <atomic>
@@ -67,6 +68,28 @@ struct RootEntry {
 // nextafter steps by which a libm cos/sin value is widened (see above).
 inline constexpr int kRootUlpMargin = 4;
 
+/// std::nextafter(v, +inf), bit for bit, for every double v (finite,
+/// infinite, zero, subnormal; NaN is returned as is), without the call:
+/// nextafter is an out-of-line libm function, and to_interval() rounds
+/// outward ten times per coefficient. It does not set errno or the
+/// floating-point exception flags, which nextafter may.
+// An IEEE double's bits, read as an integer, are ordered like its value
+// within each sign, so the next double up is one step of that integer:
+// up in magnitude for v > 0, down for v < 0 (-denorm_min goes to -0.0,
+// -inf to -DBL_MAX, DBL_MAX to +inf). Both zeros go to +denorm_min.
+inline double next_up(double v) {
+    static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double) == sizeof(u64));
+    if (!(v < std::numeric_limits<double>::infinity()))
+        return v;  // +inf or NaN
+    if (v == 0.0)
+        return std::numeric_limits<double>::denorm_min();
+    const u64 bits = std::bit_cast<u64>(v);
+    return std::bit_cast<double>(v > 0.0 ? bits + 1 : bits - 1);
+}
+
+/// std::nextafter(v, -inf), bit for bit, like next_up.
+inline double next_down(double v) { return -next_up(-v); }
+
 inline RootComponent exact_root_component(double value) { return {value, value, value}; }
 
 // value widened by `steps` nextafter steps on each side.
@@ -74,8 +97,8 @@ inline RootComponent enclosed_root_component(double value, int steps) {
     double lo = value;
     double hi = value;
     for (int i = 0; i < steps; ++i) {
-        lo = std::nextafter(lo, -std::numeric_limits<double>::infinity());
-        hi = std::nextafter(hi, std::numeric_limits<double>::infinity());
+        lo = next_down(lo);
+        hi = next_up(hi);
     }
     return {value, lo, hi};
 }
