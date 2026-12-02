@@ -721,12 +721,33 @@ private:
         combine_same_precision(d, at_precision(a, n, wide_a), at_precision(b, n, wide_b), subtract);
     }
 
+    // A zero factor makes the product zero at precision n; the other
+    // factor is not widened then, as widening can raise
+    // std::overflow_error (see widen) for a value whose product with zero
+    // is still zero.
     ACN_COLD static void mul_at(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, u32 n) {
+        if (a.is_zero() || b.is_zero()) {
+            if (d.n_ != n) {
+                d.reallocate(n);  // zero, k = 0
+            } else {
+                for (u32 i = 0; i < n; ++i)
+                    d.c_[i] = Int();
+                d.k_ = 0;
+            }
+            return;
+        }
         std::optional<AcnDyn> wide_a, wide_b;
         mul_same_precision(d, at_precision(a, n, wide_a), at_precision(b, n, wide_b));
     }
 
     ACN_COLD static void fma_at(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, u32 n) {
+        if (a.is_zero() || b.is_zero()) {
+            // d + 0 is d at precision n; a and b are not widened (see
+            // mul_at).
+            if (d.n_ != n)
+                d = d.widen(n);
+            return;
+        }
         std::optional<AcnDyn> wide_a, wide_b;
         const AcnDyn& a_at_n = at_precision(a, n, wide_a);
         const AcnDyn& b_at_n = at_precision(b, n, wide_b);

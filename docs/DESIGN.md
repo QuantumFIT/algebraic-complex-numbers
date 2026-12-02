@@ -403,7 +403,8 @@ exactly and raises `std::overflow_error` if it leaves `ScaleExp`, in every build
 check is conservative in two places: a product whose raw `k` exceeds the maximum throws
 even if canonicalization would have brought it back into range, and so does an `AcnDyn`
 operation that widens an `n = 2` operand whose coefficients are both odd at the minimum
-`k` (its `n >= 4` form has `k - 1`, §6), even if the result would fit. Zero never overflows
+`k` (its `n >= 4` form has `k - 1`, §6), even if the result would fit. (The other factor
+of a zero product is not widened: the product is zero.) Zero never overflows
 `k` (its `k` is always 0), and a zero operand takes no part in a scale alignment.
 
 `ACN_SCALE_EXP_64`, like `ACN_STATS`, is a program-wide setting: it changes the layout
@@ -533,7 +534,8 @@ that the embedded numerator is canonicalized again: from `n = 2` to `m >= 4`,
   an error is not implemented. Each operand is widened on its own, so at the minimum `k`
   an `n = 2` operand whose coefficients are both odd cannot be widened (its `k` would
   drop by one) and the operation raises `std::overflow_error`, although computing at
-  `n = 2` and widening the result may succeed (§4.4).
+  `n = 2` and widening the result may succeed (§4.4). `mul_into` and `fma_into` with a
+  zero factor widen neither factor: the product is zero at the larger precision.
 - `AcnDyn`'s `==`, `<=>` and `hash_value` work on values, across precisions, without
   throwing, and without allocating for a `Checked` backend: `x == x.widen(m)`, the two hash equally, and an
   unordered container that mixes precisions deduplicates. `<=>` is the lexicographic
