@@ -155,6 +155,21 @@ void run_static(std::uint64_t seed, int rounds) {
         const ScaleExp s = static_cast<ScaleExp>(static_cast<int>(rng() % 9) - 4);
         check_result("a * sqrt2^s", a.checked.scale(s), a.exact.scale(s), true);
         check_result("norm2(a)", a.checked.norm2(), a.exact.norm2());
+        {
+            // A monomial unit +-omega^j * sqrt2^m: exact, so flagged iff the
+            // quotient does not fit (a sign of -1 used to negate all of a).
+            const long long uj = static_cast<long long>(rng() % (2 * N));
+            const ScaleExp um = static_cast<ScaleExp>(static_cast<int>(rng() % 5) - 2) * (N < 4 ? 2 : 1);
+            auto u_checked = Acn<N, CheckedI64>::omega(uj).scale(um);
+            auto u_exact = Acn<N, BigInt>::omega(uj).scale(um);
+            if (rng() % 2 == 0) {
+                u_checked = -u_checked;
+                u_exact = -u_exact;
+            }
+            REQUIRE_FALSE(CheckedI64::overflow_seen());
+            check_result("a / unit", acn::divide_by_unit(a.checked, u_checked), acn::divide_by_unit(a.exact, u_exact),
+                         true);
+        }
 
         auto fma_checked = d.checked;
         auto fma_exact = d.exact;
