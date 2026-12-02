@@ -703,8 +703,8 @@ design:
   without GMP, all with `-Werror` (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion`);
   ASan+UBSan at `-O1` and in Release; `_GLIBCXX_ASSERTIONS`; RelWithDebInfo;
   `ACN_STATS` with the benchmarks; a 64-bit `ScaleExp`; every public header compiled on
-  its own; README's examples compiled; and acn consumed as a CMake subproject and as an
-  installed package.
+  its own; README's examples compiled; acn consumed as a CMake subproject and as an
+  installed package; and the whole suite under the Ninja Multi-Config generator.
 
 ---
 
