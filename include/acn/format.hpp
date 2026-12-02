@@ -22,7 +22,11 @@
 // z = 2|c| - (c < 0) in 7-bit groups, least significant first, with the top
 // bit set on every byte but the last (Protocol Buffers' sint64, without its
 // 64-bit limit, since BigInt coefficients are unbounded). Every varint must
-// be minimal (no trailing zero group), so a value has exactly one encoding.
+// be minimal (no trailing zero group), so each integer field has exactly one
+// encoding, and serialize() writes the canonical (c, k), so equal values
+// serialize to equal bytes. The decoders also accept a (c, k) that is not
+// canonical and canonicalize it, so more than one input decodes to a value:
+// (2, 0, 0, 0)/sqrt2^2 as well as (1, 0, 0, 0)/sqrt2^0.
 // The bytes do not depend on the backend: a Checked<Word> decoder reads what
 // a BigInt encoder wrote whenever the value fits, and vice versa.
 //

@@ -457,6 +457,13 @@ TEST_CASE("the binary form of a value is its versioned zigzag-varint encoding", 
     // Zero: n = 1, k = 0, one coefficient 0.
     REQUIRE(acn::serialize_dyn(AcnDyn<CheckedI64>::zero()) == Bytes{0, 1, 1, 0, 0});
     REQUIRE(acn::serialize(Acn4::from_ints({0, -1, 0, 0}, -5)) == Bytes{0, 1, 4, 9, 0, 1, 0, 0});
+
+    // Each field has one encoding, but (c, k) need not be canonical: 1 as
+    // (2, 0, 0, 0)/sqrt2^2 decodes too, and serializes as (1, 0, 0, 0)/sqrt2^0.
+    const Bytes one{0, 1, 4, 0, 2, 0, 0, 0};
+    REQUIRE(acn::serialize(Acn4::one()) == one);
+    for (const Bytes& bytes : {one, Bytes{0, 1, 4, 4, 4, 0, 0, 0}})
+        REQUIRE(acn::deserialize<4, CheckedI64>(bytes) == Acn4::one());
 }
 
 // The Checked<Word> codec against a varint of zigzag(c) written here, and,

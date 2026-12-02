@@ -622,12 +622,15 @@ verification results across runs). (The prototype's exact `Z[i, sqrt(2)]` view,
 
 The binary form is a `0` byte, the format version `1`, `varint(n)`, `zigzag(k)`, and
 a zigzag varint of unbounded length per coefficient (`z = 2|c| - (c < 0)` in 7-bit
-groups, least significant first). Every varint must be minimal, so a value has exactly
-one encoding, and the bytes are the same for every backend: `Checked<i64>` reads what
-`BigInt` wrote whenever it fits, and flags overflow otherwise. `BigInt` writes and
-reads the groups with `mpz_export`/`mpz_import`. The decoders still read the older
-unversioned form (`varint(n)`, `zigzag(k)`, then length-prefixed decimal coefficient
-text); its first byte, that of `n >= 1`, is never `0`.
+groups, least significant first). Every varint must be minimal, so each integer field
+has exactly one encoding; `serialize` writes the canonical `(c, k)`, so equal values give
+equal bytes. The decoders also accept a `(c, k)` that is not canonical and canonicalize
+it, so different inputs can decode to the same value (`(2, 0, 0, 0)/sqrt2^2` and
+`(1, 0, 0, 0)/sqrt2^0` are both `1`). The bytes are the same for every backend:
+`Checked<i64>` reads what `BigInt` wrote whenever it fits, and flags overflow otherwise.
+`BigInt` writes and reads the groups with `mpz_export`/`mpz_import`. The decoders
+still read the older unversioned form (`varint(n)`, `zigzag(k)`, then length-prefixed
+decimal coefficient text); its first byte, that of `n >= 1`, is never `0`.
 
 The decoders (`parse`, `parse_dyn`, `deserialize`, `deserialize_dyn` in `format.hpp`)
 take untrusted input and never throw on it:
