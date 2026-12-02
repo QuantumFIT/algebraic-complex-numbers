@@ -151,7 +151,10 @@ verification workloads:
   16 multiply-accumulates with compile-time-known signs. The wrap-around test
   `j1 + j2 >= N` and the sign flip are resolved at compile time, and `N/4`, `3N/4`,
   `N/2` are constants. This is the difference between a handful of nanoseconds and a
-  function call with loop overhead and bignum bookkeeping.
+  function call with loop overhead and bignum bookkeeping. For a `Checked` backend and
+  `N >= 8` the product uses a fixed-`N` kernel that keeps the accumulators in
+  registers (`ring::mul_fixed`, about half the instructions at `-O2` and `-O3`); at
+  `N = 4` GCC's `-O3` code for the generic loop is faster, so `N = 4` keeps it.
 - **Static checks.** `static_assert(std::has_single_bit(N))`; conversions
   `Acn<N> -> Acn<M>` only compile when `N` divides `M`.
 - **Constexpr constants.** `zero()`, `one()`, `imag()`, `sqrt2()` and `inv_sqrt2()` are
