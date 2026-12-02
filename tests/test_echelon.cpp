@@ -177,7 +177,7 @@ TEST_CASE("EchelonBasis<AcnDyn> with entries at mixed precisions matches Echelon
     // A random entry at a random precision n, and the same value in Acn<4>
     // (generated at min(n, 4), then widened to n).
     auto random_entry = [&]() {
-        const acn::u32 n = precisions[pick_precision(rng)];
+        const acn::u32 n = precisions[static_cast<std::size_t>(pick_precision(rng))];
         const acn::u32 base = n < 4 ? n : 4;
         std::vector<i64> c(base);
         for (auto& v : c)

@@ -259,7 +259,7 @@ TEST_CASE("deserialize rejects truncated input and trailing bytes", "[format][un
             REQUIRE(decode_bounded<CheckedI64>(Bytes(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(size))) ==
                     std::array<bool, 2>{false, false});
         }
-        for (std::uint8_t extra : {0x00, 0x01, 0x30, 0x80, 0xff}) {
+        for (std::uint8_t extra : std::array<std::uint8_t, 5>{0x00, 0x01, 0x30, 0x80, 0xff}) {
             Bytes longer = bytes;
             longer.push_back(extra);
             INFO("trailing byte " << int(extra));

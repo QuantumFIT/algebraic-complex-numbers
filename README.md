@@ -155,6 +155,8 @@ doxygen Doxyfile
 ### Basic arithmetic (compile-time precision)
 
 ```cpp
+#include <complex>
+
 #include "acn/acn.hpp"
 
 using acn::Acn;
@@ -172,10 +174,10 @@ int main() {
     A sum  = a + b;
     A prod = a * b;
 
-    bool equal = (one == A::one());         // exact, componentwise compare
-    std::complex<double> approx = prod.to_complex(); // heuristic only
+    bool equal = (one == A::one()) && (sum - b == a);  // exact, componentwise compare
+    std::complex<double> approx = prod.to_complex();   // heuristic only
 
-    return equal ? 0 : 1;
+    return equal && std::abs(approx) > 1.0 ? 0 : 1;
 }
 ```
 
@@ -187,10 +189,12 @@ int main() {
 using acn::AcnDyn;
 using acn::CheckedI64;
 
-void example(std::size_t n /* power of two, chosen at runtime */) {
+// n: a power of two from 2 to 2^30, chosen at run time.
+AcnDyn<CheckedI64> example(acn::u32 n) {
     auto a = AcnDyn<CheckedI64>::one(n);
     auto b = AcnDyn<CheckedI64>::imag(n);
-    auto c = a + b * b;   // mismatched-n operands automatically widen
+    auto t = AcnDyn<CheckedI64>::omega(16, 1);  // e^(i*pi/16), at precision 16
+    return a + b * t;  // precision max(n, 16): the other operands widen
 }
 ```
 
