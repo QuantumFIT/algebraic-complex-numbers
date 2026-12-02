@@ -9,6 +9,10 @@
 //
 // Operators are convenience; the _into forms are the performance API and
 // are what the library's own internals (matrix, echelon) use.
+//
+// For N < 4, R_N has no sqrt(2): a sum of two nonzero values whose k
+// differ by an odd amount, such as 1 + 1/sqrt(2), is not representable,
+// and +, -, add_into, sub_into and fma_into raise std::domain_error for it.
 
 #include <algorithm>
 #include <array>
@@ -20,6 +24,8 @@
 #include <numbers>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <utility>
 
 #include "acn/canonical.hpp"
 #include "acn/config.hpp"
@@ -151,24 +157,14 @@ public:
     }
 
     /// True iff this value is a rational integer.
-    // Correct for negative k: canonical form pushes k as negative as
-    // possible (e.g. the integer 2 canonicalizes to c=(1,0,...), k=-2), so
-    // an integer does not generally have k==0. k>0 in canonical form can
-    // never be an integer (that would mean sqrt(2) divides the numerator,
-    // contradicting canonicality) except for zero, handled separately.
-    bool is_integer() const {
-        if (is_zero())
-            return true;
-        if (k_ > 0)
-            return false;
-        std::array<Int, N> scaled = c_;
-        if (k_ < 0)
-            apply_sqrt2_power(scaled, -static_cast<long long>(k_));
-        for (std::size_t j = 1; j < N; ++j)
-            if (!scaled[j].is_zero())
-                return false;
-        return true;
-    }
+    // Canonical form pushes k as negative as possible (e.g. the integer 2
+    // canonicalizes to c=(1,0,...), k=-2), so an integer does not generally
+    // have k==0. A nonzero integer m is rational (k even, only c_0 nonzero),
+    // and its k is <= 0: for k > 0 the numerator u = m * 2^(k/2) would be
+    // divisible by 2 (so by sqrt(2)), which canonical form rules out.
+    // Conversely c_0 / sqrt2^k with k even and k <= 0 is c_0 * 2^(-k/2).
+    // O(N), with no coefficient arithmetic, so it cannot overflow.
+    bool is_integer() const { return is_rational() && k_ <= 0; }
 
     /// True iff this value is a (dyadic) rational number.
     // A value is rational iff it's a dyadic rational: since {1, omega, ...,
@@ -318,12 +314,19 @@ public:
         align_and_combine(d, a, b, /*subtract=*/true);
     }
 
-    /// d = a * b, allocation-free; d must not alias a or b.
+    /// d = a * b, allocation-free; safe if d aliases a or b.
     friend void mul_into(Acn& d, const Acn& a, const Acn& b) {
-        ACN_ASSERT(&d != &a && &d != &b);
         ACN_STAT_INC(mul_count);
         const ScaleExp k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
-        ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+        if (&d == &a || &d == &b) {
+            // ring::mul clears its output before it reads the inputs, so
+            // an aliased product goes through a temporary.
+            std::array<Int, N> product{};
+            ring::mul<Int>(std::span<Int>(product), a.coeff_span(), b.coeff_span());
+            d.c_ = std::move(product);
+        } else {
+            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+        }
         d.k_ = k;
         d.canonicalize_self();
     }
@@ -335,11 +338,24 @@ public:
     // canonicalize_self. Safe even when d aliases a or b: a/b are only
     // read (into the freshly computed `product`, and via the copy `dc` of
     // d's own coefficients) before d's storage is written.
+    // A zero term or a zero accumulator is neutral and takes no part in
+    // the scale alignment: zero's canonical k is 0, and aligning to it
+    // would lift the other side to k = 0 (overflowing a Checked backend
+    // for a value with k << 0).
     friend void fma_into(Acn& d, const Acn& a, const Acn& b) {
         ACN_STAT_INC(fma_count);
+        if (a.is_zero() || b.is_zero())
+            return;  // d + 0 == d
+        ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
+        if (d.is_zero()) {
+            // 0 + a*b == a*b. d is zero and a, b are not, so d aliases neither.
+            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+            d.k_ = product_k;
+            d.canonicalize_self();
+            return;
+        }
         std::array<Int, N> product{};
         ring::mul<Int>(std::span<Int>(product), a.coeff_span(), b.coeff_span());
-        ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);
 
         std::array<Int, N> dc = d.c_;
         ScaleExp target_k = std::max(d.k_, product_k);
@@ -355,9 +371,10 @@ public:
     // (DESIGN.md §2.2/§6): coefficient j moves to index j*(M/N), the rest
     // stay zero, and k is unchanged. A ring homomorphism, so it commutes
     // with +, *, and the additive/multiplicative identities. Canonicalized
-    // defensively via from_coeffs (embeddings are expected to preserve
-    // canonicity, but re-deriving it here costs little and removes any
-    // need to trust that across ring extensions).
+    // via from_coeffs, which matters from N = 2 to M >= 4: there a
+    // numerator that 1 + i = sqrt(2) * omega_8 divides becomes divisible by
+    // sqrt(2), so 1 + i widens to (omega_8, k = -1) (see narrow). Every
+    // other embedding keeps a canonical numerator canonical.
     /// Ring embedding R_N -> R_M (N | M); a ring homomorphism.
     template <std::size_t M>
     Acn<M, Int> widen() const {
@@ -370,9 +387,11 @@ public:
         return Acn<M, Int>::from_coeffs(std::span<const Int>(dst), k_);
     }
 
-    /// Inverse of widen(); nullopt if not in R_M's image.
-    // Inverse of widen<N>(): succeeds iff every coefficient outside the
-    // sublattice (index not a multiple of N/M) is zero.
+    /// Inverse of widen(): the value at precision M, or nullopt if it is not
+    /// in widen's image (not representable at M).
+    // Inverse of widen<N>(): a value in the image has every coefficient
+    // outside the sublattice (index not a multiple of N/M) zero, except
+    // from N >= 4 to M = 2 (see narrow_off_sublattice).
     template <std::size_t M>
     std::optional<Acn<M, Int>> narrow() const {
         static_assert(N % M == 0, "narrow<M>() requires M | N");
@@ -380,7 +399,7 @@ public:
         constexpr std::size_t stride = N / M;
         for (std::size_t j = 0; j < N; ++j)
             if (j % stride != 0 && !c_[j].is_zero())
-                return std::nullopt;
+                return narrow_off_sublattice<M>();
         std::array<Int, M> dst{};
         for (std::size_t j = 0; j < M; ++j)
             dst[j] = c_[j * stride];
@@ -388,6 +407,36 @@ public:
     }
 
 private:
+    // narrow<M>() of a value whose numerator is off the sublattice. That
+    // can still be in widen's image from M = 2 to N >= 4: Z[i] has no
+    // sqrt(2), so a canonical v in R_2 may be divisible by
+    // 1 + i = sqrt(2) * omega_8 (iff both its coefficients are odd), and
+    // widen's canonicalize then divides v by sqrt(2), once, with k - 1.
+    // v / sqrt(2) = sqrt(2) * v / 2 is zero except a = (v_0 + v_1)/2 at
+    // index N/4 and b = (v_1 - v_0)/2 at 3N/4, so v = (a - b, a + b) at
+    // k + 1. Nothing is computed for a value off the image, so that never
+    // flags overflow. At the maximum k, k + 1 does not fit: such a value
+    // is not in the image either (nullopt, not std::overflow_error, so the
+    // answer does not depend on M). For M = 1, 1 + i does not divide an
+    // odd integer, and for M >= 4, R_M contains sqrt(2): neither has such
+    // values.
+    template <std::size_t M>
+    std::optional<Acn<M, Int>> narrow_off_sublattice() const {
+        if constexpr (M == 2 && N >= 4) {
+            constexpr std::size_t q = N / 4;
+            for (std::size_t j = 0; j < N; ++j)
+                if (j != q && j != 3 * q && !c_[j].is_zero())
+                    return std::nullopt;
+            ScaleExp k;
+            if (__builtin_add_overflow(k_, 1, &k))
+                return std::nullopt;
+            const std::array<Int, 2> v{c_[q] - c_[3 * q], c_[q] + c_[3 * q]};
+            return Acn<2, Int>::from_coeffs(std::span<const Int>(v), k);
+        } else {
+            return std::nullopt;
+        }
+    }
+
     static Acn from_raw(const std::array<Int, N>& coeffs, ScaleExp k) {
         Acn result;
         result.c_ = coeffs;
@@ -397,29 +446,49 @@ private:
 
     // Multiplies coefficients by sqrt(2)^delta, delta >= 0, staying in R_n.
     // Even part is a plain shift; an odd remainder costs one mul_by_sqrt2.
+    // For N < 4 an odd delta raises std::domain_error, before anything is
+    // shifted: R_N has no sqrt(2) there, and canonicalize only divides out
+    // 2s, so a nonzero value's k keeps its parity. The callers align two
+    // nonzero terms (zero takes no part), and if their k differ by an odd
+    // amount the sum is x + y*sqrt(2) with x, y in Q(i) both nonzero, which
+    // no (c, k) at N < 4 denotes. The callers align copies, so their
+    // destination is left unchanged.
     static void apply_sqrt2_power(std::array<Int, N>& coeffs, long long delta) {
         if (delta == 0)
             return;
         ACN_ASSERT(delta > 0);
+        if constexpr (N < 4)
+            ACN_REQUIRE(delta % 2 == 0, std::domain_error,
+                        "acn: sum not representable at N < 4 (scale exponents differ by an odd amount; "
+                        "widen to N >= 4)");
         long long even_steps = delta / 2;
         if (even_steps > 0) {
             for (auto& value : coeffs)
                 for (long long i = 0; i < even_steps; ++i)
                     value = value.shift_left(1);
         }
-        if (delta % 2 != 0) {
-            ACN_ASSERT(N >= 4);
-            std::array<Int, N> rotated{};
-            std::array<Int, N> scratch{};
-            if constexpr (N >= 4) {
+        if constexpr (N >= 4) {
+            if (delta % 2 != 0) {
+                std::array<Int, N> rotated{};
+                std::array<Int, N> scratch{};
                 ring::mul_by_sqrt2<Int>(std::span<Int>(rotated), std::span<const Int>(coeffs),
                                          std::span<Int>(scratch));
+                coeffs = rotated;
             }
-            coeffs = rotated;
         }
     }
 
     static void align_and_combine(Acn& d, const Acn& a, const Acn& b, bool subtract) {
+        // Zero is neutral and takes no part in the alignment (see fma_into):
+        // the result is the other operand as it is. Safe if d aliases a or b.
+        if (b.is_zero()) {
+            d = a;
+            return;
+        }
+        if (a.is_zero()) {
+            d = subtract ? -b : b;
+            return;
+        }
         std::array<Int, N> ca = a.c_;
         std::array<Int, N> cb = b.c_;
         ScaleExp target_k = std::max(a.k_, b.k_);

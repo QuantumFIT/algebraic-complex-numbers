@@ -1,5 +1,6 @@
 #include <array>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -205,6 +206,157 @@ TEST_CASE("AcnDyn fma_into is correct when d aliases a or b", "[dynamic]") {
         fma_into(d2, y, d2);
         REQUIRE(d2 == expected2);
     }
+}
+
+// L6 (#32): see the Acn<N> test in test_static.cpp. n = 4 is inline, and
+// n = 16 is on the heap, where the aliased product goes through scratch.
+TEST_CASE("AcnDyn mul_into is correct when d aliases a or b", "[dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    const acn::u32 n = GENERATE(4u, 16u);
+    std::mt19937_64 rng(79);
+    std::uniform_int_distribution<i64> dist(-4, 4);
+    auto random_value = [&]() {
+        std::vector<i64> coeffs(n);
+        for (auto& c : coeffs)
+            c = dist(rng);
+        return Dyn::from_ints(n, coeffs, 0);
+    };
+
+    for (int trial = 0; trial < 50; ++trial) {
+        const auto x = random_value();
+        const auto y = random_value();
+        INFO("trial " << trial);
+
+        auto d = x;
+        mul_into(d, d, y);
+        REQUIRE(d == x * y);
+        d = x;
+        mul_into(d, y, d);
+        REQUIRE(d == y * x);
+        d = x;
+        mul_into(d, d, d);
+        REQUIRE(d == x * x);
+    }
+}
+
+// L6 (#32): the factories only asserted their minimum precision. In
+// Release imag(1) returned 1, sqrt2(2) returned 1 - i, and NumberContext(0)
+// made n = 1 values.
+TEST_CASE("AcnDyn factories reject a precision without their constant", "[dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    volatile acn::u32 opaque_one = 1;
+    const acn::u32 n1 = opaque_one, n2 = 2 * n1, n4 = 4 * n1;
+    REQUIRE_THROWS_AS(Dyn::imag(n1), std::invalid_argument);
+    REQUIRE_THROWS_AS(Dyn::sqrt2(n1), std::invalid_argument);
+    REQUIRE_THROWS_AS(Dyn::sqrt2(n2), std::invalid_argument);
+    REQUIRE_THROWS_AS(Dyn::inv_sqrt2(n1), std::invalid_argument);
+    REQUIRE_THROWS_AS(Dyn::inv_sqrt2(n2), std::invalid_argument);
+    REQUIRE_THROWS_WITH(Dyn::sqrt2(n2), "acn: sqrt2(n) requires n >= 4");
+    REQUIRE(Dyn::imag(n2) == Dyn::omega(n2, 1));
+    REQUIRE(Dyn::imag(n2) * Dyn::imag(n2) == -Dyn::one(n2));
+    REQUIRE(Dyn::sqrt2(n4) * Dyn::inv_sqrt2(n4) == Dyn::one(n4));
+
+    REQUIRE_THROWS_AS(NumberContext<CheckedI64>(n1 - 1), std::invalid_argument);
+    const NumberContext<CheckedI64> ctx2(n2);
+    REQUIRE_THROWS_AS(ctx2.sqrt2(), std::invalid_argument);
+    REQUIRE_THROWS_AS(ctx2.inv_sqrt2(), std::invalid_argument);
+    REQUIRE(ctx2.imag() == Dyn::imag(n2));
+    REQUIRE_THROWS_AS(NumberContext<CheckedI64>(n1).imag(), std::invalid_argument);
+}
+
+// M2 (#15): see the Acn<N> test in test_static.cpp.
+TEST_CASE("AcnDyn is_integer is exact for large values and never flags overflow", "[dynamic][overflow]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    volatile acn::ScaleExp k64 = -128;
+    const Dyn big = Dyn::from_ints(4, std::array<i64, 4>{1, 0, 0, 0}, k64);  // 2^64
+    CheckedI64::clear_overflow();
+    REQUIRE(big.is_integer());
+    REQUIRE((-big).is_integer());
+    REQUIRE(Dyn::one(16).scale(40000).is_integer());          // 2^20000
+    REQUIRE_FALSE(big.scale(1).is_integer());                 // sqrt2 * 2^64
+    REQUIRE_FALSE(Dyn::omega(4, 1).scale(128).is_integer());  // w * 2^64
+    REQUIRE_FALSE(Dyn::imag(16).scale(128).is_integer());     // i * 2^64
+    REQUIRE_FALSE(Dyn::from_ints(2, std::array<i64, 2>{1, 1}, k64).is_integer());  // (1 + i) * 2^64
+    REQUIRE_FALSE(Dyn::from_ints(2, std::array<i64, 2>{1, 0}, -1).is_integer());   // sqrt2
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
+}
+
+// M1 (#14): see the Acn<N> test in test_static.cpp. n = 4 is inline and
+// n = 16 is on the heap, where the zero-operand path reuses d's storage.
+TEST_CASE("AcnDyn: a zero operand takes no part in the scale alignment of add, sub and fma_into",
+          "[dynamic][overflow]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    const acn::u32 n = GENERATE(4u, 16u);
+    volatile acn::ScaleExp k_big = -128, k_mid = -64, k_tiny = 124;
+    auto power_of_two = [&](acn::ScaleExp k) {
+        std::vector<i64> coeffs(n, 0);
+        coeffs[0] = 1;
+        return Dyn::from_ints(n, coeffs, k);
+    };
+    const Dyn x = power_of_two(k_big);      // 2^64
+    const Dyn root = power_of_two(k_mid);   // 2^32
+    const Dyn tiny = power_of_two(k_tiny);  // 2^-62
+    const Dyn three = Dyn::one(n) + Dyn::one(n) + Dyn::one(n);
+    const Dyn zero = Dyn::zero(n);
+    CheckedI64::clear_overflow();
+
+    REQUIRE(x + zero == x);
+    REQUIRE(x - zero == x);
+    REQUIRE(zero + x == x);
+    REQUIRE(zero - x == -x);
+
+    Dyn acc = three;
+    fma_into(acc, zero, tiny);
+    fma_into(acc, tiny, zero);
+    REQUIRE(acc == three);
+
+    acc = zero;
+    fma_into(acc, root, root);
+    REQUIRE(acc == x);
+
+    Dyn d = Dyn::one(n);
+    const auto* storage = d.coeffs().data();
+    add_into(d, x, zero);
+    REQUIRE(d == x);
+    sub_into(d, zero, d);  // d aliases b: d = -d
+    REQUIRE(d == -x);
+    add_into(d, d, zero);  // d aliases a
+    REQUIRE(d == -x);
+    REQUIRE(d.coeffs().data() == storage);  // no reallocation
+
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+    CheckedI64::clear_overflow();
+}
+
+// H1 (#8): for n < 4 an odd scale alignment multiplied the operand by
+// 1 - i (n = 2) or 0 (n = 1) in Release: 1 + 1/sqrt2 came out as
+// 1.41 - 0.71i. Such a sum is not representable at n < 4 and raises
+// std::domain_error, like Acn<N>'s.
+TEST_CASE("AcnDyn n < 4: a sum of terms whose k differ by an odd amount raises domain_error",
+          "[dynamic]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    const acn::u32 n = GENERATE(1u, 2u);
+    volatile acn::ScaleExp opaque_one = 1;
+    std::vector<i64> unit(n, 0);
+    unit[0] = 1;
+    const Dyn half_root = Dyn::from_ints(n, unit, opaque_one);  // 1/sqrt2
+    const Dyn one = Dyn::one(n);
+    CheckedI64::clear_overflow();
+
+    REQUIRE_THROWS_AS(one + half_root, std::domain_error);
+    REQUIRE_THROWS_AS(half_root - one, std::domain_error);
+    Dyn d = one;
+    REQUIRE_THROWS_AS(fma_into(d, half_root, one), std::domain_error);
+    REQUIRE(d == one);  // nothing was written
+
+    // A zero operand and an even k gap are fine.
+    REQUIRE(Dyn::zero(n) + half_root == half_root);
+    fma_into(d, half_root, half_root);  // 1 + 1/2
+    std::vector<i64> three(n, 0);
+    three[0] = 3;
+    REQUIRE(d == Dyn::from_ints(n, three, 2));
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
 
 TEST_CASE("AcnDyn scratch buffers reach a stable capacity (amortized zero allocation)",

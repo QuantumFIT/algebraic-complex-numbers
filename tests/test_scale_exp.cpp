@@ -121,6 +121,20 @@ TEST_CASE("add and sub keep working at the ends of ScaleExp", "[scale_exp]") {
     }
 }
 
+// M1 (#14): a zero operand takes no part in the alignment. With a 64-bit
+// ScaleExp the distance from k = min to zero's k = 0 does not fit a long
+// long, so 0 + x raised std::overflow_error instead of returning x.
+TEST_CASE("add, sub and fma_into with a zero operand work at the ends of ScaleExp", "[scale_exp]") {
+    REQUIRE(Acn4::zero() + unit_at(kMinK) == unit_at(kMinK));
+    REQUIRE(Dyn::zero(4) - dyn_unit_at(kMinK) == -dyn_unit_at(kMinK));
+    Acn4 acc = Acn4::zero();
+    fma_into(acc, unit_at(kMinK), Acn4::one());
+    REQUIRE(acc == unit_at(kMinK));
+    acc = unit_at(kMaxK);
+    fma_into(acc, Acn4::zero(), unit_at(kMinK));
+    REQUIRE(acc == unit_at(kMaxK));
+}
+
 TEST_CASE("divide_exact raises std::overflow_error when the quotient's k leaves ScaleExp", "[scale_exp]") {
     const Acn4 sqrt2 = make({1, 0, 0, 0}, -1);  // 1 / sqrt2^-1
     REQUIRE_THROWS_AS(acn::divide_exact(unit_at(kMaxK), sqrt2), std::overflow_error);
@@ -137,6 +151,33 @@ TEST_CASE("divide_by_unit raises std::overflow_error when the quotient's k leave
     REQUIRE_THROWS_AS(acn::divide_by_unit(unit_at(kMinK), unit_at(1)), std::overflow_error);
     REQUIRE(acn::divide_by_unit(unit_at(kMinK + 1), unit_at(1)) == unit_at(kMinK));
     REQUIRE(acn::divide_by_unit(Acn4::zero(), unit_at(kMinK)) == Acn4::zero());
+}
+
+// L11 (#37) and M2 (#15): is_integer negated k, which is UB for the minimum
+// 64-bit k (Debug aborted), and with a 32-bit k it took 2^30 shift steps
+// per coefficient and flagged overflow.
+TEST_CASE("is_integer at the ends of ScaleExp", "[scale_exp]") {
+    CheckedI64::clear_overflow();
+    REQUIRE(unit_at(kMinK).is_integer());  // 2^(-min/2)
+    REQUIRE(dyn_unit_at(kMinK).is_integer());
+    REQUIRE_FALSE(make({1, 1, 0, 0}, kMinK).is_integer());  // (1 + w) * 2^(-min/2)
+    REQUIRE_FALSE(unit_at(kMaxK).is_integer());
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
+// M4 (#17): narrow<2> from N >= 4 can return k + 1 (1 + i widens to
+// (omega_8, k = -1)). At the maximum k that does not fit, so the value is
+// not in widen's image: nullopt, as for every other M (review of #17; it
+// used to raise std::overflow_error, while narrow<1> returned nullopt).
+TEST_CASE("narrow<2> is nullopt when k + 1 leaves ScaleExp", "[scale_exp]") {
+    using Acn2 = Acn<2, CheckedI64>;
+    REQUIRE(make({0, 1, 0, 0}, kMaxK - 1).narrow<2>() == Acn2::from_ints({1, 1}, kMaxK));
+    REQUIRE(make({0, 1, 0, 0}, kMinK).narrow<2>() == Acn2::from_ints({1, 1}, kMinK + 1));
+    REQUIRE(make_dyn({0, 1, 0, 0}, kMaxK - 1).narrow(2) == Dyn::from_ints(2, std::array<i64, 2>{1, 1}, kMaxK));
+    REQUIRE_FALSE(make({0, 1, 0, 0}, kMaxK).narrow<2>().has_value());
+    REQUIRE_FALSE(make({0, 1, 0, 0}, kMaxK).narrow<1>().has_value());
+    REQUIRE_FALSE(make_dyn({0, 1, 0, 0}, kMaxK).narrow(2).has_value());
+    REQUIRE_FALSE(make_dyn({0, 1, 0, 0}, kMaxK).narrow(1).has_value());
 }
 
 // L11 (#37): sqrt2_power_interval negated k, which is UB for the minimum

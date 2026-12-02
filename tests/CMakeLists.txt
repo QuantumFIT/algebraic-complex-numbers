@@ -52,6 +52,29 @@ set_tests_properties(require_abort PROPERTIES
     PASS_REGULAR_EXPRESSION "acn: ACN_REQUIRE abort path[\r\n]+caught SIGABRT"
     FAIL_REGULAR_EXPRESSION "ACN_REQUIRE returned")
 
+# ACN_ASSERT with -DNDEBUG -DACN_DEBUG=1 (in every build type): ACN_DEBUG
+# alone decides whether it runs. Plain executable; see assert_abort.cpp.
+add_executable(assert_abort assert_abort.cpp)
+target_link_libraries(assert_abort PRIVATE acn::acn)
+target_compile_definitions(assert_abort PRIVATE NDEBUG ACN_DEBUG=1)
+target_compile_options(assert_abort PRIVATE ${ACN_TEST_WARNINGS})
+add_test(NAME assert_abort COMMAND assert_abort)
+set_tests_properties(assert_abort PROPERTIES
+    PASS_REGULAR_EXPRESSION "assert_abort\\.cpp:[0-9]+: main: Assertion `holds && \"ACN_ASSERT abort path\"' failed\\.[\r\n]+caught SIGABRT"
+    FAIL_REGULAR_EXPRESSION "ACN_ASSERT returned")
+
+# test_config with ACN_DEBUG set by the build, which config.hpp keeps
+# whatever NDEBUG says: ACN_DEBUG=0 goes against the default in a Debug
+# build, NDEBUG with ACN_DEBUG=1 in every build.
+foreach(value 0 1)
+    add_executable(test_config_acn_debug_${value} test_config.cpp)
+    target_link_libraries(test_config_acn_debug_${value} PRIVATE acn::acn Catch2::Catch2 acn_test_main)
+    target_compile_options(test_config_acn_debug_${value} PRIVATE ${ACN_TEST_WARNINGS})
+    catch_discover_tests(test_config_acn_debug_${value} TEST_SUFFIX " (ACN_DEBUG=${value})")
+endforeach()
+target_compile_definitions(test_config_acn_debug_0 PRIVATE ACN_DEBUG=0 ACN_TEST_EXPECTED_DEBUG=0)
+target_compile_definitions(test_config_acn_debug_1 PRIVATE NDEBUG ACN_DEBUG=1 ACN_TEST_EXPECTED_DEBUG=1)
+
 if(ACN_WITH_GMP)
     acn_add_test(test_bigint)
     acn_add_test(test_overflow)

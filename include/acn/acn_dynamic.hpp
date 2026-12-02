@@ -26,6 +26,7 @@
 #include <numbers>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "acn/canonical.hpp"
@@ -163,17 +164,19 @@ public:
         return result;
     }
 
-    /// i = omega^(n/2).
+    /// i = omega^(n/2); std::invalid_argument if n < 2, like Acn<N>::imag's
+    /// static_assert.
     static AcnDyn imag(u32 n) {
-        ACN_ASSERT(n >= 2);
+        ACN_REQUIRE(n >= 2, std::invalid_argument, "acn: imag(n) requires n >= 2");
         AcnDyn result(n);
         result.c_[n / 2] = Int(1);
         return result;
     }
 
-    /// sqrt(2) = omega^(n/4) - omega^(3n/4).
+    /// sqrt(2) = omega^(n/4) - omega^(3n/4); std::invalid_argument if n < 4,
+    /// like Acn<N>::sqrt2's static_assert.
     static AcnDyn sqrt2(u32 n) {
-        ACN_ASSERT(n >= 4);
+        ACN_REQUIRE(n >= 4, std::invalid_argument, "acn: sqrt2(n) requires n >= 4");
         AcnDyn result(n);
         result.c_[n / 4] = Int(1);
         result.c_[3 * n / 4] = Int(-1);
@@ -181,9 +184,9 @@ public:
         return result;
     }
 
-    /// 1/sqrt(2).
+    /// 1/sqrt(2); std::invalid_argument if n < 4, like sqrt2(n).
     static AcnDyn inv_sqrt2(u32 n) {
-        ACN_ASSERT(n >= 4);
+        ACN_REQUIRE(n >= 4, std::invalid_argument, "acn: inv_sqrt2(n) requires n >= 4");
         AcnDyn result(n);
         result.c_[0] = Int(1);
         result.k_ = 1;
@@ -242,20 +245,8 @@ public:
     }
 
     /// True iff this value is a rational integer.
-    // See Acn<N,Int>::is_integer for why k==0 alone is not the right test.
-    bool is_integer() const {
-        if (is_zero())
-            return true;
-        if (k_ > 0)
-            return false;
-        std::vector<Int> scaled(c_, c_ + n_);
-        if (k_ < 0)
-            apply_sqrt2_power(scaled, -static_cast<long long>(k_));
-        for (u32 j = 1; j < n_; ++j)
-            if (!scaled[j].is_zero())
-                return false;
-        return true;
-    }
+    // See Acn<N,Int>::is_integer for why this is the right test.
+    bool is_integer() const { return is_rational() && k_ <= 0; }
 
     /// True iff this value is a (dyadic) rational number.
     // See Acn<N,Int>::is_rational for the reasoning.
@@ -395,17 +386,31 @@ public:
         align_and_combine(d, a, b, /*subtract=*/true);
     }
 
-    /// d = a * b, allocation-free (n <= kInlineN); d must not alias a or b.
+    /// d = a * b, allocation-free (n <= kInlineN); safe if d aliases a or b.
     friend void mul_into(AcnDyn& d, const AcnDyn& a, const AcnDyn& b) {
-        ACN_ASSERT(&d != &a && &d != &b);
         ACN_ASSERT(a.n_ == b.n_);
         ACN_STAT_INC(mul_count);
         const ScaleExp k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
-        if (d.n_ != a.n_) {
-            d.release();
-            d.allocate_zeroed(a.n_);
+        const u32 n = a.n_;
+        if (&d == &a || &d == &b) {
+            // ring::mul clears its output before it reads the inputs, so
+            // an aliased product goes through scratch. a and b are not read
+            // after it.
+            auto product = detail::scratch_span<Int, detail::ScratchTag::MulProduct>(n);
+            ring::mul<Int>(product, a.coeff_span(), b.coeff_span());
+            if (d.n_ != n) {
+                d.release();
+                d.allocate_zeroed(n);
+            }
+            for (u32 i = 0; i < n; ++i)
+                d.c_[i] = product[i];
+        } else {
+            if (d.n_ != n) {
+                d.release();
+                d.allocate_zeroed(n);
+            }
+            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
         }
-        ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
         d.k_ = k;
         d.canonicalize_self();
     }
@@ -426,17 +431,38 @@ public:
         // resize -- matching add_into/align_and_combine's own
         // ACN_ASSERT(a.n_ == b.n_) contract.
         ACN_ASSERT(d.n_ == a.n_);
+        // As in Acn<N,Int>::fma_into, a zero term or a zero accumulator
+        // takes no part in the scale alignment.
+        if (a.is_zero() || b.is_zero())
+            return;  // d + 0 == d
         u32 n = a.n_;
+        ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
+        if (d.is_zero()) {
+            // 0 + a*b == a*b, computed into d as mul_into does. A zero d
+            // has no value to keep, so like mul_into this resizes it if a
+            // precision mismatch got past the assert above (Release). d is
+            // zero and a, b are not, so d aliases neither.
+            if (d.n_ != n) {
+                d.release();
+                d.allocate_zeroed(n);
+            }
+            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+            d.k_ = product_k;
+            d.canonicalize_self();
+            return;
+        }
         auto product = detail::scratch_span<Int, detail::ScratchTag::FmaProduct>(n);
         ring::mul<Int>(product, a.coeff_span(), b.coeff_span());
-        ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);
 
         auto dc = detail::scratch_span<Int, detail::ScratchTag::FmaAccumulator>(n);
         for (u32 i = 0; i < n; ++i)
             dc[i] = d.c_[i];
         ScaleExp target_k = std::max(d.k_, product_k);
-        apply_sqrt2_power(dc, detail::scale_exp_distance(target_k, d.k_));
-        apply_sqrt2_power(product, detail::scale_exp_distance(target_k, product_k));
+        const long long distance_d = detail::scale_exp_distance(target_k, d.k_);
+        const long long distance_product = detail::scale_exp_distance(target_k, product_k);
+        require_even_gap(n, distance_d, distance_product);
+        apply_sqrt2_power(dc, distance_d);
+        apply_sqrt2_power(product, distance_product);
 
         ring::add<Int>(d.coeff_span(), std::span<const Int>(dc), std::span<const Int>(product));
         d.k_ = target_k;
@@ -455,16 +481,19 @@ public:
         return AcnDyn::from_coeffs(target_n, dst, k_);
     }
 
-    /// Inverse of widen(); nullopt if not in R_target_n's image.
-    // n_ must be a multiple of target_n. Succeeds iff every coefficient
-    // outside the sublattice (index not a multiple of n_/target_n) is zero.
+    /// Inverse of widen(): the value at precision target_n, or nullopt if it
+    /// is not in widen's image (not representable at target_n).
+    // n_ must be a multiple of target_n. A value in the image has every
+    // coefficient outside the sublattice (index not a multiple of
+    // n_/target_n) zero, except from n_ >= 4 to target_n = 2 (see
+    // Acn<N,Int>::narrow_off_sublattice).
     std::optional<AcnDyn> narrow(u32 target_n) const {
         ACN_ASSERT(n_ % target_n == 0);
         ACN_STAT_INC(narrow_calls);
         u32 stride = n_ / target_n;
         for (u32 j = 0; j < n_; ++j)
             if (j % stride != 0 && !c_[j].is_zero())
-                return std::nullopt;
+                return narrow_off_sublattice(target_n);
         std::vector<Int> dst(target_n, Int{});
         for (u32 j = 0; j < target_n; ++j)
             dst[j] = c_[j * stride];
@@ -472,11 +501,30 @@ public:
     }
 
 private:
+    // See Acn<N,Int>::narrow_off_sublattice: only a value narrowed from
+    // n_ >= 4 to 2 can be in widen's image with its numerator off the
+    // sublattice, as v / sqrt(2) for v = (a - b, a + b) in Z[i], where a
+    // and b are its coefficients at indices n_/4 and 3n_/4. nullopt at the
+    // maximum k, where k + 1 does not fit.
+    std::optional<AcnDyn> narrow_off_sublattice(u32 target_n) const {
+        if (target_n != 2 || n_ < 4)
+            return std::nullopt;
+        const u32 q = n_ / 4;
+        for (u32 j = 0; j < n_; ++j)
+            if (j != q && j != 3 * q && !c_[j].is_zero())
+                return std::nullopt;
+        ScaleExp k;
+        if (__builtin_add_overflow(k_, 1, &k))
+            return std::nullopt;
+        const std::array<Int, 2> v{c_[q] - c_[3 * q], c_[q] + c_[3 * q]};
+        return AcnDyn::from_coeffs(2, std::span<const Int>(v), k);
+    }
+
     // Multiplies coefficients by sqrt(2)^delta, delta >= 0, staying in R_n.
     // `coeffs` is mutated in place (via the Sqrt2Rotated/Sqrt2Scratch
     // scratch slots) rather than reassigned wholesale, since it's now a
-    // span borrowed from some other scratch slot (or from is_integer's own
-    // local vector) rather than an owned std::vector.
+    // span borrowed from some other scratch slot rather than an owned
+    // std::vector.
     static void apply_sqrt2_power(std::span<Int> coeffs, long long delta) {
         if (delta == 0)
             return;
@@ -489,7 +537,7 @@ private:
                     value = value.shift_left(1);
         }
         if (delta % 2 != 0) {
-            ACN_ASSERT(n >= 4);
+            ACN_ASSERT(n >= 4);  // checked by the caller (require_even_gap)
             auto rotated = detail::scratch_span<Int, detail::ScratchTag::Sqrt2Rotated>(n);
             auto scratch = detail::scratch_span<Int, detail::ScratchTag::Sqrt2Scratch>(n);
             ring::mul_by_sqrt2<Int>(rotated, std::span<const Int>(coeffs), scratch);
@@ -498,8 +546,46 @@ private:
         }
     }
 
+    // For n < 4 an odd alignment raises std::domain_error: the sum is not
+    // representable at that precision (see Acn<N,Int>::apply_sqrt2_power).
+    // The callers check it once, before anything is shifted; one of the two
+    // distances is 0.
+    static void require_even_gap(u32 n, long long distance_a, long long distance_b) {
+        ACN_REQUIRE(n >= 4 || ((distance_a | distance_b) & 1) == 0, std::domain_error,
+                    "acn: sum not representable at n < 4 (scale exponents differ by an odd amount; "
+                    "widen to n >= 4)");
+    }
+
+    // d = src, or d = -src: the result of an add/sub with a zero operand.
+    // Like the full path, it reuses d's storage when the precision already
+    // matches. Safe if d aliases src.
+    static void assign_operand(AcnDyn& d, const AcnDyn& src, bool negate) {
+        if (d.n_ != src.n_) {
+            d.release();
+            d.allocate_zeroed(src.n_);
+        }
+        if (negate) {
+            for (u32 i = 0; i < d.n_; ++i)
+                d.c_[i] = -src.c_[i];
+        } else if (&d != &src) {
+            for (u32 i = 0; i < d.n_; ++i)
+                d.c_[i] = src.c_[i];
+        }
+        d.k_ = src.k_;
+    }
+
     static void align_and_combine(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, bool subtract) {
         ACN_ASSERT(a.n_ == b.n_);
+        // See Acn<N,Int>::align_and_combine: zero takes no part in the
+        // alignment.
+        if (b.is_zero()) {
+            assign_operand(d, a, /*negate=*/false);
+            return;
+        }
+        if (a.is_zero()) {
+            assign_operand(d, b, /*negate=*/subtract);
+            return;
+        }
         u32 n = a.n_;
         auto ca = detail::scratch_span<Int, detail::ScratchTag::AlignCa>(n);
         auto cb = detail::scratch_span<Int, detail::ScratchTag::AlignCb>(n);
@@ -512,6 +598,7 @@ private:
         const long long distance_b = detail::scale_exp_distance(target_k, b.k_);
         ACN_STAT_INC(scale_alignment_calls);
         ACN_STAT_ADD(scale_alignment_total_distance, distance_a + distance_b);
+        require_even_gap(n, distance_a, distance_b);
         apply_sqrt2_power(ca, distance_a);
         apply_sqrt2_power(cb, distance_b);
 
@@ -540,12 +627,16 @@ class NumberContext {
     u32 n_;
 
 public:
-    explicit NumberContext(u32 n) : n_(n) { ACN_ASSERT(n > 0); }
+    /// std::invalid_argument if n is 0.
+    explicit NumberContext(u32 n) : n_(n) {
+        ACN_REQUIRE(n > 0, std::invalid_argument, "acn: NumberContext precision n must be positive");
+    }
 
     u32 precision() const { return n_; }
 
     AcnDyn<Int> zero() const { return AcnDyn<Int>::zero(n_); }
     AcnDyn<Int> one() const { return AcnDyn<Int>::one(n_); }
+    // imag, sqrt2 and inv_sqrt2 throw like AcnDyn's for a too small n.
     AcnDyn<Int> imag() const { return AcnDyn<Int>::imag(n_); }
     AcnDyn<Int> sqrt2() const { return AcnDyn<Int>::sqrt2(n_); }
     AcnDyn<Int> inv_sqrt2() const { return AcnDyn<Int>::inv_sqrt2(n_); }
