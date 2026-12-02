@@ -469,13 +469,16 @@ TEST_CASE("to_complex and to_interval scale 1/sqrt2^2000 exactly", "[interval]")
 
 TEST_CASE("to_complex and to_interval of a Checked<i64> value near DBL_MAX are finite", "[interval]") {
     // (sqrt2 - 1)^7 * sqrt2^2050 = (169 sqrt2 - 239) * 2^1025 ~ 7.52e305:
-    // pow(1/sqrt2, -2050) alone overflowed to inf.
+    // pow(1/sqrt2, -2050) alone overflowed to inf. The reference is
+    // 2^1025 / (239 + 169 sqrt2), the same number ((169 sqrt2)^2 - 239^2 =
+    // 1): 2^1025 itself overflows where long double is binary64, and
+    // 169 sqrt2 - 239 loses 17 bits to cancellation.
     const Acn4 s = Acn4::sqrt2() - Acn4::one();
     Acn4 u = Acn4::one();
     for (int i = 0; i < 7; ++i)
         u = u * s;
     const Acn4 x = u.scale(2050);
-    const double exact = static_cast<double>((169.0L * std::sqrt(2.0L) - 239.0L) * std::ldexp(1.0L, 1025));
+    const double exact = static_cast<double>(std::ldexp(1.0L / (239.0L + 169.0L * std::sqrt(2.0L)), 1025));
     const auto z = x.to_complex();
     REQUIRE(std::abs(z.real() / exact - 1.0) < 1e-9);
     REQUIRE(z.imag() == 0.0);
