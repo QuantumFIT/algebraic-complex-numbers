@@ -25,7 +25,7 @@ TEST_CASE("BigInt::from_mpz copies the value of an existing mpz_t", "[bigint]") 
     mpz_set_si(z, 7);  // b is a copy, not a view
     mpz_clear(z);
     REQUIRE(b.to_string() == "-123456789012345678901234567890");
-    REQUIRE(*BigInt::parse("-123456789012345678901234567890") == b);
+    REQUIRE(BigInt::parse("-123456789012345678901234567890") == b);
 }
 
 TEST_CASE("BigInt basic arithmetic", "[bigint]") {
