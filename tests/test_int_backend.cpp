@@ -1,6 +1,8 @@
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <random>
+#include <string>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -182,6 +184,53 @@ TEST_CASE("Checked<i64>::parse rejects out-of-range numbers and flags them", "[i
     REQUIRE(CheckedI64::parse("-0")->value() == 0);
     REQUIRE(CheckedI64::parse("00000000000000000000000000042")->value() == 42);
     REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
+// Review of #11: for a Word narrower than int the range limit was computed
+// in int, so Checked<int16_t> read "40000" as -25536 and rejected every
+// negative number.
+template <class Word>
+void check_narrow_parse() {
+    using C = acn::Checked<Word>;
+    constexpr long long lo = std::numeric_limits<Word>::min();
+    constexpr long long hi = std::numeric_limits<Word>::max();
+    std::vector<long long> values;
+    for (long long d = -3; d <= 3; ++d) {
+        values.push_back(lo + d);
+        values.push_back(hi + d);
+        values.push_back(d);
+    }
+    for (long long v = lo; v <= hi; v += (hi - lo) / 1000 + 1)
+        values.push_back(v);
+    for (const long long v : values) {
+        const std::string text = std::to_string(v);
+        INFO(text);
+        C::clear_overflow();
+        const auto parsed = C::parse(text);
+        if (v < lo || v > hi) {
+            REQUIRE_FALSE(parsed.has_value());
+            REQUIRE(C::overflow_seen());
+        } else {
+            REQUIRE(parsed.has_value());
+            REQUIRE(static_cast<long long>(parsed->value()) == v);
+            REQUIRE_FALSE(C::overflow_seen());
+        }
+    }
+    // 2^bits - 1 and 2^bits, whose low bits read back as -1 and 0 in Word.
+    for (const std::string& text : {std::to_string(2 * hi + 1), std::to_string(2 * hi + 2),
+                                    std::to_string(-(2 * hi + 1)), std::string("99999999999")}) {
+        INFO(text);
+        C::clear_overflow();
+        REQUIRE_FALSE(C::parse(text).has_value());
+        REQUIRE(C::overflow_seen());
+    }
+    C::clear_overflow();
+}
+
+TEST_CASE("Checked<Word>::parse range-checks a Word narrower than int", "[int_backend][overflow]") {
+    check_narrow_parse<std::int8_t>();
+    check_narrow_parse<std::int16_t>();
+    check_narrow_parse<std::int32_t>();
 }
 
 TEST_CASE("Checked<i64>::parse rejects malformed text without flagging", "[int_backend]") {

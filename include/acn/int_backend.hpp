@@ -262,7 +262,10 @@ public:
         if (start >= text.size())
             return std::nullopt;
         // Unsigned holds every magnitude up to max + 1 (the magnitude of min).
-        const Unsigned limit = static_cast<Unsigned>(~Unsigned(0) >> 1) + (negative ? 1u : 0u);
+        // Each step is cast back to Unsigned: a Word narrower than int
+        // promotes to int, where ~Unsigned(0) is -1.
+        const Unsigned max_magnitude = static_cast<Unsigned>(static_cast<Unsigned>(~Unsigned(0)) >> 1);
+        const Unsigned limit = static_cast<Unsigned>(max_magnitude + (negative ? 1u : 0u));
         Unsigned magnitude = 0;
         bool out_of_range = false;
         for (std::size_t i = start; i < text.size(); ++i) {
