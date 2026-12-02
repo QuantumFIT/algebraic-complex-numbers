@@ -197,23 +197,28 @@ TEST_CASE("EchelonBasis<AcnDyn> with entries at mixed precisions matches Echelon
         for (int r = 0; r < 6; ++r) {
             std::vector<Acn4> fixed_row(width);
             std::vector<Dyn> dynamic_row(width);
-            const int kind = pick_kind(rng);
-            for (std::size_t j = 0; j < width; ++j) {
-                if (kind == 0 || fixed_rows.size() < 2) {  // a random row
-                    std::tie(fixed_row[j], dynamic_row[j]) = random_entry();
-                } else {  // a combination x * row_a + y * row_b of earlier rows
-                    const auto [x, xd] = random_entry();
-                    const auto [y, yd] = random_entry();
-                    const std::size_t a = rng() % fixed_rows.size(), b = rng() % fixed_rows.size();
+            const bool combination = pick_kind(rng) != 0 && fixed_rows.size() >= 2;
+            if (combination) {  // x * row_a + y * row_b of earlier rows
+                const auto [x, xd] = random_entry();
+                const auto [y, yd] = random_entry();
+                const std::size_t a = rng() % fixed_rows.size(), b = rng() % fixed_rows.size();
+                for (std::size_t j = 0; j < width; ++j) {
                     fixed_row[j] = x * fixed_rows[a][j] + y * fixed_rows[b][j];
                     dynamic_row[j] = xd * dynamic_rows[a][j] + yd * dynamic_rows[b][j];
                 }
-                REQUIRE(dynamic_row[j] == Dyn::from_coeffs(4, fixed_row[j].coeffs(), fixed_row[j].scale_exp()));
+            } else {  // a random row
+                for (std::size_t j = 0; j < width; ++j)
+                    std::tie(fixed_row[j], dynamic_row[j]) = random_entry();
             }
+            for (std::size_t j = 0; j < width; ++j)
+                REQUIRE(dynamic_row[j] == Dyn::from_coeffs(4, fixed_row[j].coeffs(), fixed_row[j].scale_exp()));
             fixed_rows.push_back(fixed_row);
             dynamic_rows.push_back(dynamic_row);
             INFO("trial " << trial << ", row " << r);
-            REQUIRE(dynamic.insert(dynamic_row) == fixed.insert(fixed_row));
+            const auto fixed_index = fixed.insert(fixed_row);
+            REQUIRE(dynamic.insert(dynamic_row) == fixed_index);
+            if (combination)  // in the span of the rows inserted before it
+                REQUIRE_FALSE(fixed_index.has_value());
         }
         REQUIRE(dynamic.rank() == fixed.rank());
         for (std::size_t i = 0; i < fixed.rank(); ++i)
