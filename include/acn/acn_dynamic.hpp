@@ -319,8 +319,10 @@ public:
     /// Builds sum(coeffs[j]*omega^j) / sqrt2^k from machine-word
     /// coefficients; std::invalid_argument unless there are n of them.
     static AcnDyn from_ints(u32 n, std::span<const i64> coeffs, ScaleExp k) {
-        AcnDyn result(n);
+        // The count first, so that a mismatch does not allocate n
+        // coefficients (or fail to). The constructor then checks n.
         ACN_REQUIRE(coeffs.size() == n, std::invalid_argument, "acn: from_ints(n, coeffs, k) needs n coefficients");
+        AcnDyn result(n);
         for (u32 i = 0; i < n; ++i)
             result.c_[i] = Int(coeffs[i]);
         result.k_ = k;
@@ -332,8 +334,9 @@ public:
     // Like from_ints, but takes already-Int-typed coefficients (needed when
     // Int is BigInt and a coefficient may not fit in i64).
     static AcnDyn from_coeffs(u32 n, std::span<const Int> coeffs, ScaleExp k) {
-        AcnDyn result(n);
+        // The count first, as in from_ints.
         ACN_REQUIRE(coeffs.size() == n, std::invalid_argument, "acn: from_coeffs(n, coeffs, k) needs n coefficients");
+        AcnDyn result(n);
         for (u32 i = 0; i < n; ++i)
             result.c_[i] = coeffs[i];
         result.k_ = k;

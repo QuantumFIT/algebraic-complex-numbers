@@ -2,6 +2,7 @@
 // executable: the replacement operator new and delete below apply to the
 // whole program.
 
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -9,6 +10,7 @@
 #include <new>
 #include <numbers>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -22,8 +24,13 @@ namespace {
 // well, so tests arm it only around the operation under test.
 long fail_countdown = -1;
 std::size_t allocation_count = 0;
+// When nonzero, every allocation of more than this many bytes throws
+// std::bad_alloc.
+std::size_t fail_above = 0;
 
 void* counted_allocate(std::size_t size) {
+    if (fail_above != 0 && size > fail_above)
+        throw std::bad_alloc();
     if (fail_countdown == 0) {
         fail_countdown = -1;
         throw std::bad_alloc();
@@ -257,4 +264,34 @@ TEST_CASE("to_complex and to_interval cache no roots above kMaxRootTable", "[dyn
              3.0 * std::complex<double>(-std::sin(angle), std::cos(angle))) / 2.0;
         REQUIRE(std::abs(z - expected) < 1e-15);
     }
+}
+
+// Review of #19 (CodeRabbit on PR #56): from_ints and from_coeffs
+// allocated the n coefficients before they checked that there are n, so a
+// mismatch at a large n raised std::bad_alloc if that allocation failed,
+// instead of std::invalid_argument.
+TEST_CASE("AcnDyn from_ints and from_coeffs check the coefficient count before allocating", "[dynamic][alloc]") {
+    const std::array<i64, 1> one_int{1};
+    const std::array<acn::CheckedI64, 1> one_coeff{acn::CheckedI64(1)};
+    const std::vector<i64> ints_1024(1024, 1);
+    enum Outcome { kNothing, kInvalidArgument, kBadAlloc };
+    // What make() raises while every allocation above 1 KiB fails. n = 1024
+    // coefficients take 8 KiB.
+    auto outcome = [](auto make) {
+        Outcome result = kNothing;
+        fail_above = 1024;
+        try {
+            (void)make();
+        } catch (const std::invalid_argument&) {
+            result = kInvalidArgument;
+        } catch (const std::bad_alloc&) {
+            result = kBadAlloc;
+        }
+        fail_above = 0;
+        return result;
+    };
+    REQUIRE(outcome([&] { return Dyn::from_ints(1024, one_int, 0); }) == kInvalidArgument);
+    REQUIRE(outcome([&] { return Dyn::from_coeffs(1024, one_coeff, 0); }) == kInvalidArgument);
+    REQUIRE(outcome([&] { return Dyn::from_ints(1024, ints_1024, 0); }) == kBadAlloc);  // the count matches
+    REQUIRE(outcome([&] { return Dyn::from_ints(3, one_int, 0); }) == kInvalidArgument);
 }
