@@ -504,7 +504,8 @@ private:
     // See Acn<N,Int>::narrow_off_sublattice: only a value narrowed from
     // n_ >= 4 to 2 can be in widen's image with its numerator off the
     // sublattice, as v / sqrt(2) for v = (a - b, a + b) in Z[i], where a
-    // and b are its coefficients at indices n_/4 and 3n_/4.
+    // and b are its coefficients at indices n_/4 and 3n_/4. nullopt at the
+    // maximum k, where k + 1 does not fit.
     std::optional<AcnDyn> narrow_off_sublattice(u32 target_n) const {
         if (target_n != 2 || n_ < 4)
             return std::nullopt;
@@ -512,7 +513,9 @@ private:
         for (u32 j = 0; j < n_; ++j)
             if (j != q && j != 3 * q && !c_[j].is_zero())
                 return std::nullopt;
-        const ScaleExp k = detail::scale_exp_add(k_, 1);
+        ScaleExp k;
+        if (__builtin_add_overflow(k_, 1, &k))
+            return std::nullopt;
         const std::array<Int, 2> v{c_[q] - c_[3 * q], c_[q] + c_[3 * q]};
         return AcnDyn::from_coeffs(2, std::span<const Int>(v), k);
     }
