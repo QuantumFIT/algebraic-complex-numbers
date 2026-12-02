@@ -598,6 +598,54 @@ TEST_CASE("Checked<Word> decodes exactly the coefficient varints that fit and fl
 #endif
 }
 
+// A coefficient beyond i64 asks for a BigInt retry only if that retry can
+// succeed: a value whose canonical k is below the minimum is malformed, so
+// the versioned decoders do not set the flag for it. Canonicalizing lowers
+// k by 2t + s (t shared trailing zeros, s the sqrt(2) step).
+TEST_CASE("the versioned decoders flag no BigInt retry for a canonical k out of range", "[format][overflow]") {
+    const Bytes zero{0};
+    Bytes two_63(9, 0x80);  // zigzag(2^63) = 2^64
+    two_63.push_back(0x02);
+    Bytes minus_two_64(9, 0xff);  // zigzag(-2^64) = 2^65 - 1
+    minus_two_64.push_back(0x03);
+    // k in i128: with ACN_SCALE_EXP_64, k_min - 1 and 0 - k_min leave i64.
+    const acn::i128 k_min = std::numeric_limits<acn::ScaleExp>::min();
+    const struct {
+        std::vector<Bytes> c;
+        i64 reduction;  // 2t + s
+    } cases[] = {
+        {{two_63, zero, zero, zero}, 126},          // t = 63
+        {{two_63, zero, two_63, zero}, 127},        // t = 63, s = 1
+        {{minus_two_64, zero, zero, zero}, 128},    // t = 64
+        {{two_63, varint_of(2), zero, zero}, 0},    // c1 = 1: t = 0
+        {{minus_two_64, zero, two_63, zero}, 126},  // t = 63: c0 / 2^t even, c2 / 2^t odd
+    };
+    for (const auto& c : cases)
+        for (const acn::i128 k : {k_min, k_min + c.reduction - 1, k_min + c.reduction, acn::i128{0}}) {
+            if (k < k_min)
+                continue;
+            const Bytes bytes = versioned_bytes(c.c, static_cast<i64>(k));
+            const bool retry = k - k_min >= c.reduction;  // the canonical k is in range
+            INFO("2t + s = " << c.reduction << ", k = min + " << static_cast<std::uint64_t>(k - k_min));
+            CheckedI64::clear_overflow();
+            REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(bytes).has_value());
+            REQUIRE(CheckedI64::overflow_seen() == retry);
+            CheckedI64::clear_overflow();
+            REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(bytes).has_value());
+            REQUIRE(CheckedI64::overflow_seen() == retry);
+            // A flag the caller had set stays set.
+            CheckedI64::mark_overflow();
+            REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(bytes).has_value());
+            REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(bytes).has_value());
+            REQUIRE(CheckedI64::overflow_seen());
+            CheckedI64::clear_overflow();
+#if defined(ACN_WITH_GMP)
+            REQUIRE(acn::deserialize<4, acn::BigInt>(bytes).has_value() == retry);
+            REQUIRE(acn::deserialize_dyn<acn::BigInt>(bytes).has_value() == retry);
+#endif
+        }
+}
+
 // The unversioned decimal form that serialize() wrote before #54 still
 // decodes, to the same value as the versioned form of it.
 TEST_CASE("the decoders still read the unversioned binary form", "[format]") {

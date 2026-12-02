@@ -636,7 +636,8 @@ The decoders (`parse`, `parse_dyn`, `deserialize`, `deserialize_dyn` in `format.
 take untrusted input and never throw on it:
 
 - Malformed input is `std::nullopt` and does not touch the overflow flag. That includes
-  a `k` outside `ScaleExp`, as written or after canonicalizing; an `n` or `k` varint
+  a `k` outside `ScaleExp`, as written or after canonicalizing (with one exception in
+  the text and unversioned binary forms, see the next item); an `n` or `k` varint
   longer than 10 bytes or beyond 64 bits; in the versioned binary form, an unknown
   version and a varint that is not minimal; an `AcnDyn` precision that
   `is_valid_precision` rejects;
@@ -644,7 +645,12 @@ take untrusted input and never throw on it:
   ASCII whitespace and a `#` comment. Coefficients are `-?[0-9]+` (no `+`, no
   whitespace), for every backend.
 - A well-formed coefficient that a `Checked` backend cannot hold is `std::nullopt` *and*
-  sets that backend's overflow flag, so a driver can retry with `BigInt`.
+  sets that backend's overflow flag, so a driver can retry with `BigInt`. In the
+  versioned binary form, a value whose canonical `k` is out of range is malformed even
+  then, and does not set the flag (the decoders work out the canonical `k` from the
+  bytes). The text form and the unversioned binary form check the canonical `k` only
+  after parsing every coefficient, so for them such a value sets the flag and the
+  `BigInt` retry returns `std::nullopt`.
 - The binary decoders allocate only in proportion to the input, whatever sizes it
   claims.
 - The text form writes `k` with `std::to_chars`, so it does not depend on the stream's

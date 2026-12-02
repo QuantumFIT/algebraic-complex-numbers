@@ -42,10 +42,17 @@
 // or after canonicalizing, is nullopt too. A well-formed coefficient that a
 // Checked<Word> backend cannot hold is nullopt and sets its overflow flag,
 // so a driver can retry with BigInt; malformed input never sets the flag.
+// In the versioned binary form that includes a value whose canonical k is
+// out of range, which the decoders work out from the bytes when a
+// coefficient does not fit. The text form and the unversioned binary form
+// check the canonical k only after all coefficients have been parsed, so
+// for them such a value sets the flag, and the BigInt retry is nullopt.
 // An AcnDyn precision must be valid (AcnDyn<Int>::is_valid_precision: a
 // power of two of at most 2^30); any other is nullopt.
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <concepts>
 #include <cstddef>
@@ -296,19 +303,26 @@ struct ZigzagCodec<Checked<Word>> {
 
     // z fits in Unsigned iff c fits in Word (zigzag is a bijection). The
     // varint is minimal, so a group at bit kBits or above is nonzero.
-    static std::optional<Checked<Word>> read(std::span<const std::uint8_t> bytes) {
+    // nullopt, without the overflow flag, if c does not fit: the decoders
+    // decide whether to set it (see decode_varint_coefficients).
+    static std::optional<Checked<Word>> read_unflagged(std::span<const std::uint8_t> bytes) {
         Unsigned z = 0;
         for (std::size_t i = 0; i < bytes.size(); ++i) {
             const Unsigned group = static_cast<Unsigned>(bytes[i] & 0x7f);
             const std::size_t shift = 7 * i;
-            if (shift >= kBits || (kBits - shift < 7 && (group >> (kBits - shift)) != 0)) {
-                Checked<Word>::mark_overflow();
+            if (shift >= kBits || (kBits - shift < 7 && (group >> (kBits - shift)) != 0))
                 return std::nullopt;
-            }
             z = static_cast<Unsigned>(z | static_cast<Unsigned>(group << shift));
         }
         const auto negative_mask = static_cast<Unsigned>(Unsigned(0) - (z & 1u));
         return Checked<Word>(static_cast<Word>(static_cast<Unsigned>(z >> 1) ^ negative_mask));
+    }
+
+    static std::optional<Checked<Word>> read(std::span<const std::uint8_t> bytes) {
+        auto value = read_unflagged(bytes);
+        if (!value)
+            Checked<Word>::mark_overflow();
+        return value;
     }
 };
 
@@ -351,16 +365,118 @@ std::vector<std::uint8_t> encode_versioned(std::span<const Int> c, ScaleExp k) {
     return out;
 }
 
-// Decodes out.size() coefficient varints from pos on, which
-// well_formed_varints() accepted; false (and the overflow flag set) if Int
-// cannot hold one. The input is well-formed, so that is the only failure.
+// The trailing zero bits of |c| for the minimal varint at pos of a nonzero
+// c's zigzag z = 2|c| - (c < 0), with size its size: z's lowest bit is
+// c < 0, and |c| = (z + (c < 0)) / 2, so they are one less than the run of
+// trailing bits of z equal to its lowest. The varint is minimal, so a run
+// of zeros ends within it.
+inline std::uint64_t varint_coefficient_ctz(const std::vector<std::uint8_t>& in, std::size_t pos, std::size_t size) {
+    const bool negative = (in[pos] & 1) != 0;
+    std::uint64_t run = 0;
+    for (std::size_t i = pos; i < pos + size; ++i) {
+        const unsigned group = negative ? ~unsigned{in[i]} & 0x7fu : in[i] & 0x7fu;
+        if (group != 0)
+            return run + static_cast<std::uint64_t>(std::countr_zero(group)) - 1;
+        run += 7;
+    }
+    return run - 1;  // negative, with z = 2^run - 1
+}
+
+// Whether the canonical k of the value that the n coefficient varints from
+// pos on (well_formed_varints() accepted them) and k encode is in
+// ScaleExp's range, worked out from the bytes, so also for coefficients that
+// Int cannot hold. Canonicalizing lowers k by 2t + s: t is the trailing zero
+// bits all nonzero coefficients share, and s = 1 iff n >= 4 and
+// c[j] / 2^t and c[j + n/2] / 2^t have the same parity for every j < n/2
+// (sqrt2_divides); c[j] / 2^t is odd iff c[j] has exactly t trailing zeros.
+// Zero keeps k = 0. For decode_varint_coefficients, off the hot path.
+ACN_COLD inline bool canonical_k_in_range(const std::vector<std::uint8_t>& in, std::size_t pos, std::size_t n,
+                                          ScaleExp k) {
+    constexpr std::uint64_t kZero = std::numeric_limits<std::uint64_t>::max();
+    auto ctz_at = [&in](std::size_t at, std::size_t size) {
+        return in[at] == 0 ? kZero : varint_coefficient_ctz(in, at, size);
+    };
+    std::uint64_t t = kZero;
+    std::size_t half_pos = pos;  // the varint of c[n/2]
+    for (std::size_t j = 0, at = pos; j < n; ++j) {
+        if (j == n / 2)
+            half_pos = at;
+        const std::size_t size = varint_size(in, at);
+        t = std::min(t, ctz_at(at, size));
+        at += size;
+    }
+    if (t == kZero)
+        return true;
+    bool sqrt2_step = n >= 4;
+    for (std::size_t j = 0, low = pos, high = half_pos; sqrt2_step && j < n / 2; ++j) {
+        const std::size_t low_size = varint_size(in, low), high_size = varint_size(in, high);
+        sqrt2_step = (ctz_at(low, low_size) == t) == (ctz_at(high, high_size) == t);
+        low += low_size;
+        high += high_size;
+    }
+    // k - min, which fits in 64 unsigned bits for a 32- or 64-bit ScaleExp.
+    const std::uint64_t room =
+        static_cast<std::uint64_t>(k) - static_cast<std::uint64_t>(std::numeric_limits<ScaleExp>::min());
+    return t <= room / 2 && 2 * t + (sqrt2_step ? 1 : 0) <= room;
+}
+
+// A codec whose read_unflagged() rejects a value Int cannot hold without
+// setting the overflow flag (Checked<Word>'s).
 template <class Int>
-bool decode_varint_coefficients(std::span<Int> out, const std::vector<std::uint8_t>& in, std::size_t pos) {
+concept UnflaggedZigzagCodec = requires(std::span<const std::uint8_t> bytes) {
+    { ZigzagCodec<Int>::read_unflagged(bytes) } -> std::same_as<std::optional<Int>>;
+};
+
+// decode_varint_coefficients() after Int could not hold a coefficient of
+// the versioned encoding in: the overflow flag is to be set, so that a
+// driver retries with BigInt, unless the value's canonical k is out of
+// range, which makes the input malformed (that retry would reject it too).
+// With read_unflagged() the flag is set here, or not; otherwise Int::parse
+// has set it, and it is cleared again unless it was set before, as
+// parse_coefficients() does for a malformed text. The header is read again
+// here, so that the decoding loop keeps nothing live for this.
+template <class Int>
+ACN_COLD void flag_overflow_unless_malformed(const std::vector<std::uint8_t>& in, bool flagged_before) {
+    std::size_t pos = 0;
+    std::uint64_t n = 0;
+    ScaleExp k = 0;
+    read_versioned_header(in, pos, n, k);  // cannot fail: the decoder has read it
+    const bool retry = canonical_k_in_range(in, pos, static_cast<std::size_t>(n), k);
+    if constexpr (UnflaggedZigzagCodec<Int>) {
+        if (retry)
+            Int::mark_overflow();
+    } else if (!retry && !flagged_before) {
+        Int::clear_overflow();
+    }
+}
+
+// ZigzagCodec<Int>::read_unflagged() if it has one, else read().
+template <class Int>
+ACN_INLINE std::optional<Int> read_coefficient(std::span<const std::uint8_t> bytes) {
+    if constexpr (UnflaggedZigzagCodec<Int>)
+        return ZigzagCodec<Int>::read_unflagged(bytes);
+    else
+        return ZigzagCodec<Int>::read(bytes);
+}
+
+// Decodes out.size() coefficient varints of the versioned encoding in from
+// pos on, which well_formed_varints() accepted; false if Int cannot hold
+// one. The input is well-formed, so that is the only failure, and it sets
+// the overflow flag unless the canonical k is out of range (see
+// flag_overflow_unless_malformed). Forced inline: GCC 15 kept it out of
+// line, which cost deserialize<4, CheckedI64> about 5% more instructions.
+template <class Int>
+ACN_INLINE bool decode_varint_coefficients(std::span<Int> out, const std::vector<std::uint8_t>& in, std::size_t pos) {
+    bool flagged_before = false;
+    if constexpr (!UnflaggedZigzagCodec<Int>)
+        flagged_before = Int::overflow_seen();
     for (Int& c : out) {
         const std::size_t size = varint_size(in, pos);
-        auto value = ZigzagCodec<Int>::read(std::span<const std::uint8_t>(in.data() + pos, size));
-        if (!value)
+        auto value = read_coefficient<Int>(std::span<const std::uint8_t>(in.data() + pos, size));
+        if (!value) {
+            flag_overflow_unless_malformed<Int>(in, flagged_before);
             return false;
+        }
         c = std::move(*value);
         pos += size;
     }

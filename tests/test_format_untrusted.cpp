@@ -448,6 +448,20 @@ Input random_encoding(std::mt19937_64& rng) {
 #if defined(ACN_WITH_GMP)
     case 1: {
         std::vector<acn::BigInt> big(4);
+        if constexpr (std::is_same_v<Input, Bytes>) {
+            // Half of the time a versioned (c, k) as written, with shared
+            // trailing zeros and k near the minimum, so that canonicalizing
+            // can leave the range although a coefficient is beyond i64.
+            if (versioned && below(rng, 2) == 0) {
+                const auto shift = static_cast<int>(below(rng, 200));
+                for (auto& x : big)
+                    x = acn::BigInt(random_coefficient(rng)).shift_left(shift + static_cast<int>(below(rng, 3)));
+                const std::uint64_t reach = 2 * static_cast<std::uint64_t>(shift) + 8;  // 2t + s >= 2 * shift
+                const auto above_min = static_cast<acn::ScaleExp>(below(rng, reach));
+                const auto near_min = static_cast<acn::ScaleExp>(std::numeric_limits<acn::ScaleExp>::min() + above_min);
+                return acn::format_detail::encode_versioned<acn::BigInt>(std::span<const acn::BigInt>(big), near_min);
+            }
+        }
         for (auto& x : big)
             x = acn::BigInt(random_coefficient(rng)).shift_left(static_cast<int>(below(rng, 200))) +
                 acn::BigInt(random_coefficient(rng));
@@ -746,6 +760,7 @@ struct Fields {
     BigInt n;
     BigInt k;
     std::vector<BigInt> coeffs;
+    bool versioned = false;  // the versioned binary form
 };
 
 std::optional<BigInt> decimal(std::string_view text) {
@@ -777,6 +792,7 @@ std::optional<Fields> reference_versioned_fields(const Bytes& b) {
         return false;
     };
     Fields f;
+    f.versioned = true;
     BigInt z;
     if (!varint(f.n) || !varint(z))
         return std::nullopt;
@@ -884,21 +900,23 @@ void check_against(const std::optional<Value>& got, bool flagged, const std::opt
         REQUIRE_FALSE(flagged);
         return;
     }
+    // The canonical value, canonicalized at k = 0 so that its k cannot
+    // leave the range, then moved to the k as written (zero keeps k = 0).
+    const auto canonical = AcnDyn<BigInt>::from_coeffs(std::span<const BigInt>(f->coeffs), 0);
+    const BigInt k = canonical.is_zero() ? BigInt(0) : f->k + BigInt(canonical.scale_exp());
     if constexpr (!std::is_same_v<Int, BigInt>) {
-        // A well-formed number beyond i64: nullopt, flagged.
+        // A well-formed number beyond i64: nullopt, flagged so that a
+        // driver retries with BigInt -- but not in the versioned form if
+        // that retry would reject the canonical k (malformed input).
         if (!std::all_of(f->coeffs.begin(), f->coeffs.end(), [](const BigInt& c) { return c.fits_i64(); })) {
             REQUIRE_FALSE(got.has_value());
-            REQUIRE(flagged);
+            REQUIRE(flagged == (!f->versioned || (k_min <= k && k <= k_max)));
             return;
         }
         // Every coefficient fits, and canonicalize never flags (#27): a
         // flag here would send a driver to a needless BigInt retry.
         REQUIRE_FALSE(flagged);
     }
-    // The canonical value, canonicalized at k = 0 so that its k cannot
-    // leave the range, then moved to the k as written (zero keeps k = 0).
-    const auto canonical = AcnDyn<BigInt>::from_coeffs(std::span<const BigInt>(f->coeffs), 0);
-    const BigInt k = canonical.is_zero() ? BigInt(0) : f->k + BigInt(canonical.scale_exp());
     if (k < k_min || k > k_max) {
         REQUIRE_FALSE(got.has_value());
         return;
