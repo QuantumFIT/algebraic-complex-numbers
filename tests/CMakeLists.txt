@@ -100,7 +100,7 @@ acn_add_odr_program(odr_mixed_scale_exp odr_other_plain ACN_STATS=0 ACN_SCALE_EX
 foreach(program IN ITEMS odr_mixed_stats odr_mixed_scale_exp)
     set_target_properties(${program} PROPERTIES EXCLUDE_FROM_ALL ON EXCLUDE_FROM_DEFAULT_BUILD ON)
     add_test(NAME ${program}_fails_to_link
-        COMMAND ${CMAKE_COMMAND} --build ${PROJECT_BINARY_DIR} --target ${program} --config $<CONFIG>)
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target ${program} --config $<CONFIG>)
     set_tests_properties(${program}_fails_to_link PROPERTIES
         PASS_REGULAR_EXPRESSION "ndefined (reference to|symbol).*add_elsewhere"
         # Both run the build tool in this build tree.
