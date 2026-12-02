@@ -82,6 +82,20 @@ ACN_INLINE void set_shift_right(Int& out, const Int& a, int amount) {
         out = a.shift_right(amount);
 }
 
+// acc += a * b and acc -= a * b, as ring::mul accumulates its terms.
+template <class Int>
+ACN_INLINE void accumulate_product(Int& acc, const Int& a, const Int& b, bool subtract) {
+    if constexpr (InPlaceKernels<Int>) {
+        if (subtract)
+            acc.sub_product(a, b);
+        else
+            acc.add_product(a, b);
+    } else {
+        Int term = a * b;
+        acc = subtract ? acc - term : acc + term;
+    }
+}
+
 /// out = 0, keeping BigInt's limbs for the next value written into it
 /// (assigning Int{} would free them).
 template <class Int>
@@ -102,6 +116,29 @@ ACN_INLINE void take_value(Int& out, Int& src) noexcept {
         swap(out, src);
     } else {
         out = std::move(src);
+    }
+}
+
+// The coefficients 0, 2, 4, ... of the negacyclic product x * y (size m,
+// m even) into out (size m/2), when the odd ones are known to be zero, as
+// for x * tau(x): only the terms x[t] * y[u] with t + u even are formed.
+// out must not alias x or y.
+template <class Int>
+void even_half_of_product(std::span<Int> out, std::span<const Int> x, std::span<const Int> y) {
+    const std::size_t m = x.size();
+    ACN_ASSERT(y.size() == m && out.size() == m / 2);
+    for (auto& value : out)
+        set_zero(value);
+    for (std::size_t t = 0; t < m; ++t) {
+        if (x[t].is_zero())
+            continue;
+        for (std::size_t u = t % 2; u < m; u += 2) {
+            const std::size_t l = t + u;
+            if (l < m)
+                accumulate_product(out[l / 2], x[t], y[u], false);
+            else
+                accumulate_product(out[(l - m) / 2], x[t], y[u], true);
+        }
     }
 }
 
@@ -425,17 +462,17 @@ void norm2(std::span<Int> out, std::span<const Int> a, std::span<Int> scratch) {
     norm2<Int>(out, a);
 }
 
-/// The field norm N(a), a rational integer, nonzero iff a is. cofactor
-/// receives the product of a's other conjugates: a * cofactor == N(a).
+/// The field norm N(a) as the product of all n conjugates of a: O(n)
+/// ring multiplications, so O(n^3). field_norm computes the same values
+/// in O(n^2), and falls back to this when that overflows.
 // For n a power of two, the Galois group of Q(omega) over Q is exactly
 // the odd residues j mod 2n (n of them), and N(a) is the product of all
 // sigma_j(a): a = sigma_1(a) times the cofactor, the product over j = 3,
 // 5, ..., 2n-1. N(a) is coefficient 0 of a * cofactor; the others are
-// zero. image and product are scratch; all spans have size n, and none
-// may alias another. O(n) ring multiplications, so O(n^3): not for the
-// innermost loop. Shared by divide.hpp and is_unit().
+// zero. Same contract as field_norm.
 template <class Int>
-Int field_norm(std::span<const Int> a, std::span<Int> cofactor, std::span<Int> image, std::span<Int> product) {
+Int field_norm_by_automorphisms(std::span<const Int> a, std::span<Int> cofactor, std::span<Int> image,
+                                std::span<Int> product) {
     const std::size_t n = a.size();
     ACN_ASSERT(cofactor.size() == n && image.size() == n && product.size() == n);
     for (auto& value : cofactor)
@@ -456,6 +493,95 @@ Int field_norm(std::span<const Int> a, std::span<Int> cofactor, std::span<Int> i
     for (std::size_t t = 1; t < n; ++t)
         ACN_ASSERT(product[t].is_zero());
     return product[0];
+}
+
+/// The field norm N(a), a rational integer, nonzero iff a is. cofactor
+/// receives the product of a's other conjugates: a * cofactor == N(a).
+// Down the tower Q(omega) > Q(omega^2) > ... > Q(omega^n) = Q: with
+// tau: omega -> -omega (the automorphism j = n + 1, which negates the odd
+// coefficients and fixes Q(omega^2)), a * tau(a) lies in Z[omega^2], an
+// element of the same ring at half the precision, and its norm there is
+// N(a). So log2(n) steps x -> x * tau(x) give N(a), and the cofactor is
+// the product of the tau-images, tau_0(a) * tau_1(a * tau_0(a)) * ...
+// (each embedded back into Z[omega]); it is unique, being N(a) / a. Step
+// s costs one ring multiplication at precision n / 2^s and one sparse
+// product into the cofactor, O(n^2) in all, where the product of all n
+// conjugates (field_norm_by_automorphisms) costs O(n^3).
+//
+// The two compute different intermediate values. When the tower
+// overflows a fixed-width Int, the result comes from
+// field_norm_by_automorphisms instead (with the flag cleared first), so
+// the overflow flag is set iff it sets it, and a result the old method
+// computed exactly is computed exactly. If the flag is already set on
+// entry, nothing can be told apart and that method is used directly.
+//
+// image and product are scratch; all spans have size n, and none may
+// alias another. Not for the innermost loop. Shared by divide.hpp and
+// is_unit().
+template <class Int>
+Int field_norm(std::span<const Int> a, std::span<Int> cofactor, std::span<Int> image, std::span<Int> product) {
+    const std::size_t n = a.size();
+    ACN_ASSERT(cofactor.size() == n && image.size() == n && product.size() == n);
+    if (Int::overflow_seen()) [[unlikely]]
+        return field_norm_by_automorphisms<Int>(a, cofactor, image, product);
+    if (n == 1) {
+        cofactor[0] = Int(1);
+        return a[0];
+    }
+    // Step 0: the cofactor is tau(a), and x = a * tau(a), at precision
+    // n/2, goes to image[0, n/2).
+    for (std::size_t j = 0; j < n; ++j) {
+        if (j % 2 == 0)
+            cofactor[j] = a[j];
+        else
+            detail::set_negation(cofactor[j], a[j]);
+    }
+    detail::even_half_of_product<Int>(image.first(n / 2), a, std::span<const Int>(cofactor));
+    std::size_t m = n / 2;  // x = image[0, m) lies in Z[omega^stride]
+    std::size_t stride = 2;
+    while (m > 1) {
+        const std::span<Int> x = image.first(m);
+        const std::span<Int> tau = image.subspan(m, m);
+        for (std::size_t j = 0; j < m; ++j) {
+            if (j % 2 == 0)
+                tau[j] = x[j];
+            else
+                detail::set_negation(tau[j], x[j]);
+        }
+        // cofactor *= tau(x), whose coefficient j multiplies omega^(j * stride).
+        for (std::size_t l = 0; l < n; ++l) {
+            detail::set_product(product[l], cofactor[l], tau[0]);
+            for (std::size_t j = 1; j < m; ++j) {
+                const std::size_t shift = j * stride;
+                if (shift <= l)
+                    detail::accumulate_product(product[l], cofactor[l - shift], tau[j], false);
+                else  // omega^(l + n) = -omega^l
+                    detail::accumulate_product(product[l], cofactor[l + n - shift], tau[j], true);
+            }
+        }
+        for (std::size_t l = 0; l < n; ++l)
+            detail::take_value(cofactor[l], product[l]);
+        // x = x * tau(x), at half the precision.
+        detail::even_half_of_product<Int>(product.first(m / 2), std::span<const Int>(x), std::span<const Int>(tau));
+        for (std::size_t j = 0; j < m / 2; ++j)
+            detail::take_value(x[j], product[j]);
+        m /= 2;
+        stride *= 2;
+    }
+    if (Int::overflow_seen()) [[unlikely]] {
+        Int::clear_overflow();
+        return field_norm_by_automorphisms<Int>(a, cofactor, image, product);
+    }
+#if ACN_DEBUG
+    // a * cofactor == N(a). Its intermediate values may not fit where the
+    // tower's did, so the flag is restored (it was clear).
+    mul<Int>(product, a, std::span<const Int>(cofactor));
+    ACN_ASSERT(product[0] == image[0]);
+    for (std::size_t t = 1; t < n; ++t)
+        ACN_ASSERT(product[t].is_zero());
+    Int::clear_overflow();
+#endif
+    return image[0];
 }
 
 /// True iff norm is +-2^e: the field norm of a unit.

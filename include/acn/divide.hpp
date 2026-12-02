@@ -95,7 +95,7 @@ struct NormDivisor {
 }  // namespace detail
 
 /// a / u for a unit u (see is_unit()); std::invalid_argument if u is not
-/// a unit. O(n) for u = +-omega^j * sqrt(2)^m, O(n^3) for other units.
+/// a unit. O(n) for u = +-omega^j * sqrt(2)^m, O(n^2) for other units.
 // A monomial unit u = +-omega^j * sqrt(2)^m is inverted directly: un-rotate
 // by j (by j - n for the sign -1: -1 == omega^n, and a single rotation
 // negates only the coefficients that wrap around), un-scale by m. Any other
@@ -150,7 +150,7 @@ AcnT divide_by_unit(const AcnT& a, const AcnT& u) {
 }
 
 /// a / b via the field norm; nullopt if b doesn't evenly divide a (or
-/// b == 0). O(n^3), not for the innermost loop.
+/// b == 0). O(n^2), not for the innermost loop.
 // a / b, or nullopt if b does not evenly divide a in the ring (b == 0
 // always fails). General method: for n a power of two, the Galois group of
 // Q(zeta_2n) over Q is exactly the odd residues mod 2n (n of them); the
@@ -158,9 +158,10 @@ AcnT divide_by_unit(const AcnT& a, const AcnT& u) {
 // sigma_j(b) is a rational integer, and a/b = a * (product over sigma_j,
 // j!=1) / N(b), which is exact in the ring iff every coefficient of the
 // numerator product divides N(b) evenly, up to the power of two that moves
-// into k (detail::NormDivisor). O(n) automorphisms, each an O(n)
-// substitution combined via O(n) ring multiplications, so O(n^3) total —
-// deliberately not the innermost loop (DESIGN.md §5.3 says as much).
+// into k (detail::NormDivisor). ring::field_norm computes N(b) and the
+// cofactor down the tower of quadratic subfields in O(n^2), and the
+// quotient is one more ring multiplication: deliberately not the
+// innermost loop (DESIGN.md §5.3 says as much).
 template <class AcnT>
 std::optional<AcnT> divide_exact(const AcnT& a, const AcnT& b) {
     if constexpr (detail::RuntimePrecision<AcnT>) {

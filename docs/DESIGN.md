@@ -459,7 +459,7 @@ Let `n` be the precision and `M` the coefficient multiply cost.
 | `a.to_complex()` | §7 | `O(n)` |
 | total order `a < b` | lexicographic on `(k, c)` | `O(n)` |
 | `a.is_real()`, `is_integer()`, `is_rational()`, `is_monomial_unit()` | index/parity tests on the canonical form, no arithmetic | `O(n)` |
-| `a.is_unit()` | `O(n)` for at most one nonzero coefficient, else the field norm | `O(n^3)` |
+| `a.is_unit()` | `O(n)` for at most one nonzero coefficient, else the field norm | `O(n^2)` |
 
 ### 5.1 Scale alignment
 
@@ -500,16 +500,20 @@ source of unsoundness. The API is explicit about it:
 
 - `divide_exact(a, b) -> optional<Acn>`: succeeds iff `b` divides `a` in the ring.
   Implemented as a multiply by `conj`-products / a norm-based reduction, then a check
-  that the result has integer coefficients.
+  that the result has integer coefficients. The field norm `N(b)` and the cofactor
+  `N(b) / b` are computed down the tower of quadratic subfields (`log2 n` steps
+  `x -> x * tau(x)`, `tau: w -> -w`), `O(n^2)` in all; if that overflows a `Checked`
+  backend, they are recomputed as the product of all `n` conjugates (`O(n^3)`), so the
+  overflow flag is set only where that product sets it.
 - `divide_by_unit(a, unit)`: exact for every unit, i.e. every value whose numerator has
   field norm `+-2^e` (`is_unit()`), such as `1 + sqrt(2)`. Units of the form
   `+-w^j * sqrt(2)^m` (`is_monomial_unit()`) cost `O(n)` and cover the normalizations
   DD packages actually need (dividing a node's edge weights by the first one, when that
   first one happens to be a unit — which for Clifford+T circuits it very often is);
-  other units go through the norm, `O(n^3)`. A divisor that is not a unit raises
+  other units go through the norm, `O(n^2)`. A divisor that is not a unit raises
   `std::invalid_argument`, except when the `Checked` overflow flag is set (the divisor
   or its norm may then be wrong): it returns `a` as a placeholder, and the `BigInt`
-  retry raises. `is_unit()` itself is `O(n^3)` and can set the overflow flag for a
+  retry raises. `is_unit()` itself is `O(n^2)` and can set the overflow flag for a
   value with two or more nonzero coefficients; DD code that wants a cheap filter uses
   `is_monomial_unit()`.
 - No general field arithmetic. A tool needing `Q(zeta_{2n})` should build a rational

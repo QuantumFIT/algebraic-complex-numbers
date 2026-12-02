@@ -1,5 +1,8 @@
+#include <algorithm>
+#include <array>
 #include <limits>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -373,4 +376,178 @@ TEST_CASE("random products of units are units and divide exactly, checked agains
     check_unit_products<8, acn::BigInt>(rng, 100, 3);
     check_unit_products<16, acn::BigInt>(rng, 40, 3);
 #endif
+}
+
+namespace {
+
+// P8 (#50): ring::field_norm goes down the tower of quadratic subfields,
+// ring::field_norm_by_automorphisms multiplies all n conjugates (the old
+// method, kept as the fallback). Both return N(a) and fill the cofactor
+// N(a) / a.
+template <class Int>
+struct NormResult {
+    Int norm;
+    std::vector<Int> cofactor;
+    bool flagged = false;
+};
+
+template <class Int, bool Tower>
+NormResult<Int> norm_of(const std::vector<Int>& a, bool flag_on_entry = false) {
+    const std::size_t n = a.size();
+    std::vector<Int> cofactor(n), image(n), product(n);
+    Int::clear_overflow();
+    if (flag_on_entry) {
+        if constexpr (requires { Int::mark_overflow(); })
+            Int::mark_overflow();
+    }
+    NormResult<Int> result;
+    if constexpr (Tower)
+        result.norm = acn::ring::field_norm<Int>(a, cofactor, image, product);
+    else
+        result.norm = acn::ring::field_norm_by_automorphisms<Int>(a, cofactor, image, product);
+    result.cofactor = cofactor;
+    result.flagged = Int::overflow_seen();
+    Int::clear_overflow();
+    return result;
+}
+
+template <class Int>
+bool same_result(const NormResult<Int>& x, const NormResult<Int>& y) {
+    return x.norm == y.norm && x.cofactor == y.cofactor;
+}
+
+template <class Int>
+std::vector<Int> random_numerator(std::mt19937_64& rng, std::size_t n, i64 bound) {
+    std::uniform_int_distribution<i64> dist(-bound, bound);
+    std::vector<Int> a(n);
+    do {
+        for (auto& v : a)
+            v = (rng() % 4 == 0) ? Int(0) : Int(dist(rng));
+    } while (std::all_of(a.begin(), a.end(), [](const Int& v) { return v.is_zero(); }));
+    return a;
+}
+
+}  // namespace
+
+TEST_CASE("field_norm's tower agrees with the product of all conjugates", "[divide][norm]") {
+    std::mt19937_64 rng(5001);
+    // |N(a)| <= (sum |a_j|)^n: below 48^8 < 2^63 here. Larger n: BigInt.
+    for (std::size_t n : {1u, 2u, 4u, 8u}) {
+        for (int trial = 0; trial < 300; ++trial) {
+            const auto a = random_numerator<CheckedI64>(rng, n, 6);
+            const auto tower = norm_of<CheckedI64, true>(a);
+            const auto old = norm_of<CheckedI64, false>(a);
+            INFO("n = " << n << ", trial " << trial);
+            REQUIRE_FALSE(old.flagged);
+            REQUIRE_FALSE(tower.flagged);
+            REQUIRE(same_result(tower, old));
+            REQUIRE_FALSE(tower.norm.is_zero());
+        }
+    }
+#if defined(ACN_WITH_GMP)
+    using acn::BigInt;
+    for (std::size_t n : {1u, 2u, 4u, 8u, 16u, 32u}) {
+        for (int trial = 0; trial < (n >= 16 ? 10 : 60); ++trial) {
+            auto a = random_numerator<BigInt>(rng, n, 1000);
+            if (trial % 2 == 0)
+                a[rng() % n] = BigInt(1).shift_left(100) + BigInt(static_cast<i64>(rng() % 1000));
+            INFO("n = " << n << ", trial " << trial);
+            REQUIRE(same_result(norm_of<BigInt, true>(a), norm_of<BigInt, false>(a)));
+        }
+    }
+#endif
+}
+
+// The overflow contract: the tower falls back to the old method when it
+// overflows, so the flag is set only if the old method sets it, and the
+// result is the old one bit for bit whenever the old method computes it
+// without overflowing (or the flag is set). The one difference: the tower
+// may compute exactly a norm whose computation overflows the old way; then
+// the flag stays clear and the result is exact.
+TEST_CASE("field_norm flags overflow only where the product of all conjugates does", "[divide][norm][overflow]") {
+    std::mt19937_64 rng(5002);
+    int fallbacks = 0, both_flagged = 0, spared = 0;
+    for (std::size_t n : {2u, 4u, 8u, 16u}) {
+        for (int trial = 0; trial < 3000; ++trial) {
+            // Magnitudes around where N(a), of degree n in the coefficients, leaves i64.
+            const int bits = static_cast<int>(rng() % (2 + 126 / n)) + 1;
+            const i64 bound = bits >= 62 ? std::numeric_limits<i64>::max() : (i64(1) << bits);
+            auto a = random_numerator<CheckedI64>(rng, n, bound);
+            if (rng() % 8 == 0)
+                a[rng() % n] = CheckedI64((rng() % 2) ? std::numeric_limits<i64>::min() : std::numeric_limits<i64>::max());
+            INFO("n = " << n << ", trial " << trial);
+            const auto tower = norm_of<CheckedI64, true>(a);
+            const auto old = norm_of<CheckedI64, false>(a);
+            if (tower.flagged) {
+                REQUIRE(old.flagged);
+                REQUIRE(same_result(tower, old));  // the fallback's result
+                ++fallbacks;
+            }
+            if (!old.flagged) {
+                REQUIRE_FALSE(tower.flagged);
+                REQUIRE(same_result(tower, old));
+            } else if (!tower.flagged) {
+                ++spared;
+#if defined(ACN_WITH_GMP)
+                std::vector<acn::BigInt> exact(a.size());
+                for (std::size_t j = 0; j < a.size(); ++j)
+                    exact[j] = acn::BigInt(a[j].value());
+                const auto big = norm_of<acn::BigInt, false>(exact);
+                REQUIRE(big.norm == acn::BigInt(tower.norm.value()));
+                for (std::size_t j = 0; j < a.size(); ++j)
+                    REQUIRE(big.cofactor[j] == acn::BigInt(tower.cofactor[j].value()));
+#endif
+            } else {
+                ++both_flagged;
+            }
+            // A flag set on entry: the old method, unchanged.
+            const auto tower_set = norm_of<CheckedI64, true>(a, true);
+            const auto old_set = norm_of<CheckedI64, false>(a, true);
+            REQUIRE(tower_set.flagged);
+            REQUIRE(same_result(tower_set, old_set));
+        }
+    }
+    INFO("fallbacks " << fallbacks << ", both flagged " << both_flagged << ", spared " << spared);
+    CHECK(fallbacks > 0);
+    CHECK(both_flagged > 0);
+}
+
+TEST_CASE("divide_exact by the tower's norm matches divide_exact by the product of all conjugates",
+          "[divide][norm]") {
+    // The quotient a * cofactor / N(b) is computed the same way from the
+    // same cofactor and norm, so divide_exact's results are the old ones.
+    std::mt19937_64 rng(5003);
+    for (int trial = 0; trial < 300; ++trial) {
+        std::uniform_int_distribution<i64> dist(-6, 6);
+        std::array<i64, 8> ca{}, cb{};
+        for (auto& v : ca)
+            v = dist(rng);
+        for (auto& v : cb)
+            v = dist(rng);
+        cb[0] = 7;
+        const auto a = Acn<8, CheckedI64>::from_ints(ca, static_cast<acn::ScaleExp>(trial % 5 - 2));
+        const auto b = Acn<8, CheckedI64>::from_ints(cb, static_cast<acn::ScaleExp>(trial % 3));
+        const auto q = divide_exact(a * b, b);
+        REQUIRE(q.has_value());
+        REQUIRE(*q == a);
+        const auto bc = std::vector<CheckedI64>(b.coeffs().begin(), b.coeffs().end());
+        const auto old = norm_of<CheckedI64, false>(bc);
+        std::vector<CheckedI64> numerator(8);
+        acn::ring::mul<CheckedI64>(numerator, (a * b).coeffs(), std::span<const CheckedI64>(old.cofactor));
+        CheckedI64 odd = old.norm;
+        int e = 0;
+        while (odd.is_even()) {
+            odd = odd.halve_exact();
+            ++e;
+        }
+        for (auto& v : numerator) {
+            const auto quotient = v.divide_exact(odd);
+            REQUIRE(quotient.has_value());
+            v = *quotient;
+        }
+        const auto expected = Acn<8, CheckedI64>::from_coeffs(
+            numerator, static_cast<acn::ScaleExp>((a * b).scale_exp() - b.scale_exp() + 2 * e));
+        REQUIRE(*q == expected);
+        REQUIRE_FALSE(CheckedI64::overflow_seen());
+    }
 }
