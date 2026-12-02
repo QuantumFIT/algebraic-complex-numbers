@@ -1,7 +1,8 @@
 // The decoders take untrusted bytes: they must return nullopt for anything
 // malformed, never throw, and allocate only in proportion to their input
-// (H5, #12). This executable replaces the global operator new to see the
-// decoders' allocations; see largest_allocation().
+// (H5, #12). This executable replaces the global operator new, and GMP's
+// allocation functions, to count the bytes the decoders have allocated at
+// once; see peak_allocation().
 
 #include <algorithm>
 #include <array>
@@ -27,6 +28,10 @@
 
 #include "acn/acn.hpp"
 
+#if defined(ACN_WITH_GMP)
+#include <gmp.h>
+#endif
+
 using acn::Acn;
 using acn::AcnDyn;
 using acn::CheckedI64;
@@ -36,53 +41,114 @@ using Bytes = std::vector<std::uint8_t>;
 
 namespace {
 
-// The largest single allocation since tracking started. While tracking, a
-// request above kAllocationCap fails, so a decoder that sizes a buffer from
-// an unchecked length fails at once instead of taking gigabytes first.
+// What the decoders allocate, through operator new and, with GMP, through
+// GMP's allocation functions: the bytes live at once, at most, since
+// tracking started (a block allocated before then and freed during it
+// lowers the count, hence signed). While tracking, an operator new request
+// above kAllocationCap fails, so a decoder that sizes a buffer from an
+// unchecked length fails at once instead of taking gigabytes first. (GMP
+// cannot fail an allocation; it aborts.)
 bool g_tracking = false;
-std::size_t g_largest = 0;
+long long g_live = 0;    // bytes live now, counted from the first allocation
+long long g_base = 0;    // g_live when tracking started
+long long g_peak = 0;    // the most bytes above g_base since then
 constexpr std::size_t kAllocationCap = std::size_t{1} << 20;
 
-// Records an allocation of size bytes; false if it is over the cap.
-bool note_allocation(std::size_t size) noexcept {
-    if (!g_tracking)
-        return true;
-    g_largest = std::max(g_largest, size);
-    return size <= kAllocationCap;
+void note_allocated(std::size_t size) noexcept {
+    g_live += static_cast<long long>(size);
+    if (g_tracking)
+        g_peak = std::max(g_peak, g_live - g_base);
+}
+
+void note_freed(std::size_t size) noexcept { g_live -= static_cast<long long>(size); }
+
+// operator new keeps each block's size in a header in front of it, for
+// operator delete (unsized forms too) to subtract. kHeader keeps the
+// block aligned for any fundamental type.
+constexpr std::size_t kHeader = alignof(std::max_align_t);
+
+void* allocate_nothrow(std::size_t size) noexcept {
+    if (g_tracking && size > kAllocationCap)
+        return nullptr;
+    if (size > std::numeric_limits<std::size_t>::max() - kHeader)
+        return nullptr;
+    auto* block = static_cast<unsigned char*>(std::malloc(kHeader + size));
+    if (!block)
+        return nullptr;
+    *reinterpret_cast<std::size_t*>(block) = size;
+    note_allocated(size);
+    return block + kHeader;
 }
 
 void* allocate(std::size_t size) {
-    if (note_allocation(size))
-        if (void* p = std::malloc(size == 0 ? 1 : size))
-            return p;
+    if (void* p = allocate_nothrow(size))
+        return p;
     throw std::bad_alloc();
 }
 
-void* allocate_nothrow(std::size_t size) noexcept {
-    return note_allocation(size) ? std::malloc(size == 0 ? 1 : size) : nullptr;
+void deallocate(void* p) noexcept {
+    if (!p)
+        return;
+    auto* block = static_cast<unsigned char*>(p) - kHeader;
+    note_freed(*reinterpret_cast<const std::size_t*>(block));
+    std::free(block);
 }
+
+#if defined(ACN_WITH_GMP)
+// GMP passes the sizes itself. Installed before main(), before this
+// program's first GMP allocation; GMP's own functions are malloc,
+// realloc and free as well, so a block from before still frees correctly.
+void* gmp_allocate(std::size_t size) {
+    void* p = std::malloc(size);
+    if (!p)
+        std::abort();
+    note_allocated(size);
+    return p;
+}
+
+void* gmp_reallocate(void* p, std::size_t old_size, std::size_t new_size) {
+    void* q = std::realloc(p, new_size);
+    if (!q)
+        std::abort();
+    note_freed(old_size);
+    note_allocated(new_size);
+    return q;
+}
+
+void gmp_free(void* p, std::size_t size) {
+    note_freed(size);
+    std::free(p);
+}
+
+const bool g_gmp_counted = [] {
+    mp_set_memory_functions(gmp_allocate, gmp_reallocate, gmp_free);
+    return true;
+}();
+#endif
 
 }  // namespace
 
-// Every replaceable (non-aligned) form, so that all of them pair malloc
-// with free (ASan reports a mix of its own operator new and our free).
+// Every replaceable (non-aligned) form, so that all of them carry the
+// header (ASan reports a mix of its own operator new and our free).
 void* operator new(std::size_t size) { return allocate(size); }
 void* operator new[](std::size_t size) { return allocate(size); }
 void* operator new(std::size_t size, const std::nothrow_t&) noexcept { return allocate_nothrow(size); }
 void* operator new[](std::size_t size, const std::nothrow_t&) noexcept { return allocate_nothrow(size); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
-void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
-void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete(void* p) noexcept { deallocate(p); }
+void operator delete[](void* p) noexcept { deallocate(p); }
+void operator delete(void* p, std::size_t) noexcept { deallocate(p); }
+void operator delete[](void* p, std::size_t) noexcept { deallocate(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { deallocate(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { deallocate(p); }
 
 namespace {
 
-// Runs f and returns the largest single allocation it made.
+// Runs f and returns the most bytes it had allocated at once (at least its
+// largest single allocation).
 template <class F>
-std::size_t largest_allocation(F&& f) {
-    g_largest = 0;
+std::size_t peak_allocation(F&& f) {
+    g_base = g_live;
+    g_peak = 0;
     g_tracking = true;
     try {
         f();
@@ -91,21 +157,21 @@ std::size_t largest_allocation(F&& f) {
         throw;
     }
     g_tracking = false;
-    return g_largest;
+    return static_cast<std::size_t>(g_peak);
 }
 
 // Whether deserialize<4> and deserialize_dyn accept bytes; CHECKs that
-// neither throws nor makes an allocation larger than 64 bytes per input
-// byte.
+// neither throws nor has more than 64 bytes per input byte allocated at
+// once.
 template <class Int>
 std::array<bool, 2> decode_bounded(const Bytes& bytes) {
     std::array<bool, 2> decoded{};
-    std::size_t largest = 0;
-    CHECK_NOTHROW(largest = largest_allocation([&] {
+    std::size_t peak = 0;
+    CHECK_NOTHROW(peak = peak_allocation([&] {
                       decoded[0] = acn::deserialize<4, Int>(bytes).has_value();
                       decoded[1] = acn::deserialize_dyn<Int>(bytes).has_value();
                   }));
-    CHECK(largest <= 64 * bytes.size());
+    CHECK(peak <= 64 * bytes.size());
     return decoded;
 }
 
@@ -528,13 +594,14 @@ struct Decoded {
 };
 
 // Both decoders of one backend on input, the binary or the text form:
-// neither may throw, nor make an allocation beyond 64 bytes per input byte.
+// neither may throw, nor have more than 64 bytes per input byte allocated
+// at once.
 template <class Int, class Input>
 Decoded<Int> decode(const Input& input) {
     constexpr bool binary = std::is_same_v<Input, Bytes>;
     Decoded<Int> out;
-    std::size_t largest = 0;
-    REQUIRE_NOTHROW(largest = largest_allocation([&] {
+    std::size_t peak = 0;
+    REQUIRE_NOTHROW(peak = peak_allocation([&] {
                         Int::clear_overflow();
                         if constexpr (binary)
                             out.fixed = acn::deserialize<4, Int>(input);
@@ -549,7 +616,7 @@ Decoded<Int> decode(const Input& input) {
                         out.dyn_flagged = Int::overflow_seen();
                     }));
     Int::clear_overflow();
-    REQUIRE(largest <= 64 * input.size());
+    REQUIRE(peak <= 64 * input.size());
     return out;
 }
 
