@@ -59,7 +59,6 @@ enum class ScratchTag {
     AlignCb,
     FmaProduct,
     FmaAccumulator,
-    Norm2,
     MulProduct,
 };
 

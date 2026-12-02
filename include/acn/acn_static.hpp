@@ -314,8 +314,7 @@ public:
     /// this * conj(this); fixed by conjugation (real-valued).
     Acn norm2() const {
         Acn result;
-        std::array<Int, N> scratch{};
-        ring::norm2<Int>(result.coeff_span(), coeff_span(), std::span<Int>(scratch));
+        ring::norm2<Int>(result.coeff_span(), coeff_span());
         result.k_ = detail::scale_exp_add(k_, k_);
         result.canonicalize_self();
         return result;

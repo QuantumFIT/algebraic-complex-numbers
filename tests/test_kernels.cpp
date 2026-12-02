@@ -293,3 +293,69 @@ TEST_CASE("Checked ctz is the trailing zero count of the two's complement word",
         REQUIRE(CheckedI128(high).ctz() == expected + 64);
     }
 }
+
+namespace {
+
+// norm2 before #52: mul(a, conj(a)).
+template <class Int>
+std::vector<Int> norm2_by_mul(const std::vector<Int>& a) {
+    std::vector<Int> conjugate(a.size()), out(a.size());
+    acn::ring::conj<Int>(std::span<Int>(conjugate), std::span<const Int>(a));
+    acn::ring::mul<Int>(std::span<Int>(out), std::span<const Int>(a), std::span<const Int>(conjugate));
+    return out;
+}
+
+template <class Int>
+void check_norm2(std::mt19937_64& rng, std::size_t n) {
+    std::vector<Int> a(n);
+    const int bits = static_cast<int>(rng() % 4);  // mostly small, or near the word limits
+    for (auto& value : a) {
+        if (rng() % 3 == 0)
+            continue;
+        const i64 raw = boundary_int(rng);
+        value = bits == 0 ? Int(raw) : Int(raw >> (rng() % 64));
+        if constexpr (sizeof(typename Int::word_type) > sizeof(i64))
+            if (bits == 1)
+                value = Int(static_cast<i128>(static_cast<acn::u128>(value.value()) << (rng() % 64)));
+    }
+    std::vector<Int> expected, got(n);
+    const bool expected_flag = flags<Int>([&] { expected = norm2_by_mul(a); });
+    const bool got_flag = flags<Int>([&] { acn::ring::norm2<Int>(std::span<Int>(got), std::span<const Int>(a)); });
+    INFO("n = " << n);
+    REQUIRE(got == expected);  // equal words, even after an overflow (both exact modulo 2^bits)
+    REQUIRE(got_flag == expected_flag);
+#if defined(ACN_WITH_GMP)
+    // The flag is set iff out[0] = sum a[t]^2 does not fit.
+    acn::BigInt sum_of_squares;
+    for (const auto& value : a) {
+        const auto big = acn::BigInt::parse(value.to_string());
+        REQUIRE(big.has_value());
+        sum_of_squares = sum_of_squares + *big * *big;
+    }
+    REQUIRE(got_flag == !Int::parse(sum_of_squares.to_string()).has_value());
+    Int::clear_overflow();
+#endif
+}
+
+}  // namespace
+
+// #52: norm2 computes out[l] for l < n/2 only.
+TEST_CASE("ring::norm2 matches mul(a, conj(a)) in value and overflow flag", "[kernels][overflow]") {
+    std::mt19937_64 rng(52);
+    for (int round = 0; round < 3000; ++round) {
+        const std::size_t n = std::size_t{1} << (rng() % 6);
+        check_norm2<CheckedI64>(rng, n);
+        check_norm2<CheckedI128>(rng, n);
+    }
+#if defined(ACN_WITH_GMP)
+    for (int round = 0; round < 300; ++round) {
+        const std::size_t n = std::size_t{1} << (rng() % 6);
+        std::vector<acn::BigInt> a(n);
+        for (auto& value : a)
+            value = acn::BigInt(boundary_int(rng)) * acn::BigInt(boundary_int(rng));
+        std::vector<acn::BigInt> got(n);
+        acn::ring::norm2<acn::BigInt>(std::span<acn::BigInt>(got), std::span<const acn::BigInt>(a));
+        REQUIRE(got == norm2_by_mul(a));
+    }
+#endif
+}

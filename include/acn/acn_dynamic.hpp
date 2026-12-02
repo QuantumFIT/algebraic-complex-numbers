@@ -507,8 +507,7 @@ public:
     /// this * conj(this); fixed by conjugation (real-valued).
     AcnDyn norm2() const {
         AcnDyn result(ValidPrecision{}, n_);
-        auto scratch = detail::scratch_span<Int, detail::ScratchTag::Norm2>(n_);
-        ring::norm2<Int>(result.coeff_span(), coeff_span(), scratch);
+        ring::norm2<Int>(result.coeff_span(), coeff_span());
         result.k_ = detail::scale_exp_add(k_, k_);
         result.canonicalize_self();
         return result;

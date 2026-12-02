@@ -116,8 +116,8 @@ long live_blocks() { return g_live_blocks.load(); }
 #endif
 
 // n = 16 > kInlineN, and an odd k difference in the sum, so this uses every
-// scratch slot: AlignCa/Cb, Sqrt2Rotated/Scratch, FmaProduct/
-// Accumulator and Norm2.
+// scratch slot: AlignCa/Cb, Sqrt2Rotated/Scratch and FmaProduct/
+// Accumulator.
 template <class Dyn>
 Dyn workload() {
     constexpr acn::u32 n = 16;
