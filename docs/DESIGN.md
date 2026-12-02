@@ -144,7 +144,9 @@ verification workloads:
   bytes (plus padding), stored inline. `Acn<4, CheckedI64>` is 40 bytes and fits in a
   cache line — it can live directly inside a DD edge, a matrix cell, or a hash-table
   slot. (`divide_exact` is the exception: its norm computation uses `std::vector`
-  scratch.)
+  scratch.) With `BigInt` the coefficients own GMP limbs, and the internal temporaries
+  of the operations are the thread's reused scratch buffers (as for `AcnDyn`, §3.2),
+  which a thread's first use allocates: that can throw `std::bad_alloc` (§3.5).
 - **Trivially copyable** when `Int` is (`CheckedI64`, `CheckedI128`), so containers can
   `memcpy`, and `operator==` is a componentwise compare on canonical values.
 - **Fully unrolled kernels.** The `N*N` negacyclic convolution for `N = 4` unrolls to
@@ -312,19 +314,21 @@ or holding a correct value that may not be canonical (basic guarantee). The new 
 computed and checked before anything is written, so `mul_into`, `fma_into` and the
 alignment of `add_into`/`sub_into` throw `std::overflow_error` with the destination
 unchanged, and so do the `N < 4` `domain_error` checks. A `canonicalize` step whose
-`k` would leave the range throws after the destination was written. `AcnDyn`'s
-compound assignments (`+=`, `-=`, `*=`) work in place through the `_into` forms, so
-the same holds for them. Such a value is a valid operand for the operations that
-canonicalize their result: `a * b`, `mul_into` and `scale` return the canonical form,
-or throw again if its `k` does not fit, and so do `a + b`, `a - b`, `add_into`,
-`sub_into` and `fma_into` except in their shortcuts for zero. A zero operand of a sum
-or difference, or a zero factor of `fma_into`, gives the other operand (for
-`fma_into`, `d`) as it is, so the result may stay non-canonical. Other operations may
-assume canonical form, among them `==`, `<=>`, `hash_value`, `is_one()`,
-`is_integer()`, `is_rational()`, `serialize` and the text output; `-x`, `conj()` and
-`mul_omega()` keep a non-canonical value as it is. So reassign the destination before
-using it in any of those or in such a shortcut. `AcnDyn`'s copy assignment, and every
-resize of a destination, give the strong guarantee.
+`k` would leave the range throws after the destination was written. A `std::bad_alloc`
+from a thread's first borrow of a scratch buffer (`AcnDyn`, and `Acn<N, BigInt>`) is
+thrown before the destination is written. `AcnDyn`'s compound assignments (`+=`, `-=`,
+`*=`) work in place through the `_into` forms, so the same holds for them. Such a
+value is a valid operand for the operations that canonicalize their result: `a * b`,
+`mul_into` and `scale` return the canonical form, or throw again if its `k` does not
+fit, and so do `a + b`, `a - b`, `add_into`, `sub_into` and `fma_into` except in their
+shortcuts for zero. A zero operand of a sum or difference, or a zero factor of
+`fma_into`, gives the other operand (for `fma_into`, `d`) as it is, so the result may
+stay non-canonical. Other operations may assume canonical form, among them `==`,
+`<=>`, `hash_value`, `is_one()`, `is_integer()`, `is_rational()`, `serialize` and the
+text output; `-x`, `conj()` and `mul_omega()` keep a non-canonical value as it is. So
+reassign the destination before using it in any of those or in such a shortcut.
+`AcnDyn`'s copy assignment, and every resize of a destination, give the strong
+guarantee.
 
 ---
 

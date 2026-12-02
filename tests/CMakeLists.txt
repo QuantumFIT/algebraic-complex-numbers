@@ -44,6 +44,7 @@ acn_add_test(test_kernels)
 # Replaces the global operator new to count allocations and inject
 # std::bad_alloc, so it is its own executable.
 acn_add_test(test_alloc)
+target_link_libraries(test_alloc PRIVATE Threads::Threads)
 
 # The same scale-exponent tests with a 64-bit ScaleExp. A separate
 # executable: ACN_SCALE_EXP_64 changes every type, so it cannot be mixed

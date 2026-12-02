@@ -8,7 +8,9 @@
 // componentwise compare and hash_value may hash the raw representation.
 //
 // Operators are convenience; the _into forms are the performance API and
-// are what the library's own internals (matrix, echelon) use.
+// are what the library's own internals (matrix, echelon) use. With a
+// Checked backend nothing allocates. With BigInt the internal temporaries
+// are thread-local scratch buffers, allocated on a thread's first use.
 //
 // For N < 4, R_N has no sqrt(2): a sum of two nonzero values whose k
 // differ by an odd amount, such as 1 + 1/sqrt(2), is not representable,
@@ -372,6 +374,9 @@ public:
     std::complex<double> to_complex() const { return detail::approximate(coeff_span(), k_); }
 
     /// d = a + b, allocation-free. Performance API; see class docs.
+    // For BigInt "allocation-free" means: once the thread's scratch
+    // buffers exist (temporary()). The first use on a thread allocates them
+    // and can throw std::bad_alloc, with d unchanged (DESIGN.md §3.5).
     friend void add_into(Acn& d, const Acn& a, const Acn& b) {
         ACN_STAT_INC(add_count);
         align_and_combine(d, a, b, /*subtract=*/false);
@@ -520,17 +525,24 @@ private:
     // shifted, so the destination is left unchanged.
     // coeffs is d.c_ or a temporary(): N Ints, indexed with a compile-time
     // bound so that a fixed-size loop stays unrolled.
+    // For BigInt the temporaries of the odd remainder are borrowed before
+    // coeffs is shifted: a thread's first borrow allocates and can throw
+    // std::bad_alloc, and fma_into aligns d.c_ in place, which must then be
+    // unchanged (DESIGN.md §3.5). For Checked they are arrays on the stack
+    // and nothing throws; that path keeps a single shift_left call site,
+    // which GCC inlines (with two it did not).
     template <class Coeffs>
     static void apply_sqrt2_power(Coeffs& coeffs, long long delta) {
         if (delta == 0)
             return;
         ACN_ASSERT(delta > 0);
-        if constexpr (N < 4)
+        if constexpr (N < 4) {
             ACN_REQUIRE(delta % 2 == 0, std::domain_error,
                         "acn: sum not representable at N < 4 (scale exponents differ by an odd amount; "
                         "widen to N >= 4)");
-        ring::shift_left<Int>(std::span<Int>(coeffs), delta / 2);
-        if constexpr (N >= 4) {
+            ring::shift_left<Int>(std::span<Int>(coeffs), delta / 2);
+        } else if constexpr (std::is_trivially_copyable_v<Int>) {
+            ring::shift_left<Int>(std::span<Int>(coeffs), delta / 2);
             if (delta % 2 != 0) {
                 auto rotated = temporary<detail::ScratchTag::Sqrt2Rotated>();
                 auto scratch = temporary<detail::ScratchTag::Sqrt2Scratch>();
@@ -539,6 +551,17 @@ private:
                 for (std::size_t j = 0; j < N; ++j)
                     detail::take_value(coeffs[j], rotated[j]);
             }
+        } else {
+            if (delta % 2 == 0) {
+                ring::shift_left<Int>(std::span<Int>(coeffs), delta / 2);
+                return;
+            }
+            auto rotated = temporary<detail::ScratchTag::Sqrt2Rotated>();
+            auto scratch = temporary<detail::ScratchTag::Sqrt2Scratch>();
+            ring::shift_left<Int>(std::span<Int>(coeffs), delta / 2);
+            ring::mul_by_sqrt2<Int>(std::span<Int>(rotated), std::span<const Int>(coeffs), std::span<Int>(scratch));
+            for (std::size_t j = 0; j < N; ++j)
+                detail::take_value(coeffs[j], rotated[j]);
         }
     }
 
