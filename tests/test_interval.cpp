@@ -2,6 +2,8 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstddef>
+#include <latch>
 #include <limits>
 #include <numbers>
 #include <random>
@@ -309,15 +311,28 @@ TEST_CASE("to_interval agrees across threads that first use a precision together
     constexpr int kThreads = 8;
     const std::array<acn::u32, 3> precisions{512, 1024, 2048};  // used nowhere else in this file
     std::vector<std::vector<acn::ComplexInterval>> results(kThreads);
+    // The workers wait here until all have started, so that they reach the
+    // cold tables together rather than one after another.
+    std::latch start(kThreads);
     std::vector<std::thread> threads;
-    for (int t = 0; t < kThreads; ++t)
-        threads.emplace_back([&results, &precisions, t] {
-            for (acn::u32 n : precisions)
-                for (long long j : {1LL, n / 2 + 1LL, n - 1LL})
-                    results[static_cast<std::size_t>(t)].push_back(to_interval(Dyn::omega(n, j)));
-        });
-    for (std::thread& thread : threads)
-        thread.join();
+    auto join_all = [&threads] {
+        for (std::thread& thread : threads)
+            thread.join();
+    };
+    try {
+        for (int t = 0; t < kThreads; ++t)
+            threads.emplace_back([&results, &precisions, &start, t] {
+                start.arrive_and_wait();
+                for (acn::u32 n : precisions)
+                    for (long long j : {1LL, n / 2 + 1LL, n - 1LL})
+                        results[static_cast<std::size_t>(t)].push_back(to_interval(Dyn::omega(n, j)));
+            });
+    } catch (...) {  // a thread failed to start: release and join the others
+        start.count_down(kThreads - static_cast<std::ptrdiff_t>(threads.size()));
+        join_all();
+        throw;
+    }
+    join_all();
     for (const auto& result : results) {
         REQUIRE(result.size() == results[0].size());
         for (std::size_t i = 0; i < result.size(); ++i) {
