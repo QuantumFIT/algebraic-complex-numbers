@@ -385,6 +385,41 @@ TEST_CASE("Interval multiplication takes 0 * inf as 0", "[interval]") {
                 }
 }
 
+// Review of #7: precisions above detail::kMaxRootTable compute each root
+// instead of caching a table; computed_root reduces j the same way, so it
+// gives the table's entries bit for bit, and the widened value gives the
+// same enclosure at a precision that is not cached.
+TEST_CASE("computed roots equal the root table's entries", "[interval]") {
+    auto same = [](const acn::detail::RootComponent& a, const acn::detail::RootComponent& b) {
+        return a.estimate == b.estimate && a.lo == b.lo && a.hi == b.hi;
+    };
+    for (std::size_t n = 1; n <= (std::size_t{1} << 12); n *= 2) {
+        const acn::detail::RootEntry* table = acn::detail::root_table(n);
+        for (std::size_t j = 0; j < n; ++j) {
+            INFO("n = " << n << ", j = " << j);
+            const acn::detail::RootEntry computed = acn::detail::computed_root(j, n);
+            REQUIRE(same(computed.cos, table[j].cos));
+            REQUIRE(same(computed.sin, table[j].sin));
+        }
+    }
+
+    constexpr acn::u32 cached = acn::detail::kMaxRootTable;
+    std::mt19937_64 rng(7);
+    for (int trial = 0; trial < 20; ++trial) {
+        std::vector<i64> c(cached);
+        for (int t = 0; t < 4; ++t)
+            c[rng() % cached] = static_cast<i64>(rng() % 2001) - 1000;
+        const auto x = AcnDyn<CheckedI64>::from_ints(cached, std::span<const i64>(c), 3);
+        const auto wide = x.widen(2 * cached);
+        const acn::ComplexInterval a = to_interval(x), b = to_interval(wide);
+        REQUIRE(a.re.lo == b.re.lo);
+        REQUIRE(a.re.hi == b.re.hi);
+        REQUIRE(a.im.lo == b.im.lo);
+        REQUIRE(a.im.hi == b.im.hi);
+        REQUIRE(x.to_complex() == wide.to_complex());
+    }
+}
+
 // M7 (#20): to_complex() multiplied the coefficient sum by
 // pow(1/sqrt2, k) and to_interval() by an interval power of sqrt2: values
 // of moderate size came out as NaN, +-inf, 0 or [-inf, inf], and 2^-1000

@@ -7,7 +7,9 @@
 // root_table(n) builds the table of a precision n on first use and keeps it
 // for the lifetime of the process. An entry holds libm's estimate of cos
 // and sin (what to_complex sums) and a sound enclosure of each (what
-// to_interval sums).
+// to_interval sums). Only precisions up to kMaxRootTable are cached;
+// above, for_each_term computes the root of each nonzero coefficient,
+// reduced the same way, so the entries are the same.
 //
 // cos and sin are only evaluated in the first octant. Entry j is reduced
 // exactly, in integer arithmetic, by cos(pi - t) = -cos t, sin(pi - t) =
@@ -118,7 +120,8 @@ ACN_COLD inline const RootEntry* publish_root_table(std::atomic<const RootEntry*
 
 /// The n entries omega^0, ..., omega^(n-1) for a power of two n, built on
 /// first use and shared by all threads; std::invalid_argument for any
-/// other n. The tables are never freed.
+/// other n. The tables are never freed: for_each_term uses them only up
+/// to kMaxRootTable.
 inline const RootEntry* root_table(std::size_t n) {
     ACN_REQUIRE(std::has_single_bit(n), std::invalid_argument, "acn: precision n must be a power of two");
     // One slot per value of countr_zero(n), 0 to digits (n = 0, the last, is rejected above).
@@ -128,6 +131,48 @@ inline const RootEntry* root_table(std::size_t n) {
     if (table == nullptr) [[unlikely]]
         table = publish_root_table(slot, n);
     return table;
+}
+
+// The largest precision whose roots are cached: 48 * 2^16 bytes = 3 MiB,
+// and 6 MiB for all cached precisions together. A table per larger
+// precision would stay allocated for the lifetime of the process (768 MiB
+// after one to_complex() at n = 2^24, whatever its nonzero coefficients).
+inline constexpr std::size_t kMaxRootTable = std::size_t{1} << 16;
+
+/// omega^j for a power of two n, computed: equal to root_table(n)[j].
+// The reduction of publish_root_table, applied to one j.
+inline RootEntry computed_root(std::size_t j, std::size_t n) {
+    const bool negate_cos = 2 * j > n;  // pi*j/n = pi - t
+    if (negate_cos)
+        j = n - j;
+    RootEntry entry;
+    if (4 * j > n) {  // pi*j/n = pi/2 - t
+        const RootEntry t = first_octant_root(n / 2 - j, n);
+        entry = {t.sin, t.cos};
+    } else {
+        entry = first_octant_root(j, n);
+    }
+    if (negate_cos)
+        entry.cos = {-entry.cos.estimate, -entry.cos.hi, -entry.cos.lo};
+    return entry;
+}
+
+/// Calls f(c[j], omega^j) for every nonzero c[j]; std::invalid_argument
+/// unless c.size() is a power of two.
+template <class Int, class F>
+void for_each_term(std::span<const Int> c, F&& f) {
+    const std::size_t n = c.size();
+    if (n <= kMaxRootTable) [[likely]] {
+        const RootEntry* roots = root_table(n);
+        for (std::size_t j = 0; j < n; ++j)
+            if (!c[j].is_zero())
+                f(c[j], roots[j]);
+    } else {
+        ACN_REQUIRE(std::has_single_bit(n), std::invalid_argument, "acn: precision n must be a power of two");
+        for (std::size_t j = 0; j < n; ++j)
+            if (!c[j].is_zero())
+                f(c[j], computed_root(j, n));
+    }
 }
 
 // The scale. The coefficients are summed in double as c_j * 2^-shift, and
@@ -195,17 +240,14 @@ inline ScaleFactor scale_factor(long long shift, ScaleExp k) {
 /// to_complex() of sum_j c_j omega^j / sqrt2^k.
 template <class Int>
 std::complex<double> approximate(std::span<const Int> c, ScaleExp k) {
-    const RootEntry* roots = root_table(c.size());
     const long long shift = coefficient_shift(c);
     double re = 0.0;
     double im = 0.0;
-    for (std::size_t j = 0; j < c.size(); ++j) {
-        if (c[j].is_zero())
-            continue;
-        const double x = scaled_to_double(c[j], shift);
-        re += x * roots[j].cos.estimate;
-        im += x * roots[j].sin.estimate;
-    }
+    for_each_term(c, [&](const Int& coeff, const RootEntry& root) {
+        const double x = scaled_to_double(coeff, shift);
+        re += x * root.cos.estimate;
+        im += x * root.sin.estimate;
+    });
     const ScaleFactor scale = scale_factor(shift, k);
     if (scale.odd) {
         re *= std::numbers::sqrt2 / 2;
