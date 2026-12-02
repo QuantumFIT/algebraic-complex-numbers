@@ -6,7 +6,9 @@
 // having a shared bug that "independent" test code accidentally
 // reproduces) by using genuinely separately-written arithmetic.
 
+#include <array>
 #include <random>
+#include <vector>
 
 #include <catch2/catch.hpp>
 
@@ -18,6 +20,7 @@ using acn::BigInt;
 using acn::CheckedI64;
 using acn::i64;
 using acn::reference::canonicalize_ref;
+using acn::reference::ref_mul_by_sqrt2;
 using acn::reference::ref_add;
 using acn::reference::ref_conj;
 using acn::reference::ref_mul;
@@ -29,13 +32,29 @@ using Acn4 = Acn<4, CheckedI64>;
 
 namespace {
 
-void expect_matches(const RefValue& ref, const Acn4& value) {
+BigInt to_big(const CheckedI64& c) { return BigInt(c.value()); }
+BigInt to_big(const BigInt& c) { return c; }
+
+// A library value as a RefValue.
+template <class Value>
+RefValue as_ref(const Value& value) {
+    RefValue result;
+    for (const auto& c : value.coeffs())
+        result.coeffs.push_back(to_big(c));
+    result.k = value.scale_exp();
+    return result;
+}
+
+// The library value is the oracle's raw result (compared as values, with
+// no canonical form involved) and is in the oracle's canonical form
+// (computed independently of canonical.hpp).
+template <class Value>
+void expect_matches(const RefValue& ref, const Value& value) {
+    const RefValue lib = as_ref(value);
+    REQUIRE(acn::reference::ref_same_value(ref, lib));
     auto [canon_coeffs, canon_k] = canonicalize_ref(ref);
-    REQUIRE(canon_k == value.scale_exp());
-    auto vc = value.coeffs();
-    REQUIRE(canon_coeffs.size() == vc.size());
-    for (std::size_t j = 0; j < vc.size(); ++j)
-        REQUIRE(canon_coeffs[j] == BigInt(vc[j].value()));
+    REQUIRE(canon_k == lib.k);
+    REQUIRE(canon_coeffs == lib.coeffs);
 }
 
 Acn4 random_acn(std::mt19937_64& rng, i64 bound = 5) {
@@ -139,4 +158,107 @@ TEST_CASE("reference oracle catches rescaling correctly (DESIGN.md's sqrt2 worke
 
     RefValue ref_two = ref_add(RefValue::monomial(4, 0), RefValue::monomial(4, 0));  // omega^0 + omega^0 = 2
     expect_matches(ref_two, Acn4::one() + Acn4::one());
+}
+
+namespace {
+
+// Random raw (c, k): small coefficients, k in [-5, 5], some zero values.
+struct RawInput {
+    std::vector<i64> c;
+    acn::ScaleExp k;
+};
+
+RawInput random_raw(std::mt19937_64& rng, std::size_t n) {
+    std::uniform_int_distribution<i64> dist(-6, 6);
+    std::uniform_int_distribution<int> k_dist(-5, 5);
+    RawInput raw{std::vector<i64>(n), static_cast<acn::ScaleExp>(k_dist(rng))};
+    if (rng() % 8 != 0)
+        for (auto& v : raw.c)
+            v = dist(rng);
+    return raw;
+}
+
+// The oracle's sqrt(2)^s * a, for any s, built from ref_mul_by_sqrt2 only:
+// multiply by sqrt(2)^s with s >= 0, or keep the numerator and raise k.
+RefValue ref_scale(const RefValue& a, int s) {
+    RefValue result = a;
+    if (s < 0) {
+        result.k = static_cast<acn::ScaleExp>(result.k - s);
+        return result;
+    }
+    for (int i = 0; i < s; ++i)
+        result = ref_mul_by_sqrt2(result);
+    return result;
+}
+
+template <class Value, class Make>
+void check_operations(std::uint64_t seed, std::size_t n, Make make) {
+    std::mt19937_64 rng(seed);
+    for (int trial = 0; trial < 300; ++trial) {
+        const RawInput ra = random_raw(rng, n), rb = random_raw(rng, n), rd = random_raw(rng, n);
+        const RefValue ref_a = RefValue::from_ints(n, ra.c, ra.k);
+        const RefValue ref_b = RefValue::from_ints(n, rb.c, rb.k);
+        const RefValue ref_d = RefValue::from_ints(n, rd.c, rd.k);
+        const Value a = make(ra), b = make(rb), d = make(rd);
+        INFO("trial " << trial << ": a = " << a << ", b = " << b);
+
+        expect_matches(ref_a, a);  // the library's own canonicalize, via from_ints
+        expect_matches(ref_add(ref_a, ref_b), a + b);
+        expect_matches(ref_sub(ref_a, ref_b), a - b);
+        expect_matches(ref_mul(ref_a, ref_b), a * b);
+        expect_matches(ref_neg(ref_a), -a);
+        expect_matches(ref_conj(ref_a), a.conj());
+        expect_matches(ref_mul(ref_a, ref_conj(ref_a)), a.norm2());
+        const long long j = static_cast<long long>(rng() % (4 * n));
+        expect_matches(ref_mul(ref_a, RefValue::monomial(n, j)), a.mul_omega(j));
+        const int s = static_cast<int>(rng() % 9) - 4;
+        expect_matches(ref_scale(ref_a, s), a.scale(static_cast<acn::ScaleExp>(s)));
+        Value acc = d;
+        fma_into(acc, a, b);
+        expect_matches(ref_add(ref_d, ref_mul(ref_a, ref_b)), acc);
+    }
+}
+
+}  // namespace
+
+// M12 (#25): the oracle used to canonicalize with the library's own
+// canonicalize and only ever saw k = 0, so the scale alignment was never
+// compared and a canonicalize that divided by i*sqrt(2) instead of sqrt(2)
+// still passed two of the three tests above. These cover alignment (k in
+// [-5, 5]) and compare both by value and by canonical form.
+TEST_CASE("reference oracle agrees with Acn<4|8> on operations whose operands need scale alignment",
+          "[reference]") {
+    check_operations<Acn4>(511, 4, [](const RawInput& raw) {
+        return Acn4::from_ints(std::array<i64, 4>{raw.c[0], raw.c[1], raw.c[2], raw.c[3]}, raw.k);
+    });
+    using Acn8 = Acn<8, BigInt>;
+    check_operations<Acn8>(512, 8, [](const RawInput& raw) {
+        std::array<i64, 8> c{};
+        std::copy(raw.c.begin(), raw.c.end(), c.begin());
+        return Acn8::from_ints(c, raw.k);
+    });
+}
+
+TEST_CASE("reference oracle agrees with AcnDyn at n = 16 on operations whose operands need scale alignment",
+          "[reference][dynamic]") {
+    using Dyn = acn::AcnDyn<CheckedI64>;
+    check_operations<Dyn>(513, 16, [](const RawInput& raw) { return Dyn::from_ints(16, raw.c, raw.k); });
+}
+
+TEST_CASE("reference oracle's value comparison and canonical form", "[reference]") {
+    // 2 == (1 + i)^2 * (-i): equal values with different raw forms.
+    const RefValue two = RefValue::from_ints(4, std::array<i64, 4>{2, 0, 0, 0}, 0);
+    const RefValue one_plus_i = RefValue::from_ints(4, std::array<i64, 4>{1, 0, 1, 0}, 0);
+    const RefValue minus_i = RefValue::monomial(4, 2, BigInt(-1));
+    REQUIRE(acn::reference::ref_same_value(two, ref_mul(ref_mul(one_plus_i, one_plus_i), minus_i)));
+    REQUIRE(acn::reference::ref_same_value(two, RefValue::from_ints(4, std::array<i64, 4>{1, 0, 0, 0}, -2)));
+    REQUIRE_FALSE(acn::reference::ref_same_value(two, RefValue::from_ints(4, std::array<i64, 4>{1, 0, 0, 0}, -1)));
+    auto [c, k] = canonicalize_ref(two);
+    REQUIRE(k == -2);
+    REQUIRE(c == std::vector<BigInt>{BigInt(1), BigInt(0), BigInt(0), BigInt(0)});
+    // n = 2: 1 + i is not divisible by 2, and an odd gap is equal only for zero.
+    const RefValue z = RefValue::from_ints(2, std::array<i64, 2>{1, 1}, 0);
+    REQUIRE(canonicalize_ref(z).second == 0);
+    REQUIRE_FALSE(acn::reference::ref_same_value(z, RefValue::from_ints(2, std::array<i64, 2>{1, 1}, 1)));
+    REQUIRE(acn::reference::ref_same_value(RefValue::zero(2), RefValue::from_ints(2, std::array<i64, 2>{0, 0}, 1)));
 }
