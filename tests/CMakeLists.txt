@@ -69,6 +69,17 @@ target_compile_definitions(test_format_untrusted64 PRIVATE ACN_SCALE_EXP_64)
 target_compile_options(test_format_untrusted64 PRIVATE ${ACN_TEST_WARNINGS})
 catch_discover_tests(test_format_untrusted64 TEST_SUFFIX " (ScaleExp=i64)")
 
+# AcnDyn arithmetic in destructors that run after the thread's scratch
+# buffers were released (#31). Plain executable: one check runs after main
+# returns; see scratch_exit.cpp.
+add_executable(scratch_exit scratch_exit.cpp)
+target_link_libraries(scratch_exit PRIVATE acn::acn Threads::Threads)
+target_compile_options(scratch_exit PRIVATE ${ACN_TEST_WARNINGS})
+add_test(NAME scratch_exit COMMAND scratch_exit)
+set_tests_properties(scratch_exit PROPERTIES
+    PASS_REGULAR_EXPRESSION "scratch_exit: thread exit ok[^\r\n]*[\r\n]+scratch_exit: static destruction ok"
+    FAIL_REGULAR_EXPRESSION "FAILED|Sanitizer|runtime error")
+
 # ACN_REQUIRE's no-exceptions path: prints the message and aborts. Plain
 # executable (no Catch2, which needs exceptions); see require_abort.cpp.
 add_executable(require_abort require_abort.cpp)
