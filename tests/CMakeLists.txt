@@ -44,7 +44,7 @@ acn_add_test(test_scale_exp)
 acn_add_test(test_alloc)
 
 # The same scale-exponent tests with a 64-bit ScaleExp. A separate
-# executable: ACN_SCALE_EXP_64 changes every type, so it must not be mixed
+# executable: ACN_SCALE_EXP_64 changes every type, so it cannot be mixed
 # with other acn TUs in one program (test_main.cpp includes only Catch2).
 add_executable(test_scale_exp64 test_scale_exp.cpp)
 target_link_libraries(test_scale_exp64 PRIVATE acn::acn Catch2::Catch2 acn_test_main)
@@ -68,6 +68,43 @@ target_link_libraries(test_format_untrusted64 PRIVATE acn::acn Catch2::Catch2 ac
 target_compile_definitions(test_format_untrusted64 PRIVATE ACN_SCALE_EXP_64)
 target_compile_options(test_format_untrusted64 PRIVATE ${ACN_TEST_WARNINGS})
 catch_discover_tests(test_format_untrusted64 TEST_SUFFIX " (ScaleExp=i64)")
+
+# ACN_STATS and ACN_SCALE_EXP_64 are program-wide (#38): TUs compiled with
+# different settings must not link together. odr/odr_main.cpp and
+# odr/odr_other.cpp exchange an acn::Acn through a function. These targets
+# set the definitions themselves instead of taking them from acn::acn.
+function(acn_add_odr_object name)
+    add_library(${name} OBJECT odr/odr_other.cpp)
+    target_include_directories(${name} PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_compile_definitions(${name} PRIVATE ${ARGN})
+    target_compile_options(${name} PRIVATE ${ACN_TEST_WARNINGS})
+endfunction()
+function(acn_add_odr_program name objects)
+    add_executable(${name} odr/odr_main.cpp $<TARGET_OBJECTS:${objects}>)
+    target_include_directories(${name} PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_compile_definitions(${name} PRIVATE ${ARGN})
+    target_compile_options(${name} PRIVATE ${ACN_TEST_WARNINGS})
+endfunction()
+acn_add_odr_object(odr_other_plain ACN_STATS=0)
+acn_add_odr_object(odr_other_stats ACN_STATS=1)
+# Equal settings link and count correctly.
+acn_add_odr_program(odr_same_plain odr_other_plain ACN_STATS=0)
+acn_add_odr_program(odr_same_stats odr_other_stats ACN_STATS=1)
+add_test(NAME odr_same_settings_link COMMAND odr_same_plain)
+add_test(NAME odr_same_stats_settings_link COMMAND odr_same_stats)
+# Different settings: built only by the tests below, which expect the link
+# to fail with add_elsewhere undefined.
+acn_add_odr_program(odr_mixed_stats odr_other_plain ACN_STATS=1)
+acn_add_odr_program(odr_mixed_scale_exp odr_other_plain ACN_STATS=0 ACN_SCALE_EXP_64)
+foreach(program IN ITEMS odr_mixed_stats odr_mixed_scale_exp)
+    set_target_properties(${program} PROPERTIES EXCLUDE_FROM_ALL ON EXCLUDE_FROM_DEFAULT_BUILD ON)
+    add_test(NAME ${program}_fails_to_link
+        COMMAND ${CMAKE_COMMAND} --build ${PROJECT_BINARY_DIR} --target ${program} --config $<CONFIG>)
+    set_tests_properties(${program}_fails_to_link PROPERTIES
+        PASS_REGULAR_EXPRESSION "ndefined (reference to|symbol).*add_elsewhere"
+        # Both run the build tool in this build tree.
+        RESOURCE_LOCK acn_build_tree)
+endforeach()
 
 # AcnDyn arithmetic in destructors that run after the thread's scratch
 # buffers were released (#31). Plain executable: one check runs after main

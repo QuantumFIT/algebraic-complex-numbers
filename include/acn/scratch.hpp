@@ -51,7 +51,7 @@
 
 #include "acn/config.hpp"
 
-namespace acn::detail {
+namespace acn::inline ACN_ABI_NAMESPACE::detail {
 
 enum class ScratchTag {
     Canonicalize,

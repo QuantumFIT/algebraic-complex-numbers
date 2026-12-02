@@ -42,7 +42,7 @@
 #include "acn/approx.hpp"
 #include "acn/types.hpp"
 
-namespace acn {
+namespace acn::inline ACN_ABI_NAMESPACE {
 
 /// Sound directed-rounding interval [lo, hi]; every op widens by
 /// enough ULPs to guarantee the true value stays enclosed.

@@ -28,6 +28,27 @@
 #define ACN_STATS 0
 #endif
 
+// ACN_STATS and ACN_SCALE_EXP_64 are program-wide settings: they change the
+// bodies of the inline functions (the ACN_STAT_* counters) and the layout
+// of every type (ScaleExp), so every translation unit of a program must be
+// compiled with the same values. Set them once for the whole build (the
+// CMake options of the same names do that for acn::acn), never with a
+// #define in one source file. Everything in namespace acn is declared in
+// the inline namespace ACN_ABI_NAMESPACE, which names the configuration:
+// code is written against acn::Acn as usual, but the mangled names differ,
+// so a function that passes acn types between translation units compiled
+// with different settings fails to link instead of silently breaking the
+// one-definition rule.
+#if ACN_STATS && defined(ACN_SCALE_EXP_64)
+#define ACN_ABI_NAMESPACE cfg_k64_stats
+#elif ACN_STATS
+#define ACN_ABI_NAMESPACE cfg_k32_stats
+#elif defined(ACN_SCALE_EXP_64)
+#define ACN_ABI_NAMESPACE cfg_k64
+#else
+#define ACN_ABI_NAMESPACE cfg_k32
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #define ACN_INLINE inline __attribute__((always_inline))
 #define ACN_COLD __attribute__((cold, noinline))
@@ -58,7 +79,7 @@
             ::acn::detail::require_failed<Exception>(message);        \
     } while (0)
 
-namespace acn::detail {
+namespace acn::inline ACN_ABI_NAMESPACE::detail {
 
 template <class Exception>
 [[noreturn]] ACN_COLD void require_failed(const char* message) {

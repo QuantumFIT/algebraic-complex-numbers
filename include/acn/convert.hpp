@@ -19,7 +19,7 @@
 #include "acn/int_backend.hpp"
 #include "acn/stats.hpp"
 
-namespace acn {
+namespace acn::inline ACN_ABI_NAMESPACE {
 
 /// Widens a Checked<i64>-backed value to BigInt (e.g. after overflow).
 template <std::size_t N>

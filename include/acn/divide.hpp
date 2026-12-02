@@ -25,7 +25,7 @@
 #include "acn/scale_exp.hpp"
 #include "acn/types.hpp"
 
-namespace acn {
+namespace acn::inline ACN_ABI_NAMESPACE {
 
 namespace detail {
 

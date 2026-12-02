@@ -16,7 +16,7 @@
 #include "acn/config.hpp"
 #include "acn/stats.hpp"
 
-namespace acn::ring {
+namespace acn::inline ACN_ABI_NAMESPACE::ring {
 
 /// out = a + b, componentwise.
 template <class Int>

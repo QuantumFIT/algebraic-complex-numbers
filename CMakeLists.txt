@@ -21,7 +21,10 @@ endif()
 option(ACN_WITH_GMP "Build the BigInt backend against GMP" ON)
 option(ACN_BUILD_TESTS "Build tests" ${ACN_IS_TOP_LEVEL})
 option(ACN_BUILD_BENCH "Build benchmarks" OFF)
+# ACN_STATS and ACN_SCALE_EXP_64 apply to the whole program: every target
+# that uses acn::acn gets the same definitions (see config.hpp).
 option(ACN_STATS "Enable instrumentation counters" OFF)
+option(ACN_SCALE_EXP_64 "Use a 64-bit scale exponent k instead of a 32-bit one" OFF)
 option(ACN_WERROR "Treat compiler warnings in the tests as errors" OFF)
 option(ACN_INSTALL "Generate the install rules (headers and the CMake package)" ${ACN_IS_TOP_LEVEL})
 
@@ -37,6 +40,9 @@ target_compile_features(acn INTERFACE cxx_std_20)
 
 if(ACN_STATS)
     target_compile_definitions(acn INTERFACE ACN_STATS=1)
+endif()
+if(ACN_SCALE_EXP_64)
+    target_compile_definitions(acn INTERFACE ACN_SCALE_EXP_64=1)
 endif()
 
 if(ACN_WITH_GMP)

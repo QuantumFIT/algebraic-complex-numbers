@@ -44,7 +44,7 @@
 #include "acn/config.hpp"
 #include "acn/divide.hpp"
 
-namespace acn {
+namespace acn::inline ACN_ABI_NAMESPACE {
 
 /// Incremental row-echelon basis via fraction-free (Bareiss) elimination;
 /// tracks linear independence without introducing fractions.

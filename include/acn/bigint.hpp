@@ -24,7 +24,7 @@
 #include "acn/hash_mix.hpp"
 #include "acn/types.hpp"
 
-namespace acn {
+namespace acn::inline ACN_ABI_NAMESPACE {
 
 /// Arbitrary-precision integer backend (GMP mpz_t RAII wrapper);
 /// IntBackend-conforming, drop-in for Checked<Word> when it overflows.

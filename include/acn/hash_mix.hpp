@@ -11,7 +11,7 @@
 
 #include "acn/types.hpp"
 
-namespace acn {
+namespace acn::inline ACN_ABI_NAMESPACE {
 
 // splitmix64, a fast fixed-point mixer with good avalanche properties.
 inline u64 mix64(u64 x) {
