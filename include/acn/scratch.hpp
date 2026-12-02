@@ -1,7 +1,10 @@
 #pragma once
 
 // Thread-local reusable scratch buffers for AcnDyn's internal temporaries
-// (PLAN.md §5.1/§5.3's "context-owned ScratchBuffer" motivation).
+// (PLAN.md §5.1/§5.3's "context-owned ScratchBuffer" motivation), and for
+// Acn<N, Int>'s when Int is not trivially copyable (BigInt: a fresh array
+// would allocate limbs for every coefficient written into it, where a
+// reused one keeps them).
 // AcnDyn's operations for n > kInlineN previously allocated a fresh
 // std::vector<Int> on every call for canonicalize's 2n scratch (which
 // canonicalize no longer needs), the scale-aligned copies in align_and_combine, and fma_into's product/

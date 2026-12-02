@@ -665,7 +665,7 @@ private:
             auto scratch = detail::scratch_span<Int, detail::ScratchTag::Sqrt2Scratch>(n);
             ring::mul_by_sqrt2<Int>(rotated, std::span<const Int>(coeffs), scratch);
             for (std::size_t j = 0; j < n; ++j)
-                coeffs[j] = rotated[j];
+                detail::take_value(coeffs[j], rotated[j]);
         }
     }
 
@@ -860,7 +860,7 @@ private:
             if (d.n_ != n)
                 d.reallocate(n);
             for (u32 i = 0; i < n; ++i)
-                d.c_[i] = product[i];
+                detail::take_value(d.c_[i], product[i]);
         } else {
             if (d.n_ != n)
                 d.reallocate(n);

@@ -110,6 +110,121 @@ TEST_CASE("BigInt copy/move semantics", "[bigint]") {
     REQUIRE(e == a);
 }
 
+namespace {
+
+// Values around the limb boundaries (2^64), far beyond them, and zero.
+std::vector<BigInt> kernel_operands() {
+    std::vector<BigInt> values{BigInt(0), BigInt(1), BigInt(-1), BigInt(6), BigInt(-6),
+                               BigInt(std::numeric_limits<i64>::max()), BigInt(std::numeric_limits<i64>::min())};
+    const BigInt limb = BigInt(1).shift_left(64);
+    for (const BigInt& v : {limb, limb - BigInt(1), limb + BigInt(2), BigInt(3).shift_left(190) - BigInt(5)}) {
+        values.push_back(v);
+        values.push_back(-v);
+    }
+    std::mt19937_64 rng(77);
+    for (int i = 0; i < 6; ++i)
+        values.push_back(BigInt(static_cast<i64>(rng())) * BigInt(static_cast<i64>(rng())));
+    return values;
+}
+
+}  // namespace
+
+// P4 (#46): the in-place kernels against the value-returning operators,
+// with the output a fresh value, a value with other limbs, or either input.
+TEST_CASE("BigInt in-place kernels agree with the operators, also when the output aliases an input", "[bigint]") {
+    const auto values = kernel_operands();
+    for (const BigInt& a : values) {
+        for (const BigInt& b : values) {
+            INFO("a = " << a.to_string() << ", b = " << b.to_string());
+            BigInt out(123456789);
+            out.set_sum(a, b);
+            REQUIRE(out == a + b);
+            out.set_difference(a, b);
+            REQUIRE(out == a - b);
+            out.set_product(a, b);
+            REQUIRE(out == a * b);
+            out.set_negation(a);
+            REQUIRE(out == -a);
+
+            BigInt acc = b;
+            acc.add_product(a, b);
+            REQUIRE(acc == b + a * b);
+            acc = b;
+            acc.sub_product(a, b);
+            REQUIRE(acc == b - a * b);
+            acc = a;
+            acc.add_product(acc, acc);  // acc += acc * acc
+            REQUIRE(acc == a + a * a);
+            acc = a;
+            acc.sub_product(acc, b);
+            REQUIRE(acc == a - a * b);
+
+            BigInt x = a;
+            x.set_sum(x, b);
+            REQUIRE(x == a + b);
+            x = b;
+            x.set_difference(a, x);
+            REQUIRE(x == a - b);
+            x = a;
+            x.set_product(x, x);
+            REQUIRE(x == a * a);
+            x = a;
+            x += b;
+            REQUIRE(x == a + b);
+            x -= b;
+            REQUIRE(x == a);
+            x *= b;
+            REQUIRE(x == a * b);
+            x = a;
+            x += x;
+            REQUIRE(x == a + a);
+
+            if (a.is_even() == b.is_even()) {
+                x = a;
+                x.set_half_difference(x, b);
+                REQUIRE(x == BigInt::half_difference(a, b));
+                x = b;
+                x.set_half_difference(a, x);
+                REQUIRE(x == BigInt::half_difference(a, b));
+            }
+            BigInt y = a;
+            BigInt z = b;
+            swap(y, z);
+            REQUIRE(y == b);
+            REQUIRE(z == a);
+        }
+        for (int amount : {0, 1, 5, 64, 130}) {
+            BigInt x = a;
+            x.set_shift_left(x, amount);
+            REQUIRE(x == a.shift_left(amount));
+            BigInt shifted = a.shift_left(amount);
+            x.set_shift_right(shifted, amount);
+            REQUIRE(x == a);
+            shifted.set_shift_right(shifted, amount);
+            REQUIRE(shifted == a);
+        }
+        BigInt x = a;
+        x.set_zero();
+        REQUIRE(x.is_zero());
+        REQUIRE(x == BigInt());
+        x.add_product(a, a);  // the kept limbs are reused
+        REQUIRE(x == a * a);
+    }
+}
+
+TEST_CASE("BigInt zero is built without a value, like BigInt()", "[bigint]") {
+    const BigInt zero(0);
+    const BigInt copy(zero);
+    REQUIRE(zero.is_zero());
+    REQUIRE(copy.is_zero());
+    REQUIRE(copy == BigInt());
+    REQUIRE(copy.to_string() == "0");
+    REQUIRE(copy.hash_component() == BigInt().hash_component());
+    BigInt grown(copy);
+    grown += BigInt(1).shift_left(100);
+    REQUIRE(grown == BigInt(1).shift_left(100));
+}
+
 // Review of #30: AcnDyn's copy assignment assigns the coefficients in place
 // only when that cannot throw; a throwing BigInt copy assignment sent every
 // AcnDyn<BigInt> assignment through a temporary copy.

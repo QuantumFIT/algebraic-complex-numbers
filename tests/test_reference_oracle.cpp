@@ -262,3 +262,109 @@ TEST_CASE("reference oracle's value comparison and canonical form", "[reference]
     REQUIRE_FALSE(acn::reference::ref_same_value(z, RefValue::from_ints(2, std::array<i64, 2>{1, 1}, 1)));
     REQUIRE(acn::reference::ref_same_value(RefValue::zero(2), RefValue::from_ints(2, std::array<i64, 2>{0, 0}, 1)));
 }
+
+namespace {
+
+// A coefficient that may lie far outside i64 (up to about 190 bits), or be
+// small, or zero, so that BigInt's in-place kernels see results that grow
+// and shrink across limb boundaries.
+BigInt random_big(std::mt19937_64& rng) {
+    switch (rng() % 4) {
+        case 0:
+            return BigInt(0);
+        case 1:
+            return BigInt(static_cast<i64>(rng() % 13) - 6);
+        case 2:
+            return BigInt(static_cast<i64>(rng())) * BigInt(static_cast<i64>(rng()));
+        default:
+            return BigInt(static_cast<i64>(rng())) * BigInt(static_cast<i64>(rng())) * BigInt(static_cast<i64>(rng())) +
+                   BigInt(static_cast<i64>(rng()));
+    }
+}
+
+RefValue random_big_ref(std::mt19937_64& rng, std::size_t n) {
+    RefValue ref = RefValue::zero(n);
+    if (rng() % 8 != 0)
+        for (auto& c : ref.coeffs)
+            c = random_big(rng);
+    ref.k = static_cast<acn::ScaleExp>(static_cast<int>(rng() % 11) - 5);
+    return ref;
+}
+
+// The in-place and aliased forms of every BigInt kernel user (ring::mul's
+// mpz_addmul/mpz_submul, the scale alignment's in-place shifts, the
+// in-place butterfly of canonicalize, fma_into's in-place alignment of
+// its accumulator, +=, -=, *=), against the oracle.
+template <class Value, class Make>
+void check_big_operations(std::uint64_t seed, std::size_t n, Make make) {
+    std::mt19937_64 rng(seed);
+    for (int trial = 0; trial < 150; ++trial) {
+        const RefValue ra = random_big_ref(rng, n), rb = random_big_ref(rng, n), rd = random_big_ref(rng, n);
+        const Value a = make(ra), b = make(rb), d = make(rd);
+        INFO("trial " << trial << ": a = " << a << ", b = " << b << ", d = " << d);
+        expect_matches(ra, a);
+        expect_matches(ref_add(ra, rb), a + b);
+        expect_matches(ref_sub(ra, rb), a - b);
+        expect_matches(ref_mul(ra, rb), a * b);
+        expect_matches(ref_mul(ra, ref_conj(ra)), a.norm2());
+        Value acc = d;
+        fma_into(acc, a, b);
+        expect_matches(ref_add(rd, ref_mul(ra, rb)), acc);
+
+        Value x = a;
+        x += b;
+        expect_matches(ref_add(ra, rb), x);
+        x = a;
+        x -= b;
+        expect_matches(ref_sub(ra, rb), x);
+        x = a;
+        x *= b;
+        expect_matches(ref_mul(ra, rb), x);
+        x = a;
+        x += x;
+        expect_matches(ref_add(ra, ra), x);
+        x = a;
+        x -= x;
+        REQUIRE(x.is_zero());
+        x = a;
+        mul_into(x, x, x);
+        expect_matches(ref_mul(ra, ra), x);
+        x = a;
+        mul_into(x, b, x);
+        expect_matches(ref_mul(rb, ra), x);
+        x = a;
+        fma_into(x, x, x);
+        expect_matches(ref_add(ra, ref_mul(ra, ra)), x);
+        x = d;
+        fma_into(x, a, x);
+        expect_matches(ref_add(rd, ref_mul(ra, rd)), x);
+        x = b;
+        add_into(x, a, x);
+        expect_matches(ref_add(ra, rb), x);
+        x = b;
+        sub_into(x, x, a);
+        expect_matches(ref_sub(rb, ra), x);
+    }
+}
+
+template <std::size_t N>
+Acn<N, BigInt> big_static(const RefValue& ref) {
+    return Acn<N, BigInt>::from_coeffs(std::span<const BigInt>(ref.coeffs), ref.k);
+}
+
+}  // namespace
+
+TEST_CASE("reference oracle agrees with Acn<N,BigInt> beyond i64, in place and aliased", "[reference][bigint]") {
+    check_big_operations<Acn<4, BigInt>>(521, 4, big_static<4>);
+    check_big_operations<Acn<8, BigInt>>(522, 8, big_static<8>);
+    check_big_operations<Acn<16, BigInt>>(523, 16, big_static<16>);
+}
+
+TEST_CASE("reference oracle agrees with AcnDyn<BigInt> beyond i64, in place and aliased",
+          "[reference][bigint][dynamic]") {
+    using Dyn = acn::AcnDyn<BigInt>;
+    for (const acn::u32 n : {4u, 16u})
+        check_big_operations<Dyn>(530 + n, n, [n](const RefValue& ref) {
+            return Dyn::from_coeffs(n, std::span<const BigInt>(ref.coeffs), ref.k);
+        });
+}

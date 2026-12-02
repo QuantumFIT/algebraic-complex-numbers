@@ -643,14 +643,17 @@ Ranked by expected impact on a verification workload:
 4. **Compile-time `n`**, giving unrolled convolutions and constant-folded index/sign
    arithmetic; the `N = 4` Clifford+T kernel is straight-line code.
 5. **`_into` / `fma_into` forms** with no temporaries, plus reused thread-local scratch
-   for `AcnDyn`'s internal temporaries, so composite operations do not allocate per
-   term. (The arena for `AcnDyn`'s own storage is not implemented, §3.2.)
+   for `AcnDyn`'s internal temporaries (and `Acn<N, BigInt>`'s), so composite operations
+   do not allocate per term. `BigInt` works in place (`mpz_addmul`/`mpz_submul` in the
+   convolution, in-place sums, shifts and halvings), so an operation on values whose
+   limbs are already allocated allocates nothing. (The arena for `AcnDyn`'s own storage
+   is not implemented, §3.2.)
 6. **Rotation, conjugation and negation as pure index/sign work** — the common gates
    (`S`, `T`, `Z`, phase) cost no coefficient multiplies at all.
 7. **Cheap-path canonicalization** (parity mask, `ctz`-based bulk reduction) so the
    invariant is affordable.
-8. **Value semantics with no shared mutable state**; only a thread-local scratch buffer
-   for the dynamic backend, so tools can parallelize over subcircuits. (The root tables
+8. **Value semantics with no shared mutable state**; only thread-local scratch buffers
+   for the dynamic and `BigInt` backends, so tools can parallelize over subcircuits. (The root tables
    of `to_complex`/`to_interval` are shared, but immutable once published.)
 9. **Algorithm selection by `n`** (naive / Karatsuba / NTT) rather than one fixed
    convolution. (Not implemented yet: the convolution is the naive one for every `n`.)
@@ -777,8 +780,9 @@ in the supported configurations.
 - GCC 15 at `-O2` once reported a `-Wstringop-overflow` false positive in `divide.hpp`
   for `Acn<8>`. It is not reproduced by the current code (the tests build with
   `-Werror`), but a new one of its kind may need a targeted suppression.
-- `AcnDyn`'s thread-local scratch buffers never shrink: each keeps the largest size a
-  thread asked for (with any `BigInt` limbs) until the thread exits.
+- The thread-local scratch buffers of `AcnDyn` and `Acn<N, BigInt>` never shrink: each
+  keeps the largest size a thread asked for (with any `BigInt` limbs) until the thread
+  exits.
 - The `Checked` overflow flag is per thread and per word type: `CheckedI64` and
   `CheckedI128` have separate flags. A parallel driver (§8) must poll the flag in
   every worker.

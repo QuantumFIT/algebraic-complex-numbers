@@ -1,5 +1,9 @@
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <limits>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_set>
@@ -434,4 +438,218 @@ TEST_CASE("Acn<4, CheckedI64> owns no storage", "[static]") {
     // test_alloc counts the allocations of a chain of operations.
     STATIC_REQUIRE(std::is_trivially_copyable_v<Acn4>);
     STATIC_REQUIRE(sizeof(Acn4) == 4 * sizeof(i64) + sizeof(ScaleExp) + (sizeof(ScaleExp) == 4 ? 4 : 0));
+}
+
+namespace {
+
+// P4 (#46) moved Acn's alignment and fma_into's sum in place and routed
+// the coefficient operations through ring.hpp's kernels. For Checked those
+// must do exactly the Checked operations the copy-based code did, so the
+// overflow flag fires (or not) identically. This is that code, written
+// out with the Checked operators.
+namespace copy_based {
+
+using I = CheckedI64;
+
+template <std::size_t N>
+std::array<I, N> rotate(const std::array<I, N>& a, std::size_t j) {
+    std::array<I, N> out{};
+    for (std::size_t t = 0; t < N; ++t) {
+        const std::size_t idx = t + j;
+        if (idx >= N)
+            out[idx - N] = -a[t];
+        else
+            out[idx] = a[t];
+    }
+    return out;
+}
+
+template <std::size_t N>
+void raise(std::array<I, N>& c, long long delta) {
+    for (auto& value : c)
+        for (long long i = 0; i < delta / 2; ++i)
+            value = value.shift_left(1);
+    if (delta % 2 != 0) {
+        const auto r1 = rotate<N>(c, N / 4);
+        const auto r3 = rotate<N>(c, 3 * N / 4);
+        for (std::size_t j = 0; j < N; ++j)
+            c[j] = r1[j] - r3[j];
+    }
+}
+
+template <std::size_t N>
+std::array<I, N> mul(std::span<const I> a, std::span<const I> b) {
+    std::array<I, N> out{};
+    for (std::size_t t = 0; t < N; ++t)
+        for (std::size_t u = 0; u < N; ++u) {
+            const I term = a[t] * b[u];
+            if (t + u < N)
+                out[t + u] = out[t + u] + term;
+            else
+                out[t + u - N] = out[t + u - N] - term;
+        }
+    return out;
+}
+
+template <std::size_t N>
+std::array<I, N> copy(std::span<const I> c) {
+    std::array<I, N> out{};
+    std::copy(c.begin(), c.end(), out.begin());
+    return out;
+}
+
+template <std::size_t N>
+Acn<N, I> combine(const Acn<N, I>& a, const Acn<N, I>& b, bool subtract) {
+    if (b.is_zero())
+        return a;
+    if (a.is_zero())
+        return subtract ? -b : b;
+    const ScaleExp k = std::max(a.scale_exp(), b.scale_exp());
+    auto ca = copy<N>(a.coeffs());
+    auto cb = copy<N>(b.coeffs());
+    raise<N>(ca, static_cast<long long>(k) - a.scale_exp());
+    raise<N>(cb, static_cast<long long>(k) - b.scale_exp());
+    std::array<I, N> out{};
+    for (std::size_t j = 0; j < N; ++j)
+        out[j] = subtract ? ca[j] - cb[j] : ca[j] + cb[j];
+    return Acn<N, I>::from_coeffs(std::span<const I>(out), k);
+}
+
+template <std::size_t N>
+Acn<N, I> product(const Acn<N, I>& a, const Acn<N, I>& b) {
+    const auto p = mul<N>(a.coeffs(), b.coeffs());
+    return Acn<N, I>::from_coeffs(std::span<const I>(p), static_cast<ScaleExp>(a.scale_exp() + b.scale_exp()));
+}
+
+template <std::size_t N>
+Acn<N, I> fma(const Acn<N, I>& d, const Acn<N, I>& a, const Acn<N, I>& b) {
+    if (a.is_zero() || b.is_zero())
+        return d;
+    const ScaleExp pk = static_cast<ScaleExp>(a.scale_exp() + b.scale_exp());
+    auto p = mul<N>(a.coeffs(), b.coeffs());
+    if (d.is_zero())
+        return Acn<N, I>::from_coeffs(std::span<const I>(p), pk);
+    auto dc = copy<N>(d.coeffs());
+    const ScaleExp k = std::max(d.scale_exp(), pk);
+    raise<N>(dc, static_cast<long long>(k) - d.scale_exp());
+    raise<N>(p, static_cast<long long>(k) - pk);
+    std::array<I, N> out{};
+    for (std::size_t j = 0; j < N; ++j)
+        out[j] = dc[j] + p[j];
+    return Acn<N, I>::from_coeffs(std::span<const I>(out), k);
+}
+
+}  // namespace copy_based
+
+constexpr i64 kMinI64 = std::numeric_limits<i64>::min();
+constexpr i64 kMaxI64 = std::numeric_limits<i64>::max();
+
+i64 boundary_coefficient(std::mt19937_64& rng) {
+    static constexpr std::array<i64, 12> kValues{0,           1,           -1,          kMinI64,  kMinI64 + 1,
+                                                 kMaxI64,     kMaxI64 - 1, i64(1) << 62, -(i64(1) << 62),
+                                                 3037000499, -3037000500, i64(1) << 31};
+    switch (rng() % 4) {
+        case 0:
+            return kValues[rng() % kValues.size()];
+        case 1:
+            return ((rng() % 2) ? -1 : 1) * (i64(1) << (rng() % 62)) + static_cast<i64>(rng() % 3) - 1;
+        case 2:
+            return static_cast<i64>(rng() % 9) - 4;
+        default:
+            return static_cast<i64>(rng());
+    }
+}
+
+template <std::size_t N>
+Acn<N, CheckedI64> boundary_value(std::mt19937_64& rng) {
+    std::array<i64, N> c{};
+    if (rng() % 8 != 0)
+        for (auto& v : c)
+            v = (rng() % 3 == 0) ? 0 : boundary_coefficient(rng);
+    return Acn<N, CheckedI64>::from_ints(c, static_cast<ScaleExp>(static_cast<int>(rng() % 9) - 4));
+}
+
+// The same representation (no canonical-form shortcut in ==) and the same flag.
+template <std::size_t N>
+void require_identical(const char* op, const Acn<N, CheckedI64>& got, bool got_flag, const Acn<N, CheckedI64>& want,
+                       bool want_flag) {
+    INFO(op << ": got " << got << ", want " << want);
+    REQUIRE(got_flag == want_flag);
+    REQUIRE(got.scale_exp() == want.scale_exp());
+    for (std::size_t j = 0; j < N; ++j)
+        REQUIRE(got.coeffs()[j].value() == want.coeffs()[j].value());
+}
+
+// Runs op on the library and on the reference, each from a clear flag.
+template <std::size_t N, class Lib, class Ref>
+void compare_with_copy_based(const char* op, Lib lib, Ref ref) {
+    CheckedI64::clear_overflow();
+    const Acn<N, CheckedI64> want = ref();
+    const bool want_flag = CheckedI64::overflow_seen();
+    CheckedI64::clear_overflow();
+    const Acn<N, CheckedI64> got = lib();
+    const bool got_flag = CheckedI64::overflow_seen();
+    CheckedI64::clear_overflow();
+    require_identical<N>(op, got, got_flag, want, want_flag);
+}
+
+template <std::size_t N>
+void check_against_copy_based(std::uint64_t seed) {
+    using A = Acn<N, CheckedI64>;
+    std::mt19937_64 rng(seed);
+    for (int trial = 0; trial < 3000; ++trial) {
+        const A a = boundary_value<N>(rng), b = boundary_value<N>(rng), d = boundary_value<N>(rng);
+        INFO("a = " << a << ", b = " << b << ", d = " << d);
+        compare_with_copy_based<N>("a + b", [&] { return a + b; }, [&] { return copy_based::combine<N>(a, b, false); });
+        compare_with_copy_based<N>("a - b", [&] { return a - b; }, [&] { return copy_based::combine<N>(a, b, true); });
+        compare_with_copy_based<N>("a * b", [&] { return a * b; }, [&] { return copy_based::product<N>(a, b); });
+        compare_with_copy_based<N>(
+            "fma_into(d, a, b)",
+            [&] {
+                A x = d;
+                fma_into(x, a, b);
+                return x;
+            },
+            [&] { return copy_based::fma<N>(d, a, b); });
+        compare_with_copy_based<N>(
+            "fma_into(a, a, b)",
+            [&] {
+                A x = a;
+                fma_into(x, x, b);
+                return x;
+            },
+            [&] { return copy_based::fma<N>(a, a, b); });
+        compare_with_copy_based<N>(
+            "x += b",
+            [&] {
+                A x = a;
+                x += b;
+                return x;
+            },
+            [&] { return copy_based::combine<N>(a, b, false); });
+        compare_with_copy_based<N>(
+            "x -= x",
+            [&] {
+                A x = a;
+                x -= x;
+                return x;
+            },
+            [&] { return copy_based::combine<N>(a, a, true); });
+        compare_with_copy_based<N>(
+            "x *= b",
+            [&] {
+                A x = a;
+                x *= b;
+                return x;
+            },
+            [&] { return copy_based::product<N>(a, b); });
+    }
+}
+
+}  // namespace
+
+TEST_CASE("Acn<N, CheckedI64> arithmetic flags overflow exactly like the copy-based alignment", "[static][overflow]") {
+    check_against_copy_based<4>(461);
+    check_against_copy_based<8>(462);
+    check_against_copy_based<16>(463);
 }

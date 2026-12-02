@@ -13,6 +13,7 @@
 
 #include "acn/config.hpp"
 #include "acn/int_backend.hpp"
+#include "acn/ring.hpp"
 #include "acn/scale_exp.hpp"
 #include "acn/stats.hpp"
 #include "acn/types.hpp"
@@ -59,18 +60,37 @@ bool sqrt2_divides(std::span<const Int> c) {
 // difference of two coefficients, so it fits wherever they do, and
 // Int::half_sum/half_difference never form the full sum: a fixed-width
 // Int cannot overflow here.
+// A backend with an in-place set_half_difference (BigInt, which cannot
+// overflow) runs the butterfly in place instead, so that it allocates
+// nothing: (x, y) becomes ((x + y)/2, (y - x)/2) as y = (y - x)/2, then
+// x += y, and two swaps put the four results where they belong.
 template <class Int>
 void divide_by_sqrt2(std::span<Int> c) {
     const std::size_t q = c.size() / 4;
-    for (std::size_t i = 0; i < q; ++i) {
-        Int r0 = Int::half_difference(c[i + q], c[i + 3 * q]);
-        Int r1 = Int::half_sum(c[i], c[i + 2 * q]);
-        Int r2 = Int::half_sum(c[i + q], c[i + 3 * q]);
-        Int r3 = Int::half_difference(c[i + 2 * q], c[i]);
-        c[i] = std::move(r0);
-        c[i + q] = std::move(r1);
-        c[i + 2 * q] = std::move(r2);
-        c[i + 3 * q] = std::move(r3);
+    if constexpr (requires(Int& x, const Int& y) {
+                      x.set_half_difference(y, y);
+                      x += y;
+                  }) {
+        for (std::size_t i = 0; i < q; ++i) {
+            c[i + 2 * q].set_half_difference(c[i + 2 * q], c[i]);  // (B2 - B0)/2
+            c[i] += c[i + 2 * q];                                   // (B0 + B2)/2
+            c[i + q].set_half_difference(c[i + q], c[i + 3 * q]);  // (B1 - B3)/2
+            c[i + 3 * q] += c[i + q];                               // (B1 + B3)/2
+            using std::swap;
+            swap(c[i], c[i + q]);
+            swap(c[i + 2 * q], c[i + 3 * q]);
+        }
+    } else {
+        for (std::size_t i = 0; i < q; ++i) {
+            Int r0 = Int::half_difference(c[i + q], c[i + 3 * q]);
+            Int r1 = Int::half_sum(c[i], c[i + 2 * q]);
+            Int r2 = Int::half_sum(c[i + q], c[i + 3 * q]);
+            Int r3 = Int::half_difference(c[i + 2 * q], c[i]);
+            c[i] = std::move(r0);
+            c[i + q] = std::move(r1);
+            c[i + 2 * q] = std::move(r2);
+            c[i + 3 * q] = std::move(r3);
+        }
     }
 }
 
@@ -222,7 +242,7 @@ void canonicalize_generic(std::span<Int> c, ScaleExp& k) {
         const ScaleExp reduced_k = scale_exp_sub(k, 2LL * shared_ctz);
         for (auto& value : c)
             if (!value.is_zero())
-                value = value.shift_right(shared_ctz);
+                detail::set_shift_right(value, value, shared_ctz);
         k = reduced_k;
     }
 

@@ -13,9 +13,99 @@
 #include <cstddef>
 #include <limits>
 #include <span>
+#include <utility>
 
 #include "acn/config.hpp"
 #include "acn/stats.hpp"
+
+namespace acn::inline ACN_ABI_NAMESPACE::detail {
+
+/// A backend with in-place multiply-accumulate kernels (BigInt: mpz_addmul
+/// and mpz_submul). Code that has a separate path for it keeps the
+/// original one, operation for operation, for every other backend.
+template <class Int>
+concept InPlaceKernels = requires(Int& acc, const Int& a) {
+    acc.add_product(a, a);
+    acc.sub_product(a, a);
+};
+
+// Coefficient kernels that write into an existing Int. A backend whose
+// temporaries are expensive (BigInt: each one allocates) provides them as
+// members that work in place; for any other backend they are the
+// value-returning operators, in the same order, so a Checked backend
+// computes (and flags overflow) exactly as before.
+template <class Int>
+ACN_INLINE void set_sum(Int& out, const Int& a, const Int& b) {
+    if constexpr (requires { out.set_sum(a, b); })
+        out.set_sum(a, b);
+    else
+        out = a + b;
+}
+
+template <class Int>
+ACN_INLINE void set_difference(Int& out, const Int& a, const Int& b) {
+    if constexpr (requires { out.set_difference(a, b); })
+        out.set_difference(a, b);
+    else
+        out = a - b;
+}
+
+template <class Int>
+ACN_INLINE void set_negation(Int& out, const Int& a) {
+    if constexpr (requires { out.set_negation(a); })
+        out.set_negation(a);
+    else
+        out = -a;
+}
+
+template <class Int>
+ACN_INLINE void set_product(Int& out, const Int& a, const Int& b) {
+    if constexpr (requires { out.set_product(a, b); })
+        out.set_product(a, b);
+    else
+        out = a * b;
+}
+
+template <class Int>
+ACN_INLINE void set_shift_left(Int& out, const Int& a, int amount) {
+    if constexpr (requires { out.set_shift_left(a, amount); })
+        out.set_shift_left(a, amount);
+    else
+        out = a.shift_left(amount);
+}
+
+template <class Int>
+ACN_INLINE void set_shift_right(Int& out, const Int& a, int amount) {
+    if constexpr (requires { out.set_shift_right(a, amount); })
+        out.set_shift_right(a, amount);
+    else
+        out = a.shift_right(amount);
+}
+
+/// out = 0, keeping BigInt's limbs for the next value written into it
+/// (assigning Int{} would free them).
+template <class Int>
+ACN_INLINE void set_zero(Int& out) {
+    if constexpr (requires { out.set_zero(); })
+        out.set_zero();
+    else
+        out = Int{};
+}
+
+/// out = src, leaving src unspecified: an exchange for a backend with
+/// in-place kernels (mpz_swap moves no limbs, and src keeps out's for its
+/// next use), a plain assignment otherwise.
+template <class Int>
+ACN_INLINE void take_value(Int& out, Int& src) noexcept {
+    if constexpr (InPlaceKernels<Int>) {
+        using std::swap;
+        swap(out, src);
+    } else {
+        out = std::move(src);
+    }
+}
+
+}  // namespace acn::detail
 
 namespace acn::inline ACN_ABI_NAMESPACE::ring {
 
@@ -24,7 +114,7 @@ template <class Int>
 void add(std::span<Int> out, std::span<const Int> a, std::span<const Int> b) {
     ACN_ASSERT(out.size() == a.size() && a.size() == b.size());
     for (std::size_t j = 0; j < out.size(); ++j)
-        out[j] = a[j] + b[j];
+        detail::set_sum(out[j], a[j], b[j]);
 }
 
 /// out = a - b, componentwise.
@@ -32,7 +122,7 @@ template <class Int>
 void sub(std::span<Int> out, std::span<const Int> a, std::span<const Int> b) {
     ACN_ASSERT(out.size() == a.size() && a.size() == b.size());
     for (std::size_t j = 0; j < out.size(); ++j)
-        out[j] = a[j] - b[j];
+        detail::set_difference(out[j], a[j], b[j]);
 }
 
 /// out = -a, componentwise.
@@ -40,7 +130,7 @@ template <class Int>
 void neg(std::span<Int> out, std::span<const Int> a) {
     ACN_ASSERT(out.size() == a.size());
     for (std::size_t j = 0; j < out.size(); ++j)
-        out[j] = -a[j];
+        detail::set_negation(out[j], a[j]);
 }
 
 /// Complex conjugate: out[0] = a[0], out[j] = -a[n-j] for 0 < j < n.
@@ -51,7 +141,7 @@ void conj(std::span<Int> out, std::span<const Int> a) {
     const std::size_t n = a.size();
     out[0] = a[0];
     for (std::size_t j = 1; j < n; ++j)
-        out[j] = -a[n - j];
+        detail::set_negation(out[j], a[n - j]);
 }
 
 /// True iff a equals its conjugate: a[j] == -a[n-j] for 0 < j < n.
@@ -91,8 +181,15 @@ void rotate(std::span<Int> out, std::span<const Int> a, long long j) {
             idx -= n;
             negate = !negate;
         }
-        out[static_cast<std::size_t>(idx)] =
-            negate ? -a[static_cast<std::size_t>(t)] : a[static_cast<std::size_t>(t)];
+        if constexpr (detail::InPlaceKernels<Int>) {
+            if (negate)
+                detail::set_negation(out[static_cast<std::size_t>(idx)], a[static_cast<std::size_t>(t)]);
+            else
+                out[static_cast<std::size_t>(idx)] = a[static_cast<std::size_t>(t)];
+        } else {
+            out[static_cast<std::size_t>(idx)] =
+                negate ? -a[static_cast<std::size_t>(t)] : a[static_cast<std::size_t>(t)];
+        }
     }
 }
 
@@ -118,8 +215,15 @@ void apply_automorphism(std::span<Int> out, std::span<const Int> a, long long j)
             target -= n;
             negate = true;
         }
-        out[static_cast<std::size_t>(target)] =
-            negate ? -a[static_cast<std::size_t>(t)] : a[static_cast<std::size_t>(t)];
+        if constexpr (detail::InPlaceKernels<Int>) {
+            if (negate)
+                detail::set_negation(out[static_cast<std::size_t>(target)], a[static_cast<std::size_t>(t)]);
+            else
+                out[static_cast<std::size_t>(target)] = a[static_cast<std::size_t>(t)];
+        } else {
+            out[static_cast<std::size_t>(target)] =
+                negate ? -a[static_cast<std::size_t>(t)] : a[static_cast<std::size_t>(t)];
+        }
     }
 }
 
@@ -133,17 +237,24 @@ void mul(std::span<Int> out, std::span<const Int> a, std::span<const Int> b) {
     ACN_ASSERT(out.data() != a.data() && out.data() != b.data());
     const std::size_t n = a.size();
     for (std::size_t l = 0; l < n; ++l)
-        out[l] = Int{};
+        detail::set_zero(out[l]);
     for (std::size_t t = 0; t < n; ++t) {
         if (a[t].is_zero())
             continue;
         for (std::size_t u = 0; u < n; ++u) {
             std::size_t l = t + u;
-            Int term = a[t] * b[u];
-            if (l < n)
-                out[l] = out[l] + term;
-            else
-                out[l - n] = out[l - n] - term;
+            if constexpr (detail::InPlaceKernels<Int>) {
+                if (l < n)
+                    out[l].add_product(a[t], b[u]);
+                else
+                    out[l - n].sub_product(a[t], b[u]);
+            } else {
+                Int term = a[t] * b[u];
+                if (l < n)
+                    out[l] = out[l] + term;
+                else
+                    out[l - n] = out[l - n] - term;
+            }
         }
     }
 }
@@ -181,7 +292,7 @@ template <class Int>
 void mul_small(std::span<Int> out, std::span<const Int> a, Int scalar) {
     ACN_ASSERT(out.size() == a.size());
     for (std::size_t j = 0; j < out.size(); ++j)
-        out[j] = a[j] * scalar;
+        detail::set_product(out[j], a[j], scalar);
 }
 
 /// a = a * 2^amount in place, componentwise; amount >= 0.
@@ -200,13 +311,13 @@ void shift_left(std::span<Int> a, long long amount) {
     if (amount <= max_step) [[likely]] {
         const int step = static_cast<int>(amount);
         for (auto& value : a)
-            value = value.shift_left(step);
+            detail::set_shift_left(value, value, step);
         return;
     }
     for (auto& value : a) {
         for (long long left = amount; left > 0 && !value.is_zero();) {
             const int step = static_cast<int>(left < max_step ? left : max_step);
-            value = value.shift_left(step);
+            detail::set_shift_left(value, value, step);
             left -= step;
         }
     }
@@ -227,7 +338,7 @@ void mul_by_sqrt2(std::span<Int> out, std::span<const Int> a, std::span<Int> scr
     rotate<Int>(out, a, n / 4);
     rotate<Int>(scratch, a, 3 * n / 4);
     for (std::size_t j = 0; j < out.size(); ++j)
-        out[j] = out[j] - scratch[j];
+        detail::set_difference(out[j], out[j], scratch[j]);
 }
 
 /// out = a * conj(a); fixed by conjugation (real-valued).
@@ -247,25 +358,32 @@ void norm2(std::span<Int> out, std::span<const Int> a) {
     ACN_ASSERT(out.data() != a.data());
     const std::size_t n = a.size();
     if (n == 1) {
-        out[0] = a[0] * a[0];
+        detail::set_product(out[0], a[0], a[0]);
         return;
     }
     const std::size_t half = n / 2;
     for (std::size_t l = 0; l < half; ++l)
-        out[l] = Int{};
+        detail::set_zero(out[l]);
     for (std::size_t t = 0; t < n; ++t) {
         if (a[t].is_zero())
             continue;
         for (std::size_t l = 0; l < half; ++l) {
-            if (t + l < n)
-                out[l] = out[l] + a[t + l] * a[t];
-            else
-                out[l] = out[l] - a[t + l - n] * a[t];
+            if constexpr (detail::InPlaceKernels<Int>) {
+                if (t + l < n)
+                    out[l].add_product(a[t + l], a[t]);
+                else
+                    out[l].sub_product(a[t + l - n], a[t]);
+            } else {
+                if (t + l < n)
+                    out[l] = out[l] + a[t + l] * a[t];
+                else
+                    out[l] = out[l] - a[t + l - n] * a[t];
+            }
         }
     }
-    out[half] = Int{};
+    detail::set_zero(out[half]);
     for (std::size_t l = 1; l < half; ++l)
-        out[n - l] = -out[l];
+        detail::set_negation(out[n - l], out[l]);
 }
 
 /// The same, with a scratch span that is no longer used (kept so callers
