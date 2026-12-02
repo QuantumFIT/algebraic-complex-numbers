@@ -2,6 +2,7 @@
 // default ACN_STATS=OFF, every ACN_STAT_* site compiles to nothing, so
 // there's nothing runtime-observable to test in that configuration.
 
+#include <compare>
 #include <random>
 #include <sstream>
 
@@ -125,6 +126,12 @@ TEST_CASE("AcnDyn counts each operand a mixed-precision operation widens", "[sta
     REQUIRE(counters().widen_calls == 4);
     REQUIRE(sum == acc + one4);
     REQUIRE(prod == i16);
+    // == and <=> compare across precisions without widening.
+    counters().reset();
+    REQUIRE_FALSE(one4 == i16);
+    REQUIRE_FALSE(std::is_eq(one4 <=> i16));
+    REQUIRE(one4 == AcnDyn<CheckedI64>::one(16));
+    REQUIRE(counters().widen_calls == 0);
 }
 
 TEST_CASE("overflow_flags_seen increments on Checked<i64> overflow", "[stats]") {

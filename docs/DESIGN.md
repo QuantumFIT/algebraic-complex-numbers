@@ -395,8 +395,10 @@ allocation and a function call from *every* arithmetic operation and from `opera
 
 Every operation that computes a new `k` goes through `scale_exp.hpp`, which computes it
 exactly and raises `std::overflow_error` if it leaves `ScaleExp`, in every build. The
-check is conservative in one place: a product whose raw `k` exceeds the maximum throws
-even if canonicalization would have brought it back into range. Zero never overflows
+check is conservative in two places: a product whose raw `k` exceeds the maximum throws
+even if canonicalization would have brought it back into range, and so does an `AcnDyn`
+operation that widens an `n = 2` operand whose coefficients are both odd at the minimum
+`k` (its `n >= 4` form has `k - 1`, §6), even if the result would fit. Zero never overflows
 `k` (its `k` is always 0), and a zero operand takes no part in a scale alignment.
 
 `ACN_SCALE_EXP_64`, like `ACN_STATS`, is a program-wide setting: it changes the layout
@@ -523,9 +525,12 @@ that the embedded numerator is canonicalized again: from `n = 2` to `m >= 4`,
   `k` differ by an odd amount is computed at `n = 4` (§2.1). This is the main ergonomic
   reason the dynamic variant exists. It is also a silent performance cliff, so widening
   is counted in the statistics hook (`widen_calls`). The strict mode that would make it
-  an error is not implemented.
+  an error is not implemented. Each operand is widened on its own, so at the minimum `k`
+  an `n = 2` operand whose coefficients are both odd cannot be widened (its `k` would
+  drop by one) and the operation raises `std::overflow_error`, although computing at
+  `n = 2` and widening the result may succeed (§4.4).
 - `AcnDyn`'s `==`, `<=>` and `hash_value` work on values, across precisions, without
-  allocating and without throwing: `x == x.widen(m)`, the two hash equally, and an
+  throwing, and without allocating for a `Checked` backend: `x == x.widen(m)`, the two hash equally, and an
   unordered container that mixes precisions deduplicates. `<=>` is the lexicographic
   `(k, c)` order at a common precision `>= 4`, which is the same at every such
   precision, so it is a total order consistent with `==`. (An `n = 2` value whose two
