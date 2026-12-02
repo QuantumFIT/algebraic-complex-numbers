@@ -4,7 +4,10 @@
 // and a binary serialization for caching verification results. Works for
 // any Int backend that supplies to_string()/parse() (Checked<Word>,
 // BigInt), so it's usable with Acn<N,Int> and AcnDyn<Int> alike. parse()
-// must accept exactly the decimal integers -?[0-9]+, as theirs do.
+// must accept exactly the decimal integers -?[0-9]+, as theirs do. The
+// binary form converts coefficients through them too, unless the backend
+// has a coefficient codec of its own (Checked<Word> and BigInt do; see
+// format_detail::ZigzagCodec).
 //
 // Text form: "(c0, c1, ..., c_{n-1})/sqrt2^k", optionally followed by a
 // "  # ~a+bi" numeric-approximation comment that operator<< appends and
@@ -14,10 +17,20 @@
 // decimal whatever the stream's locale and flags; the field width does not
 // apply to them (operator<< resets it), so no fill is written into them.
 //
-// Binary form: varint(n), zigzag-varint(k), then per coefficient a
-// varint-prefixed decimal-ASCII string (reusing Int::to_string()/parse()
-// rather than a machine-word-width encoding, since BigInt coefficients are
-// not bounded to a fixed width).
+// Binary form (#54): a 0 byte, the format version (1), varint(n),
+// zigzag-varint(k), then each coefficient as a zigzag varint of any length:
+// z = 2|c| - (c < 0) in 7-bit groups, least significant first, with the top
+// bit set on every byte but the last (Protocol Buffers' sint64, without its
+// 64-bit limit, since BigInt coefficients are unbounded). Every varint must
+// be minimal (no trailing zero group), so a value has exactly one encoding.
+// The bytes do not depend on the backend: a Checked<Word> decoder reads what
+// a BigInt encoder wrote whenever the value fits, and vice versa.
+//
+// The decoders also read the older, unversioned binary form: varint(n),
+// zigzag-varint(k), then per coefficient a varint-prefixed decimal-ASCII
+// string (which serialize() wrote before #54; its varints need not be
+// minimal). Its first byte, that of varint(n) with n >= 1, is never 0, so
+// the first byte tells the two apart.
 //
 // The decoders take untrusted input: malformed input is nullopt rather than
 // an exception, and the binary decoders allocate only in proportion to the
@@ -30,6 +43,7 @@
 
 #include <array>
 #include <charconv>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -44,6 +58,7 @@
 #include "acn/acn_dynamic.hpp"
 #include "acn/acn_static.hpp"
 #include "acn/config.hpp"
+#include "acn/int_backend.hpp"
 #include "acn/types.hpp"
 
 namespace acn::inline ACN_ABI_NAMESPACE {
@@ -99,9 +114,253 @@ inline bool read_scale_exp(const std::vector<std::uint8_t>& in, std::size_t& pos
     return true;
 }
 
-// The coefficient syntax of both forms, -?[0-9]+: exactly what
-// Checked<Word>::parse and BigInt::parse accept, so the decoders leave it
-// to Int::parse except where parse_coefficients() fails.
+// The first byte of the versioned binary form (no unversioned encoding
+// starts with it), and the version serialize() writes.
+inline constexpr std::uint8_t kVersionMarker = 0x00;
+inline constexpr std::uint8_t kFormatVersion = 1;
+
+inline bool is_versioned(const std::vector<std::uint8_t>& in) { return !in.empty() && in[0] == kVersionMarker; }
+
+// read_varint, failing also unless the varint is minimal: its last byte is
+// 0 only if it is the only one.
+inline bool read_minimal_varint(const std::vector<std::uint8_t>& in, std::size_t& pos, std::uint64_t& out) {
+    const std::size_t begin = pos;
+    return read_varint(in, pos, out) && (in[pos - 1] != 0 || pos - begin == 1);
+}
+
+// The marker, version, n and k of a versioned encoding; pos is then at its
+// first coefficient. Fails for a k outside ScaleExp's range.
+inline bool read_versioned_header(const std::vector<std::uint8_t>& in, std::size_t& pos, std::uint64_t& n,
+                                  ScaleExp& k) {
+    std::uint64_t zigzag_k = 0;
+    pos = 2;
+    if (in.size() < 2 || in[0] != kVersionMarker || in[1] != kFormatVersion || !read_minimal_varint(in, pos, n) ||
+        !read_minimal_varint(in, pos, zigzag_k))
+        return false;
+    const std::int64_t k_value = static_cast<std::int64_t>(zigzag_k >> 1) ^ -static_cast<std::int64_t>(zigzag_k & 1);
+    if (!std::in_range<ScaleExp>(k_value))
+        return false;
+    k = static_cast<ScaleExp>(k_value);
+    return true;
+}
+
+// The size of the minimal varint of any length at pos, or 0 if it is
+// truncated or not minimal.
+inline std::size_t varint_size(const std::vector<std::uint8_t>& in, std::size_t pos) {
+    for (std::size_t end = pos; end < in.size(); ++end)
+        if ((in[end] & 0x80) == 0)
+            return in[end] != 0 || end == pos ? end - pos + 1 : 0;
+    return 0;
+}
+
+// Whether the rest of in, from pos on, is exactly n minimal varints.
+// Checked before anything is allocated for the coefficients: each takes at
+// least one byte, so an n that the input cannot hold fails within
+// in.size() steps.
+inline bool well_formed_varints(const std::vector<std::uint8_t>& in, std::size_t pos, std::uint64_t n) {
+    for (std::uint64_t j = 0; j < n; ++j) {
+        const std::size_t size = varint_size(in, pos);
+        if (size == 0)
+            return false;
+        pos += size;
+    }
+    return pos == in.size();
+}
+
+// The coefficient codec of the versioned binary form: write(out, c)
+// appends c's zigzag varint; read(bytes) decodes the bytes of one minimal
+// varint, or is nullopt, with Int's overflow flag set, if Int cannot hold
+// the value. This one works for any IntBackend, through to_string() and
+// parse(): the digits are converted to and from 7-bit groups in O(d^2) for
+// d digits, also for a long varint in untrusted input, so a backend for
+// wide numbers should bring its own codec. Checked<Word>, and a backend with
+// its own append_zigzag_varint/from_zigzag_varint (BigInt), use those below.
+template <class Int>
+struct DecimalZigzagCodec {
+    static void write(std::vector<std::uint8_t>& out, const Int& c) {
+        const std::string text = c.to_string();
+        const bool negative = text.front() == '-';
+        std::vector<std::uint8_t> digits;  // of |c|, most significant first
+        for (std::size_t i = negative ? 1 : 0; i < text.size(); ++i)
+            digits.push_back(static_cast<std::uint8_t>(text[i] - '0'));
+        // |c| in 7-bit groups, least significant first: repeated division by 128.
+        std::vector<std::uint8_t> groups;
+        for (std::size_t first = 0; first < digits.size();) {
+            unsigned remainder = 0;
+            for (std::size_t i = first; i < digits.size(); ++i) {
+                const unsigned current = remainder * 10 + digits[i];
+                digits[i] = static_cast<std::uint8_t>(current / 128);
+                remainder = current % 128;
+            }
+            groups.push_back(static_cast<std::uint8_t>(remainder));
+            while (first < digits.size() && digits[first] == 0)
+                ++first;
+        }
+        // z = 2|c| - negative: shift up by one bit, then subtract (|c| >= 1
+        // if c is negative).
+        unsigned carry = 0;
+        for (auto& group : groups) {
+            const unsigned shifted = (unsigned{group} << 1) | carry;
+            group = static_cast<std::uint8_t>(shifted & 0x7f);
+            carry = shifted >> 7;
+        }
+        if (carry != 0)
+            groups.push_back(static_cast<std::uint8_t>(carry));
+        if (negative) {
+            std::size_t i = 0;
+            for (; groups[i] == 0; ++i)
+                groups[i] = 0x7f;
+            --groups[i];
+        }
+        while (groups.size() > 1 && groups.back() == 0)
+            groups.pop_back();
+        for (std::size_t i = 0; i + 1 < groups.size(); ++i)
+            groups[i] |= 0x80;
+        out.insert(out.end(), groups.begin(), groups.end());
+    }
+
+    static std::optional<Int> read(std::span<const std::uint8_t> bytes) {
+        std::vector<std::uint8_t> groups;  // z, least significant first
+        for (const std::uint8_t byte : bytes)
+            groups.push_back(static_cast<std::uint8_t>(byte & 0x7f));
+        // |c| = (z + negative) / 2.
+        const bool negative = (groups[0] & 1) != 0;
+        if (negative) {
+            std::size_t i = 0;
+            for (; i < groups.size() && groups[i] == 0x7f; ++i)
+                groups[i] = 0;
+            if (i == groups.size())
+                groups.push_back(1);
+            else
+                ++groups[i];
+        }
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const unsigned high = i + 1 < groups.size() ? groups[i + 1] & 1u : 0u;
+            groups[i] = static_cast<std::uint8_t>((groups[i] >> 1) | (high << 6));
+        }
+        // To decimal digits, least significant first, by Horner's rule.
+        std::vector<std::uint8_t> digits{0};
+        for (std::size_t i = groups.size(); i-- > 0;) {
+            unsigned carry = groups[i];
+            for (auto& digit : digits) {
+                const unsigned current = digit * 128u + carry;
+                digit = static_cast<std::uint8_t>(current % 10);
+                carry = current / 10;
+            }
+            for (; carry != 0; carry /= 10)
+                digits.push_back(static_cast<std::uint8_t>(carry % 10));
+        }
+        while (digits.size() > 1 && digits.back() == 0)
+            digits.pop_back();
+        std::string text = negative ? "-" : "";
+        for (std::size_t i = digits.size(); i-- > 0;)
+            text.push_back(static_cast<char>('0' + digits[i]));
+        return Int::parse(text);  // flags a number beyond a fixed-width Int
+    }
+};
+
+template <class Int>
+struct ZigzagCodec : DecimalZigzagCodec<Int> {};
+
+template <class Word>
+struct ZigzagCodec<Checked<Word>> {
+    using Unsigned = typename detail::unsigned_word<Word>::type;
+    static constexpr std::size_t kBits = sizeof(Word) * 8;
+    static constexpr std::size_t kMaxSize = kBits / 7 + 1;  // bytes of the longest varint
+
+    static Unsigned zigzag(Checked<Word> c) {
+        const Word w = c.value();
+        return static_cast<Unsigned>(static_cast<Unsigned>(static_cast<Unsigned>(w) << 1) ^
+                                     static_cast<Unsigned>(w >> (kBits - 1)));
+    }
+
+    static void write(std::vector<std::uint8_t>& out, Checked<Word> c) {
+        Unsigned z = zigzag(c);
+        std::uint8_t buffer[kMaxSize];
+        std::size_t size = 0;
+        for (; z >= 0x80; z = static_cast<Unsigned>(z >> 7))
+            buffer[size++] = static_cast<std::uint8_t>(static_cast<std::uint8_t>(z) | 0x80);
+        buffer[size++] = static_cast<std::uint8_t>(z);
+        out.insert(out.end(), buffer, buffer + size);
+    }
+
+    // z fits in Unsigned iff c fits in Word (zigzag is a bijection). The
+    // varint is minimal, so a group at bit kBits or above is nonzero.
+    static std::optional<Checked<Word>> read(std::span<const std::uint8_t> bytes) {
+        Unsigned z = 0;
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            const Unsigned group = static_cast<Unsigned>(bytes[i] & 0x7f);
+            const std::size_t shift = 7 * i;
+            if (shift >= kBits || (kBits - shift < 7 && (group >> (kBits - shift)) != 0)) {
+                Checked<Word>::mark_overflow();
+                return std::nullopt;
+            }
+            z = static_cast<Unsigned>(z | static_cast<Unsigned>(group << shift));
+        }
+        const auto negative_mask = static_cast<Unsigned>(Unsigned(0) - (z & 1u));
+        return Checked<Word>(static_cast<Word>(static_cast<Unsigned>(z >> 1) ^ negative_mask));
+    }
+};
+
+template <class Int>
+    requires requires(const Int& c, std::vector<std::uint8_t>& out, std::span<const std::uint8_t> bytes) {
+        c.append_zigzag_varint(out);
+        { Int::from_zigzag_varint(bytes) } -> std::same_as<std::optional<Int>>;
+    }
+struct ZigzagCodec<Int> {
+    static void write(std::vector<std::uint8_t>& out, const Int& c) { c.append_zigzag_varint(out); }
+    static std::optional<Int> read(std::span<const std::uint8_t> bytes) { return Int::from_zigzag_varint(bytes); }
+};
+
+// The versioned binary form of (c, k).
+template <class Int>
+std::vector<std::uint8_t> encode_versioned(std::span<const Int> c, ScaleExp k) {
+    // The header is assembled on the stack, so that out is allocated once.
+    std::uint8_t header[22] = {kVersionMarker, kFormatVersion};
+    std::size_t size = 2;
+    auto put = [&](std::uint64_t v) {
+        for (; v >= 0x80; v >>= 7)
+            header[size++] = static_cast<std::uint8_t>(v | 0x80);
+        header[size++] = static_cast<std::uint8_t>(v);
+    };
+    put(c.size());
+    const auto signed_k = static_cast<std::int64_t>(k);
+    put((static_cast<std::uint64_t>(signed_k) << 1) ^ static_cast<std::uint64_t>(signed_k >> 63));
+    // Room for the longest coefficients if the codec has a bound
+    // (Checked<Word>) and there are few, else two bytes per coefficient.
+    std::size_t total = size;
+    if constexpr (requires { ZigzagCodec<Int>::kMaxSize; })
+        total += c.size() <= 64 ? ZigzagCodec<Int>::kMaxSize * c.size() : 2 * c.size();
+    else
+        total += 2 * c.size();
+    std::vector<std::uint8_t> out;
+    out.reserve(total);
+    out.insert(out.end(), header, header + size);
+    for (const Int& x : c)
+        ZigzagCodec<Int>::write(out, x);
+    return out;
+}
+
+// Decodes out.size() coefficient varints from pos on, which
+// well_formed_varints() accepted; false (and the overflow flag set) if Int
+// cannot hold one. The input is well-formed, so that is the only failure.
+template <class Int>
+bool decode_varint_coefficients(std::span<Int> out, const std::vector<std::uint8_t>& in, std::size_t pos) {
+    for (Int& c : out) {
+        const std::size_t size = varint_size(in, pos);
+        auto value = ZigzagCodec<Int>::read(std::span<const std::uint8_t>(in.data() + pos, size));
+        if (!value)
+            return false;
+        c = std::move(*value);
+        pos += size;
+    }
+    return true;
+}
+
+// The coefficient syntax of the text form and the unversioned binary form,
+// -?[0-9]+: exactly what Checked<Word>::parse and BigInt::parse accept, so
+// the decoders leave it to Int::parse except where parse_coefficients()
+// fails.
 constexpr bool is_decimal(std::string_view text) {
     std::size_t i = !text.empty() && text.front() == '-' ? 1 : 0;
     if (i == text.size())
@@ -354,66 +613,70 @@ std::optional<AcnDyn<Int>> parse_dyn(std::string_view text) {
     return format_detail::decoded_value<AcnDyn<Int>, Int>(std::span<const Int>(coeffs), fields->k);
 }
 
-/// Binary encoding: varint(N), zigzag-varint(k), varint-prefixed decimal
-/// coefficients. See deserialize().
+/// Binary encoding: a 0 byte, the format version 1, varint(N),
+/// zigzag-varint(k), then a zigzag varint per coefficient (see the file
+/// comment). The same bytes for every backend. See deserialize().
 template <std::size_t N, class Int>
 std::vector<std::uint8_t> serialize(const Acn<N, Int>& value) {
-    std::vector<std::uint8_t> out;
-    format_detail::write_varint(out, static_cast<std::uint64_t>(N));
-    format_detail::write_zigzag(out, static_cast<std::int64_t>(value.scale_exp()));
-    auto c = value.coeffs();
-    for (std::size_t j = 0; j < N; ++j) {
-        std::string text = c[j].to_string();
-        format_detail::write_varint(out, static_cast<std::uint64_t>(text.size()));
-        out.insert(out.end(), text.begin(), text.end());
-    }
-    return out;
+    return format_detail::encode_versioned<Int>(value.coeffs(), value.scale_exp());
 }
 
 /// Inverse of serialize(); nullopt on truncated/malformed/mismatched-N
-/// input, including bytes after the last coefficient.
+/// input, including bytes after the last coefficient and a varint that is
+/// not minimal. Also reads the unversioned form serialize() wrote before.
 template <std::size_t N, class Int>
 std::optional<Acn<N, Int>> deserialize(const std::vector<std::uint8_t>& bytes) {
     std::size_t pos = 0;
     std::uint64_t n = 0;
+    ScaleExp k = 0;
+    std::array<Int, N> coeffs{};
+    if (format_detail::is_versioned(bytes)) {
+        if (!format_detail::read_versioned_header(bytes, pos, n, k) || n != N ||
+            !format_detail::well_formed_varints(bytes, pos, N) ||
+            !format_detail::decode_varint_coefficients<Int>(std::span<Int>(coeffs), bytes, pos))
+            return std::nullopt;
+        return format_detail::decoded_value<Acn<N, Int>, Int>(std::span<const Int>(coeffs), k);
+    }
     if (!format_detail::read_varint(bytes, pos, n) || n != N)
         return std::nullopt;
-    ScaleExp k = 0;
     if (!format_detail::read_scale_exp(bytes, pos, k) || !format_detail::well_formed_coefficients(bytes, pos, N))
         return std::nullopt;
-    std::array<Int, N> coeffs{};
     if (!format_detail::parse_coefficients<Int>(std::span<Int>(coeffs), format_detail::text_reader(bytes, pos)))
         return std::nullopt;
     return format_detail::decoded_value<Acn<N, Int>, Int>(std::span<const Int>(coeffs), k);
 }
 
-/// Binary encoding for AcnDyn; see serialize()/deserialize_dyn().
+/// Binary encoding for AcnDyn, the same as serialize()'s with n =
+/// value.precision(); see deserialize_dyn().
 template <class Int>
 std::vector<std::uint8_t> serialize_dyn(const AcnDyn<Int>& value) {
-    std::vector<std::uint8_t> out;
-    format_detail::write_varint(out, static_cast<std::uint64_t>(value.precision()));
-    format_detail::write_zigzag(out, static_cast<std::int64_t>(value.scale_exp()));
-    auto c = value.coeffs();
-    for (std::size_t j = 0; j < c.size(); ++j) {
-        std::string text = c[j].to_string();
-        format_detail::write_varint(out, static_cast<std::uint64_t>(text.size()));
-        out.insert(out.end(), text.begin(), text.end());
-    }
-    return out;
+    return format_detail::encode_versioned<Int>(value.coeffs(), value.scale_exp());
 }
 
 /// Inverse of serialize_dyn(); nullopt on truncated/malformed input,
-/// including bytes after the last coefficient and an n that is not a power
-/// of two of at most 2^30. Allocates only for the coefficients the input
-/// holds, never for the n it claims.
+/// including bytes after the last coefficient, a varint that is not
+/// minimal, and an n that is not a power of two of at most 2^30. Allocates
+/// only for the coefficients the input holds, never for the n it claims.
+/// Also reads the unversioned form serialize_dyn() wrote before.
 template <class Int>
 std::optional<AcnDyn<Int>> deserialize_dyn(const std::vector<std::uint8_t>& bytes) {
     std::size_t pos = 0;
     std::uint64_t n = 0;
+    ScaleExp k = 0;
+    if (format_detail::is_versioned(bytes)) {
+        // n is checked before anything is allocated for it: a valid
+        // precision (#19) that the input holds (#12).
+        if (!format_detail::read_versioned_header(bytes, pos, n, k) || !AcnDyn<Int>::is_valid_precision(n) ||
+            !format_detail::well_formed_varints(bytes, pos, n))
+            return std::nullopt;
+        std::vector<Int> coeffs(static_cast<std::size_t>(n));
+        if (!format_detail::decode_varint_coefficients<Int>(std::span<Int>(coeffs), bytes, pos))
+            return std::nullopt;
+        return format_detail::decoded_value<AcnDyn<Int>, Int>(std::span<const Int>(coeffs), k);
+    }
     // Checked before anything else: AcnDyn<Int>::is_valid_precision (#19).
     if (!format_detail::read_varint(bytes, pos, n) || !AcnDyn<Int>::is_valid_precision(n))
         return std::nullopt;
-    ScaleExp k = 0;
     if (!format_detail::read_scale_exp(bytes, pos, k) || !format_detail::well_formed_coefficients(bytes, pos, n))
         return std::nullopt;
     std::vector<Int> coeffs(static_cast<std::size_t>(n));

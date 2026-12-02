@@ -620,12 +620,23 @@ and a round-trippable text format plus a compact binary serialization (for cachi
 verification results across runs). (The prototype's exact `Z[i, sqrt(2)]` view,
 `into_sqrt2_repr`, is not provided.)
 
+The binary form is a `0` byte, the format version `1`, `varint(n)`, `zigzag(k)`, and
+a zigzag varint of unbounded length per coefficient (`z = 2|c| - (c < 0)` in 7-bit
+groups, least significant first). Every varint must be minimal, so a value has exactly
+one encoding, and the bytes are the same for every backend: `Checked<i64>` reads what
+`BigInt` wrote whenever it fits, and flags overflow otherwise. `BigInt` writes and
+reads the groups with `mpz_export`/`mpz_import`. The decoders still read the older
+unversioned form (`varint(n)`, `zigzag(k)`, then length-prefixed decimal coefficient
+text); its first byte, that of `n >= 1`, is never `0`.
+
 The decoders (`parse`, `parse_dyn`, `deserialize`, `deserialize_dyn` in `format.hpp`)
 take untrusted input and never throw on it:
 
 - Malformed input is `std::nullopt` and does not touch the overflow flag. That includes
-  a `k` outside `ScaleExp`, as written or after canonicalizing; a varint longer than 10
-  bytes or beyond 64 bits; an `AcnDyn` precision that `is_valid_precision` rejects;
+  a `k` outside `ScaleExp`, as written or after canonicalizing; an `n` or `k` varint
+  longer than 10 bytes or beyond 64 bits; in the versioned binary form, an unknown
+  version and a varint that is not minimal; an `AcnDyn` precision that
+  `is_valid_precision` rejects;
   bytes after the last coefficient; and, in the text form, anything after `k` other than
   ASCII whitespace and a `#` comment. Coefficients are `-?[0-9]+` (no `+`, no
   whitespace), for every backend.

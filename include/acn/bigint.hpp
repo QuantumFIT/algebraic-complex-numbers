@@ -14,10 +14,13 @@
 #include <cmath>
 #include <compare>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <gmp.h>
 
 #include "acn/config.hpp"
@@ -316,6 +319,46 @@ public:
         BigInt result;
         if (mpz_set_str(result.value_, owned.c_str(), 10) != 0)
             return std::nullopt;
+        return result;
+    }
+
+    // The coefficient encoding of format.hpp's binary form, a zigzag varint
+    // of any length: z = 2|x| - (x < 0) in 7-bit groups, least significant
+    // first, with the top bit set on every byte but the last, and no
+    // trailing zero group. mpz_export and mpz_import with one nail bit per
+    // byte write and read the groups directly.
+    void append_zigzag_varint(std::vector<std::uint8_t>& out) const {
+        if (is_zero()) {
+            out.push_back(0);
+            return;
+        }
+        BigInt z;
+        mpz_abs(z.value_, value_);
+        mpz_mul_2exp(z.value_, z.value_, 1);
+        if (mpz_sgn(value_) < 0)
+            mpz_sub_ui(z.value_, z.value_, 1);
+        const std::size_t size = (mpz_sizeinbase(z.value_, 2) + 6) / 7;
+        const std::size_t begin = out.size();
+        out.resize(begin + size);
+        std::size_t written = 0;
+        mpz_export(out.data() + begin, &written, -1, 1, 0, 1, z.value_);
+        ACN_ASSERT(written == size);
+        for (std::size_t i = begin; i + 1 < out.size(); ++i)
+            out[i] |= 0x80;
+    }
+
+    // The value of one such varint, given all its bytes (mpz_import skips
+    // their top bits). An exact backend holds every value, so it is never
+    // nullopt.
+    static std::optional<BigInt> from_zigzag_varint(std::span<const std::uint8_t> bytes) {
+        BigInt result;
+        mpz_import(result.value_, bytes.size(), -1, 1, 0, 1, bytes.data());
+        const bool negative = mpz_odd_p(result.value_) != 0;
+        if (negative)
+            mpz_add_ui(result.value_, result.value_, 1);
+        mpz_tdiv_q_2exp(result.value_, result.value_, 1);
+        if (negative)
+            mpz_neg(result.value_, result.value_);
         return result;
     }
 
