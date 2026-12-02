@@ -11,7 +11,8 @@
 // parse() ignores (only whitespace and a '#' comment may follow k; the
 // comment is not part of the round-trip contract -- it's for humans reading
 // logs, in the stream's locale). The coefficients and k are plain ASCII
-// decimal whatever the stream's locale and flags.
+// decimal whatever the stream's locale and flags; the field width does not
+// apply to them (operator<< resets it), so no fill is written into them.
 //
 // Binary form: varint(n), zigzag-varint(k), then per coefficient a
 // varint-prefixed decimal-ASCII string (reusing Int::to_string()/parse()
@@ -294,6 +295,7 @@ inline std::optional<ParsedFields> parse_fields(std::string_view text, std::size
 /// whatever the stream's locale.
 template <std::size_t N, class Int>
 std::ostream& operator<<(std::ostream& os, const Acn<N, Int>& value) {
+    os.width(0);  // the width would pad before '(' or, std::left, after it
     os << '(';
     auto c = value.coeffs();
     for (std::size_t j = 0; j < N; ++j) {
@@ -312,6 +314,7 @@ std::ostream& operator<<(std::ostream& os, const Acn<N, Int>& value) {
 /// parse_dyn() whatever the stream's locale.
 template <class Int>
 std::ostream& operator<<(std::ostream& os, const AcnDyn<Int>& value) {
+    os.width(0);  // see the Acn overload
     os << '(';
     auto c = value.coeffs();
     for (std::size_t j = 0; j < c.size(); ++j) {

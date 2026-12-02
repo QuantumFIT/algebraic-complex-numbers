@@ -596,7 +596,8 @@ take untrusted input and never throw on it:
 - The binary decoders allocate only in proportion to the input, whatever sizes it
   claims.
 - The text form writes `k` with `std::to_chars`, so it does not depend on the stream's
-  locale or flags (the `# ~a+bi` comment, for humans, does).
+  locale or flags (the `# ~a+bi` comment, for humans, does). `operator<<` resets the
+  field width, so `std::setw` pads neither the value nor its parentheses.
 
 ---
 

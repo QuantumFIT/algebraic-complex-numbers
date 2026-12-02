@@ -1,5 +1,6 @@
 #include <array>
 #include <cstdint>
+#include <iomanip>
 #include <ios>
 #include <limits>
 #include <locale>
@@ -172,15 +173,19 @@ TEST_CASE("the text form does not depend on the stream's locale or flags", "[for
     };
     auto value_part = [](const std::string& line) { return line.substr(0, line.find("  #")); };
 
-    std::ostringstream plain, grouped, flagged;
+    std::ostringstream plain, grouped, flagged, left, zero_fill;
     plain << x << '\n' << y;
     grouped.imbue(std::locale(std::locale::classic(), new GroupingPunct));
     grouped << x << '\n' << y;
     flagged << std::hex << std::showpos << std::uppercase << x << '\n' << y;
+    // The field width padded '(' itself: std::left put the fill between
+    // '(' and c0, and a '0' fill before '(' (review of #21).
+    left << std::left << std::setw(40) << x << '\n' << std::setw(40) << y;
+    zero_fill << std::setfill('0') << std::setw(40) << x << '\n' << std::internal << std::setw(40) << y;
     const auto [plain_x, plain_y] = lines(plain);
     REQUIRE(value_part(plain_x) == "(1, 0, 0, 0)/sqrt2^1235");
     REQUIRE(value_part(plain_y) == "(-1234567, 0, 2, 0)/sqrt2^-98765");
-    for (const std::ostringstream* out : {&grouped, &flagged}) {
+    for (const std::ostringstream* out : {&grouped, &flagged, &left, &zero_fill}) {
         const auto [text_x, text_y] = lines(*out);
         INFO(text_x << '\n' << text_y);
         REQUIRE(value_part(text_x) == value_part(plain_x));
