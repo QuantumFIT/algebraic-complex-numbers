@@ -182,6 +182,12 @@ inline bool well_formed_varints(const std::vector<std::uint8_t>& in, std::size_t
 template <class Int>
 struct DecimalZigzagCodec {
     static void write(std::vector<std::uint8_t>& out, const Int& c) {
+        // Zero first: its text could be "-0", which the borrow below for a
+        // negative c would take past the end of groups.
+        if (c.is_zero()) {
+            out.push_back(0);
+            return;
+        }
         const std::string text = c.to_string();
         const bool negative = text.front() == '-';
         std::vector<std::uint8_t> digits;  // of |c|, most significant first

@@ -492,6 +492,25 @@ TEST_CASE("the coefficient codecs write and read the same zigzag varints", "[for
     REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
 
+namespace {
+
+// What DecimalZigzagCodec::write uses of a backend whose to_string() writes
+// zero as "-0" (parse() must accept -?[0-9]+; to_string() is not
+// constrained further).
+struct NegativeZeroText {
+    bool is_zero() const { return true; }
+    std::string to_string() const { return "-0"; }
+};
+
+}  // namespace
+
+// The generic codec borrowed past the end of its groups for "-0" (a heap
+// overflow under ASan); zero is one 0 byte whatever its text.
+TEST_CASE("the generic coefficient codec writes zero as one 0 byte whatever its text", "[format]") {
+    REQUIRE(encoded<acn::format_detail::DecimalZigzagCodec<NegativeZeroText>>(NegativeZeroText{}) == Bytes{0});
+    REQUIRE(encoded<acn::format_detail::DecimalZigzagCodec<CheckedI64>>(CheckedI64(0)) == Bytes{0});
+}
+
 // A coefficient decodes into Checked<Word> iff it fits; otherwise the
 // decoder flags overflow, like Checked<Word>::parse, so a driver can retry
 // with BigInt. z = 2^bits - 1 is the minimum, -2^(bits-1).
