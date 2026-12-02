@@ -400,8 +400,10 @@ allocation and a function call from *every* arithmetic operation and from `opera
 
 Every operation that computes a new `k` goes through `scale_exp.hpp`, which computes it
 exactly and raises `std::overflow_error` if it leaves `ScaleExp`, in every build. The
-check is conservative in two places: a product whose raw `k` exceeds the maximum throws
-even if canonicalization would have brought it back into range, and so does an `AcnDyn`
+check is conservative in three places: a product whose raw `k` exceeds the maximum throws
+even if canonicalization would have brought it back into range; `fma_into` throws for a
+product whose raw `k` is below the minimum (the product itself is not representable)
+before it adds the accumulator, even where `d + a*b` would be; and so does an `AcnDyn`
 operation that widens an `n = 2` operand whose coefficients are both odd at the minimum
 `k` (its `n >= 4` form has `k - 1`, §6), even if the result would fit. (The other factor
 of a zero product is not widened: the product is zero.) Zero never overflows

@@ -3,8 +3,8 @@
 // Thread-local reusable scratch buffers for AcnDyn's internal temporaries
 // (PLAN.md §5.1/§5.3's "context-owned ScratchBuffer" motivation).
 // AcnDyn's operations for n > kInlineN previously allocated a fresh
-// std::vector<Int> on every call for canonicalize's 2n scratch, the
-// scale-aligned copies in align_and_combine, and fma_into's product/
+// std::vector<Int> on every call for canonicalize's 2n scratch (which
+// canonicalize no longer needs), the scale-aligned copies in align_and_combine, and fma_into's product/
 // accumulator copies -- exactly the per-term allocation cost DESIGN.md
 // §5.4/§8 says the _into forms exist to avoid.
 //
