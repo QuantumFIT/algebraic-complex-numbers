@@ -87,9 +87,10 @@ struct NormDivisor {
 
 /// a / u for a unit u (see is_unit()); std::invalid_argument if u is not
 /// a unit. O(n) for u = +-omega^j * sqrt(2)^m, O(n^3) for other units.
-// A monomial unit u = +-omega^j * sqrt(2)^m is inverted directly: negate
-// if the sign is -1, un-rotate by j, un-scale by m. Any other unit, such
-// as 1 + sqrt(2), goes through its field norm like divide_exact: N(u) is
+// A monomial unit u = +-omega^j * sqrt(2)^m is inverted directly: un-rotate
+// by j (by j - n for the sign -1: -1 == omega^n, and a single rotation
+// negates only the coefficients that wrap around), un-scale by m. Any other
+// unit, such as 1 + sqrt(2), goes through its field norm like divide_exact: N(u) is
 // +-2^e, so the division is always exact. Once Int's overflow flag is set,
 // u or its norm may be wrong, so a divisor that looks like a non-unit
 // raises nothing; the result is then as meaningless as everything else
@@ -115,8 +116,8 @@ AcnT divide_by_unit(const AcnT& a, const AcnT& u) {
     }
 
     if (nonzero == 1 && (uc[unit_index] == Int(1) || uc[unit_index] == Int(-1))) {
-        AcnT result = (uc[unit_index] == Int(-1)) ? -a : a;
-        result = result.mul_omega(-static_cast<long long>(unit_index));
+        const long long n = static_cast<long long>(uc.size());
+        const AcnT result = a.mul_omega((uc[unit_index] == Int(-1) ? n : 0) - static_cast<long long>(unit_index));
         // u == sign*omega^unit_index * sqrt2^m, and since u's canonical
         // numerator is exactly the monomial sign*omega^unit_index, the
         // (c,k)~c/sqrt2^k convention gives u.scale_exp() == -m. So u^-1's
@@ -130,8 +131,9 @@ AcnT divide_by_unit(const AcnT& a, const AcnT& u) {
     // odd in canonical form, and N(u) == +-c^n.
     if (nonzero > 1) {
         const detail::NormDivisor<Int> divisor(uc);
+        // +-1 divides every coefficient. 0 / u is 0 at k = 0, whatever u's k.
         if (divisor.is_unit())
-            return *divisor.divide(a, u.scale_exp());  // +-1 divides every coefficient
+            return a.is_zero() ? a : *divisor.divide(a, u.scale_exp());
     }
     // Not a unit, or an overflow made u or its norm wrong (see above).
     ACN_REQUIRE(Int::overflow_seen(), std::invalid_argument, "acn: divide_by_unit needs a unit divisor");

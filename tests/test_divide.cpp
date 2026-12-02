@@ -1,3 +1,4 @@
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -197,6 +198,35 @@ TEST_CASE("divide_by_unit divides exactly by a unit that is not a monomial", "[d
         REQUIRE(divide_exact(x8, unit) == q);
         REQUIRE(divide_by_unit(x8.widen(16), unit) == q);
     }
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+}
+
+// Review of #28: a / -omega^j negated all of a and then rotated it, which
+// flagged an INT64_MIN coefficient that the rotation leaves unnegated.
+TEST_CASE("divide_by_unit by -omega^j negates only the coefficients that wrap around", "[divide][unit][overflow]") {
+    volatile i64 min_value = std::numeric_limits<i64>::min();
+    const Acn4 a = Acn4::from_ints({min_value, 1, 0, 0}, 0);
+    for (long long j = 0; j < 8; ++j) {
+        INFO(j);
+        CheckedI64::clear_overflow();
+        const Acn4 q = divide_by_unit(a, -Acn4::omega(j));
+        const bool flagged = CheckedI64::overflow_seen();
+        // a * omega^(4 - j) == a / -omega^j; only the rotation can negate
+        // INT64_MIN, when it wraps coefficient 0 around (j >= 1 and j <= 4).
+        CheckedI64::clear_overflow();
+        const Acn4 expected = a.mul_omega(4 - j);
+        REQUIRE(flagged == CheckedI64::overflow_seen());
+        if (!flagged)
+            REQUIRE(q == expected);
+    }
+    CheckedI64::clear_overflow();
+    const Acn4 q = divide_by_unit(a, -Acn4::omega(2));  // a / -i == a * i
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+    REQUIRE(q == Acn4::from_ints({0, 0, min_value, 1}, 0));
+
+    const Dyn dyn_a = Dyn::from_ints(4, std::vector<i64>{min_value, 1, 0, 0}, 0);
+    CheckedI64::clear_overflow();
+    REQUIRE(divide_by_unit(dyn_a, -Dyn::omega(4, 2)) == Dyn::from_ints(4, std::vector<i64>{0, 0, min_value, 1}, 0));
     REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
 

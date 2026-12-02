@@ -199,6 +199,18 @@ TEST_CASE("divide_by_unit raises std::overflow_error when the quotient's k leave
     REQUIRE(acn::divide_by_unit(Acn4::zero(), unit_at(kMinK)) == Acn4::zero());
 }
 
+// Review of #28: 0 / u for a unit u that is not a monomial went through the
+// norm and computed -u.k + 2e, which raised near the minimum k.
+TEST_CASE("divide_by_unit of zero by a non-monomial unit at the minimum k is zero", "[scale_exp]") {
+    const Acn4 u = make({1, 1, 0, -1}, kMinK);  // (1 + sqrt2) / sqrt2^kmin
+    REQUIRE(u.is_unit());
+    REQUIRE_FALSE(u.is_monomial_unit());
+    REQUIRE(acn::divide_by_unit(Acn4::zero(), u) == Acn4::zero());
+    const Dyn dyn_u = make_dyn({1, 1, 0, -1}, kMinK);
+    REQUIRE(acn::divide_by_unit(Dyn::zero(4), dyn_u) == Dyn::zero(4));
+    REQUIRE_THROWS_AS(acn::divide_by_unit(unit_at(1), u), std::overflow_error);
+}
+
 // L11 (#37) and M2 (#15): is_integer negated k, which is UB for the minimum
 // 64-bit k (Debug aborted), and with a 32-bit k it took 2^30 shift steps
 // per coefficient and flagged overflow.
