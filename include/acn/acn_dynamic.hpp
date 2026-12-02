@@ -188,7 +188,7 @@ private:
     // Borrows no scratch (canonicalize needs none), so it cannot fail to
     // allocate: an operation that resizes its destination and then
     // canonicalizes it keeps the strong guarantee of reallocate.
-    void canonicalize_self() { acn::canonicalize<Int>(coeff_span(), k_, {}); }
+    void canonicalize_self() { acn::canonicalize<Int>(coeff_span(), k_); }
 
     // std::invalid_argument unless n is a valid precision. Every public way
     // to choose a precision checks it, in every build.

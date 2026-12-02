@@ -10,6 +10,8 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -137,4 +139,157 @@ TEST_CASE("scale alignment across a large k gap is exact and fast", "[kernels][o
     REQUIRE_FALSE(flags<CheckedI64>([&] { fits = Checked4::one().scale(-124) + Checked4::one(); }));
     REQUIRE(fits.coeffs()[0] == CheckedI64((i64(1) << 62) + 1));
     REQUIRE(fits.scale_exp() == 124);
+}
+
+namespace {
+
+// A coefficient vector with hidden factors: the low bits are cleared to
+// a shared power of two, and often c[j] and c[j + n/2] get equal parity
+// (sqrt(2) divides the numerator then).
+template <class Int>
+std::vector<Int> reducible_words(std::mt19937_64& rng, std::size_t n) {
+    std::vector<Int> c(n);
+    for (auto& value : c)
+        value = Int(rng() % 4 == 0 ? 0 : boundary_int(rng));
+    if (rng() % 2 == 0) {
+        const unsigned shift = static_cast<unsigned>(rng() % 70);
+        for (auto& value : c) {
+            const auto word = static_cast<acn::u64>(value.value());
+            value = Int(static_cast<i64>(shift >= 64 ? 0 : (word >> shift) << shift));
+        }
+    }
+    if constexpr (sizeof(typename Int::word_type) > sizeof(i64)) {
+        // Shared factors of two beyond the low 64 bits.
+        if (rng() % 3 == 0) {
+            const unsigned shift = 1 + static_cast<unsigned>(rng() % 100);
+            for (auto& value : c)
+                value = Int(static_cast<i128>(static_cast<acn::u128>(value.value()) << shift));
+        }
+    }
+    if (n >= 4 && rng() % 2 == 0)
+        for (std::size_t j = 0; j < n / 2; ++j)
+            if (c[j].is_even() != c[j + n / 2].is_even())
+                c[j + n / 2] = Int(c[j + n / 2].value() ^ 1);
+    return c;
+}
+
+ScaleExp random_k(std::mt19937_64& rng) {
+    constexpr ScaleExp lo = std::numeric_limits<ScaleExp>::min();
+    constexpr ScaleExp hi = std::numeric_limits<ScaleExp>::max();
+    switch (rng() % 3) {
+        case 0:
+            return static_cast<ScaleExp>(lo + static_cast<ScaleExp>(rng() % 140));
+        case 1:
+            return static_cast<ScaleExp>(hi - static_cast<ScaleExp>(rng() % 4));
+        default:
+            return static_cast<ScaleExp>(static_cast<int>(rng() % 21) - 10);
+    }
+}
+
+// canonicalize(c, k) as (c, k, threw); never flags.
+template <class Int, class Canonicalize>
+std::pair<std::vector<Int>, std::pair<ScaleExp, bool>> run_canonicalize(std::vector<Int> c, ScaleExp k,
+                                                                        Canonicalize&& canonicalize) {
+    bool threw = false;
+    const bool flagged = flags<Int>([&] {
+        try {
+            canonicalize(std::span<Int>(c), k);
+        } catch (const std::overflow_error&) {
+            threw = true;
+        }
+    });
+    REQUIRE_FALSE(flagged);
+    return {c, {k, threw}};
+}
+
+template <class Int>
+void check_canonicalize_words(std::mt19937_64& rng, std::size_t n) {
+    const std::vector<Int> c = reducible_words<Int>(rng, n);
+    const ScaleExp k = random_k(rng);
+    const auto words = run_canonicalize(c, k, [](std::span<Int> x, ScaleExp& y) { acn::canonicalize<Int>(x, y); });
+    const auto generic =
+        run_canonicalize(c, k, [](std::span<Int> x, ScaleExp& y) { acn::detail::canonicalize_generic<Int>(x, y); });
+    REQUIRE(words == generic);
+    // A throw leaves (c, k) as given (#18), the sqrt(2) step's included.
+    if (words.second.second)
+        REQUIRE((words.first == c && words.second.first == k));
+    if (!words.second.second)
+        REQUIRE(acn::is_canonical<Int>(std::span<const Int>(words.first), words.second.first, std::span<Int>()));
+#if defined(ACN_WITH_GMP)
+    std::vector<acn::BigInt> big(n);
+    // BigInt(i64) only: the i128 words are compared through to_string.
+    for (std::size_t j = 0; j < n; ++j) {
+        const auto parsed = acn::BigInt::parse(c[j].to_string());
+        REQUIRE(parsed.has_value());
+        big[j] = *parsed;
+    }
+    const auto exact = run_canonicalize(
+        big, k, [](std::span<acn::BigInt> x, ScaleExp& y) { acn::canonicalize<acn::BigInt>(x, y); });
+    REQUIRE(exact.second == words.second);
+    for (std::size_t j = 0; j < n; ++j)
+        REQUIRE(exact.first[j].to_string() == words.first[j].to_string());
+#endif
+}
+
+// #18 on the word path: c is even reduced by 2^t down to k = min, and
+// sqrt(2) still divides it, so the sqrt(2) step's k would leave ScaleExp.
+// Both paths raise and leave (c, k) as given.
+template <class Int>
+void check_canonicalize_sqrt2_step_at_min(std::mt19937_64& rng) {
+    const std::size_t n = std::size_t{4} << (rng() % 4);
+    const unsigned t = static_cast<unsigned>(rng() % 8);
+    std::vector<Int> c(n);
+    for (std::size_t j = 0; j < n / 2; ++j) {
+        i64 low = boundary_int(rng) / 256;
+        i64 high = boundary_int(rng) / 256;
+        if (j == 0)
+            low |= 1;  // some coefficient is odd before the shift
+        if (((low ^ high) & 1) != 0)
+            high ^= 1;  // equal parity: sqrt(2) divides u
+        c[j] = Int(low * (i64(1) << t));
+        c[j + n / 2] = Int(high * (i64(1) << t));
+    }
+    const ScaleExp k = static_cast<ScaleExp>(std::numeric_limits<ScaleExp>::min() + static_cast<ScaleExp>(2 * t));
+    const auto words = run_canonicalize(c, k, [](std::span<Int> x, ScaleExp& y) { acn::canonicalize<Int>(x, y); });
+    const auto generic =
+        run_canonicalize(c, k, [](std::span<Int> x, ScaleExp& y) { acn::detail::canonicalize_generic<Int>(x, y); });
+    REQUIRE(words.second.second);
+    REQUIRE((words.first == c && words.second.first == k));
+    REQUIRE(generic == words);
+}
+
+}  // namespace
+
+// #45: canonicalize works on the machine words of a Checked backend.
+TEST_CASE("canonicalize on Checked words matches the generic path and BigInt", "[kernels][canonical]") {
+    std::mt19937_64 rng(45);
+    for (int round = 0; round < 4000; ++round) {
+        const std::size_t n = std::size_t{1} << (rng() % 6);
+        check_canonicalize_words<CheckedI64>(rng, n);
+        check_canonicalize_words<CheckedI128>(rng, n);
+    }
+}
+
+TEST_CASE("canonicalize on Checked words is strong at the sqrt(2) step's minimum k", "[kernels][canonical]") {
+    std::mt19937_64 rng(4518);
+    for (int round = 0; round < 1000; ++round) {
+        check_canonicalize_sqrt2_step_at_min<CheckedI64>(rng);
+        check_canonicalize_sqrt2_step_at_min<CheckedI128>(rng);
+    }
+}
+
+TEST_CASE("Checked ctz is the trailing zero count of the two's complement word", "[kernels]") {
+    std::mt19937_64 rng(4545);
+    for (int round = 0; round < 2000; ++round) {
+        const i64 low = boundary_int(rng);
+        if (low == 0)
+            continue;
+        int expected = 0;
+        while (((static_cast<acn::u64>(low) >> expected) & 1u) == 0)
+            ++expected;
+        REQUIRE(CheckedI64(low).ctz() == expected);
+        REQUIRE(CheckedI128(low).ctz() == expected);
+        const i128 high = static_cast<i128>(static_cast<acn::u128>(static_cast<acn::u64>(low)) << 64);
+        REQUIRE(CheckedI128(high).ctz() == expected + 64);
+    }
 }

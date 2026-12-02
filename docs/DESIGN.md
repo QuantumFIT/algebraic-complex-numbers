@@ -360,7 +360,9 @@ The implementation (`canonical.hpp`) computes the same result without forming
 `sqrt(2) * u`, so a fixed-width backend can never overflow while canonicalizing:
 
 - Bulk even reduction: divide every coefficient by `2^t`, `t = min_j ctz(c_j)`, and
-  `k -= 2t` (the prototype's `normalize()`, generalized).
+  `k -= 2t` (the prototype's `normalize()`, generalized). For a `Checked` backend this
+  works on the machine words: `t` is one `countr_zero` of the OR of all coefficients
+  (which is also the zero test), and the scan stops at the first odd coefficient.
 - Now some coefficient is odd, so `2 = sqrt(2)^2` does not divide `u`, and at most one
   `1/sqrt(2)` step remains. In blocks `B0..B3` of `n/4` coefficients,
   `sqrt(2) * u = (B1 - B3, B0 + B2, B1 + B3, B2 - B0)`, so `sqrt(2) | u` iff `c_j` and

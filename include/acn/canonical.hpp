@@ -5,11 +5,13 @@
 // or sqrt(2) does not divide the numerator u. Canonicalizing never clamps k
 // at zero; k may go negative.
 
+#include <cstddef>
 #include <span>
 #include <stdexcept>
 #include <utility>
 
 #include "acn/config.hpp"
+#include "acn/int_backend.hpp"
 #include "acn/scale_exp.hpp"
 #include "acn/stats.hpp"
 #include "acn/types.hpp"
@@ -90,7 +92,7 @@ namespace detail {
 // undoes the even reduction by `shift` that came before it on c (the
 // caller restores k), and raises std::overflow_error. The even reduction
 // shifted values that 2^shift divides, so shifting them back restores
-// them exactly, without overflow.
+// them exactly, without overflow (and, for Checked, without a flag).
 template <class Int>
 [[noreturn]] ACN_COLD void undo_even_reduction_and_throw(std::span<Int> c, int shift) {
     for (auto& value : c)
@@ -99,57 +101,93 @@ template <class Int>
     require_failed<std::overflow_error>(kScaleExpOutOfRange);
 }
 
-}  // namespace detail
-
-/// Reduces (c, k) to the unique canonical form in place. scratch is not
-/// used: it may be empty, or else must have size 2*c.size() and must not
-/// alias c. If the canonical k would leave ScaleExp, raises
-/// std::overflow_error and leaves (c, k) unchanged.
-// canonicalize(c, k): in place. `scratch` is no longer used (the sqrt(2)
-// step works in place) but stays in the signature, so callers are
-// unchanged; the library's own pass an empty span. Never flags a
-// Checked overflow: the even reduction only shifts right, and the sqrt(2)
-// step is a parity test and divide_by_sqrt2. The even reduction
-// range-checks its new k before it changes c. If the sqrt(2) step's k is
-// out of range, the even reduction is undone on that (cold) path, so a
-// throw leaves (c, k) unchanged at no cost to the common case.
+// canonicalize for Checked<Word>, on the machine words: the OR of the
+// coefficients is both the zero test and, by one countr_zero, the shared
+// power of two (ctz(x | y) == min(ctz x, ctz y) for nonzero x, y, and
+// ctz(-x) == ctz(x)); every coefficient is then shifted (0 >> t is 0), and
+// the sqrt(2) test compares the low bits of c[j] and c[j + n/2]. The scan
+// stops at the first odd coefficient (no shared factor of two then), and
+// the parity test at the first mismatch. Both loops are deliberately
+// scalar with an early exit: the coefficients were usually just stored
+// one word at a time, and a vectorized OR reduction that loads them back
+// as wider words stalls on store forwarding (measured: slower than the old
+// per-coefficient ctz loop despite half the instructions).
 template <class Int>
-void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
+void canonicalize_words(std::span<Int> c, ScaleExp& k) {
+    using Word = typename Int::word_type;
+    using Unsigned = typename unsigned_word<Word>::type;
     const std::size_t n = c.size();
-    ACN_ASSERT(scratch.empty() || scratch.size() == 2 * n);
-    ACN_ASSERT(scratch.empty() || scratch.data() != c.data());
-    (void)scratch;
-    ACN_STAT_INC(canonicalize_calls);
-
-    if (all_zero<Int>(c)) {
+    Unsigned any = 0;
+    for (const auto& value : c) {
+        any |= static_cast<Unsigned>(value.value());
+        if ((any & 1u) != 0)
+            break;
+    }
+    if (any == 0) {
         k = 0;
         return;
     }
+    int shared = 0;
+    if ((any & 1u) == 0) {
+        shared = trailing_zeros(any);
+        // The new k first: if it is out of range, (c, k) is left unchanged.
+        const ScaleExp reduced_k = scale_exp_sub(k, 2LL * shared);
+        for (auto& value : c)
+            value = Int(static_cast<Word>(value.value() >> shared));
+        k = reduced_k;
+    }
+    if (n < 4)
+        return;
+    const std::size_t half = n / 2;
+    for (std::size_t j = 0; j < half; ++j)
+        if (((c[j].value() ^ c[j + half].value()) & 1) != 0)
+            return;
+    ScaleExp reduced_k;
+    if (__builtin_sub_overflow(k, 1, &reduced_k)) [[unlikely]] {
+        // k fitted before the even reduction lowered it by 2 * shared.
+        k = static_cast<ScaleExp>(k + 2 * shared);
+        undo_even_reduction_and_throw<Int>(c, shared);
+    }
+    divide_by_sqrt2<Int>(c);
+    k = reduced_k;
+    ACN_STAT_INC(mul_by_sqrt2_calls);
+    ACN_STAT_INC(canonicalize_iterations);
+}
 
+// canonicalize for any other IntBackend (BigInt): the same steps through
+// the backend's members.
+template <class Int>
+void canonicalize_generic(std::span<Int> c, ScaleExp& k) {
+    const std::size_t n = c.size();
     // Bulk even reduction: divide out every shared factor of two at once,
-    // rather than one sqrt(2) step at a time.
+    // rather than one sqrt(2) step at a time. One pass finds the smallest
+    // ctz of the nonzero coefficients (none: c is zero) and stops at an
+    // odd one.
     int shared_ctz = -1;
     for (const auto& value : c) {
         if (value.is_zero())
             continue;
-        int t = value.ctz();
+        const int t = value.is_even() ? value.ctz() : 0;
         if (shared_ctz < 0 || t < shared_ctz)
             shared_ctz = t;
+        if (shared_ctz == 0)
+            break;
+    }
+    if (shared_ctz < 0) {
+        k = 0;
+        return;
     }
     if (shared_ctz > 0) {
         // The new k first: if it is out of range, (c, k) is left unchanged.
-        const ScaleExp reduced_k = detail::scale_exp_sub(k, 2LL * shared_ctz);
+        const ScaleExp reduced_k = scale_exp_sub(k, 2LL * shared_ctz);
         for (auto& value : c)
             if (!value.is_zero())
                 value = value.shift_right(shared_ctz);
         k = reduced_k;
     }
 
-    if (n < 4) {
-        // No omega^(n/4); the bulk-even path above is all there is.
-        ACN_ASSERT(is_canonical<Int>(std::span<const Int>(c), k, scratch));
-        return;
-    }
+    if (n < 4)
+        return;  // No omega^(n/4); the bulk-even path above is all there is.
 
     // A hidden common 1/sqrt(2) factor. There is at most one: some
     // coefficient is odd now, so 2 = sqrt(2)^2 does not divide u.
@@ -160,7 +198,7 @@ void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
         // shared_ctz >= 0, as c is not all zero, and k fitted before the
         // even reduction lowered it by 2 * shared_ctz.
         k = static_cast<ScaleExp>(k + 2 * shared_ctz);
-        detail::undo_even_reduction_and_throw<Int>(c, shared_ctz);
+        undo_even_reduction_and_throw<Int>(c, shared_ctz);
     }
     divide_by_sqrt2<Int>(c);
     k = reduced_k;
@@ -168,8 +206,42 @@ void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
     // rejects the other cases multiplies nothing.
     ACN_STAT_INC(mul_by_sqrt2_calls);
     ACN_STAT_INC(canonicalize_iterations);
+}
+
+}  // namespace detail
+
+/// Reduces (c, k) to the unique canonical form in place. If the canonical
+/// k would leave ScaleExp, raises std::overflow_error and leaves (c, k)
+/// unchanged.
+// Never flags a Checked overflow: the even reduction only shifts right,
+// and the sqrt(2) step is a parity test and divide_by_sqrt2. Needs no
+// scratch, so it cannot fail to allocate. Both paths range-check the even
+// reduction's new k before they change c; if the sqrt(2) step's k is out
+// of range, the even reduction is undone on that (cold) path, so a throw
+// leaves (c, k) unchanged at no cost to the common case.
+template <class Int>
+void canonicalize(std::span<Int> c, ScaleExp& k) {
+    ACN_STAT_INC(canonicalize_calls);
+    if constexpr (detail::is_checked_int<Int>)
+        detail::canonicalize_words<Int>(c, k);
+    else
+        detail::canonicalize_generic<Int>(c, k);
     // The debug check of DESIGN.md §10: the result is canonical.
-    ACN_ASSERT(is_canonical<Int>(std::span<const Int>(c), k, scratch));
+    ACN_ASSERT(is_canonical<Int>(std::span<const Int>(c), k, std::span<Int>()));
+}
+
+/// Reduces (c, k) to the unique canonical form in place, as
+/// canonicalize(c, k). scratch is not used: it may be empty, or else must
+/// have size 2*c.size() and must not alias c.
+// The form with scratch: it is no longer used (the sqrt(2) step works in
+// place) but stays in the signature, so callers are unchanged; the
+// library's own call the form without it.
+template <class Int>
+void canonicalize(std::span<Int> c, ScaleExp& k, std::span<Int> scratch) {
+    ACN_ASSERT(scratch.empty() || scratch.size() == 2 * c.size());
+    ACN_ASSERT(scratch.empty() || scratch.data() != c.data());
+    (void)scratch;
+    canonicalize<Int>(c, k);
 }
 
 }  // namespace acn

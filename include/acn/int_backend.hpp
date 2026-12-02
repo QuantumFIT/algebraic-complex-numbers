@@ -32,6 +32,19 @@ constexpr int leading_zeros(Unsigned bits) {
     }
 }
 
+// Number of trailing zero bits of a nonzero unsigned word, over two 64-bit
+// halves for a wider word (as leading_zeros).
+template <class Unsigned>
+constexpr int trailing_zeros(Unsigned bits) {
+    if constexpr (sizeof(Unsigned) <= sizeof(u64)) {
+        return std::countr_zero(bits);
+    } else {
+        static_assert(sizeof(Unsigned) == 2 * sizeof(u64));
+        const u64 low = static_cast<u64>(bits);
+        return low != 0 ? std::countr_zero(low) : 64 + std::countr_zero(static_cast<u64>(bits >> 64));
+    }
+}
+
 // The unsigned type of the same width as a signed machine word. In strict
 // ISO mode (-std=c++20, which this project builds with) the standard type
 // traits do not treat __int128 as an integer type: std::is_signed_v is
@@ -186,13 +199,7 @@ public:
     // Equal for x and -x when x != 0, so the sign of word_ does not matter.
     int ctz() const {
         ACN_ASSERT(!is_zero());
-        Unsigned bits = static_cast<Unsigned>(word_);
-        int count = 0;
-        while ((bits & 1u) == 0) {
-            bits >>= 1;
-            ++count;
-        }
-        return count;
+        return detail::trailing_zeros(static_cast<Unsigned>(word_));
     }
 
     // General exact division (used by divide.hpp): nullopt if divisor
@@ -284,6 +291,17 @@ public:
         return Checked(static_cast<Word>(negative ? Unsigned(0) - magnitude : magnitude));
     }
 };
+
+namespace detail {
+
+// True for Checked<Word>: canonical.hpp then works on the machine words.
+template <class Int>
+inline constexpr bool is_checked_int = false;
+
+template <class Word>
+inline constexpr bool is_checked_int<Checked<Word>> = true;
+
+}  // namespace detail
 
 using CheckedI64 = Checked<i64>;
 using CheckedI128 = Checked<i128>;
