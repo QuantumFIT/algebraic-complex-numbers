@@ -199,6 +199,29 @@ TEST_CASE("divide_by_unit raises std::overflow_error when the quotient's k leave
     REQUIRE(acn::divide_by_unit(Acn4::zero(), unit_at(kMinK)) == Acn4::zero());
 }
 
+// Review of #18: divide_exact range-checked the quotient's k before
+// canonicalizing, which lowers it by up to 2e (2^e the power of two in
+// N(b)), so a representable quotient near the maximum k raised.
+TEST_CASE("divide_exact range-checks the quotient's canonical k, not the raw one", "[scale_exp]") {
+    const Acn4 b = make({1, 1, 0, 0}, 0);  // 1 + omega, N(b) == 2
+    for (const ScaleExp k : {kMaxK, kMaxK - 1, kMaxK - 2}) {
+        INFO(k);
+        const Acn4 expected = unit_at(k);
+        const Acn4 x = b * expected;  // (1 + omega) / sqrt2^k
+        REQUIRE(x.scale_exp() == k);
+        REQUIRE(acn::divide_exact(x, b) == expected);
+        const Dyn dyn_b = make_dyn({1, 1, 0, 0}, 0);
+        REQUIRE(acn::divide_exact(dyn_b * dyn_unit_at(k), dyn_b) == dyn_unit_at(k));
+    }
+    using Acn2 = Acn<2, CheckedI64>;
+    const Acn2 one_plus_i = Acn2::from_ints({1, 1}, opaque(0));
+    const Acn2 at_max = Acn2::from_ints({1, 1}, opaque(kMaxK));
+    REQUIRE(acn::divide_exact(at_max, one_plus_i) == Acn2::from_ints({1, 0}, opaque(kMaxK)));
+    // A quotient whose canonical k is out of range still raises.
+    // (1 + omega) * unit / sqrt2^(max + 1)
+    REQUIRE_THROWS_AS(acn::divide_exact(unit_at(kMaxK), b), std::overflow_error);
+}
+
 // Review of #28: 0 / u for a unit u that is not a monomial went through the
 // norm and computed -u.k + 2e, which raised near the minimum k.
 TEST_CASE("divide_by_unit of zero by a non-monomial unit at the minimum k is zero", "[scale_exp]") {

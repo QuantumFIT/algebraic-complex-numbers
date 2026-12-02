@@ -15,6 +15,7 @@
 
 #include <concepts>
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -28,6 +29,18 @@
 namespace acn {
 
 namespace detail {
+
+// AcnT::from_coeffs(c, k) for a k above ScaleExp's range, which
+// canonicalizing may lower back into it. Canonicalize at the maximum k
+// instead, then move the canonical value to its actual k, like
+// format_detail::decoded_value does near the minimum. std::overflow_error
+// if the canonical k does not fit either.
+template <class AcnT, class Int>
+ACN_COLD AcnT from_coeffs_above_max(std::span<const Int> c, i128 k) {
+    constexpr ScaleExp kMaxK = std::numeric_limits<ScaleExp>::max();
+    const AcnT at_max = AcnT::from_coeffs(c, kMaxK);
+    return AcnT::from_coeffs(at_max.coeffs(), scale_exp_sub(k, static_cast<i128>(kMaxK) - at_max.scale_exp()));
+}
 
 // A type whose precision is a runtime value, with widen(m) to a larger one
 // (AcnDyn). Acn<N, Int>'s precision is a compile-time constant instead.
@@ -76,10 +89,13 @@ struct NormDivisor {
                 return std::nullopt;
             value = *q;
         }
-        // a.k - b.k + 2e. The difference is taken in i128, so only the
-        // final k is range-checked (std::overflow_error).
-        const i128 k_difference = static_cast<i128>(a.scale_exp()) - b_k;
-        return AcnT::from_coeffs(quotient, scale_exp_add(k_difference, 2LL * power_of_two));
+        // a.k - b.k + 2e, computed in i128. Canonicalizing lowers it by up
+        // to 2e, so a k above the range may still give a representable
+        // quotient; only one below it certainly does not (std::overflow_error).
+        const i128 k = static_cast<i128>(a.scale_exp()) - b_k + 2 * static_cast<i128>(power_of_two);
+        if (k > std::numeric_limits<ScaleExp>::max()) [[unlikely]]
+            return from_coeffs_above_max<AcnT>(std::span<const Int>(quotient), k);
+        return AcnT::from_coeffs(quotient, scale_exp_add(k, 0));
     }
 };
 
