@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -363,5 +364,41 @@ TEST_CASE("the decoders reject a k outside ScaleExp as given or after canonicali
     REQUIRE(acn::parse_dyn<acn::BigInt>(big_text("0, " + p100 + ", 0, -" + p100, 201)) ==
             AcnDyn<acn::BigInt>::from_ints(4, std::array<i64, 4>{1, 0, 0, 0}, opaque(kMinK)));
     REQUIRE_FALSE(acn::parse_dyn<acn::BigInt>(big_text("0, " + p100 + ", 0, -" + p100, 200)).has_value());
+#endif
+}
+
+// Review of #18 (CodeRabbit on PR #56): canonicalize applied the even
+// reduction to (c, k) before it found that the sqrt(2) step after it took
+// k below the minimum, so a caller that caught the std::overflow_error
+// was left with a partly reduced (c, k), which is not canonical.
+template <class Int>
+void check_canonicalize_is_strong() {
+    // 2 + 2i = 2 * sqrt2 * omega: the even reduction lowers k by 2, the
+    // sqrt(2) step by one more.
+    const std::array<Int, 4> two_two{Int(2), Int(0), Int(2), Int(0)};
+    std::array<Int, 8> scratch{};
+    std::array<Int, 4> c = two_two;
+    ScaleExp k = opaque(kMinK + 2);
+    REQUIRE_THROWS_AS(acn::canonicalize<Int>(std::span<Int>(c), k, std::span<Int>(scratch)), std::overflow_error);
+    REQUIRE(c == two_two);
+    REQUIRE(k == kMinK + 2);
+    // One more step of k, and it completes: omega / sqrt2^min.
+    k = opaque(kMinK + 3);
+    acn::canonicalize<Int>(std::span<Int>(c), k, std::span<Int>(scratch));
+    REQUIRE(c == std::array<Int, 4>{Int(0), Int(1), Int(0), Int(0)});
+    REQUIRE(k == kMinK);
+    // An even reduction that does not fit by itself changes nothing either.
+    const std::array<Int, 4> four{Int(4), Int(0), Int(0), Int(0)};
+    c = four;
+    k = opaque(kMinK + 3);
+    REQUIRE_THROWS_AS(acn::canonicalize<Int>(std::span<Int>(c), k, std::span<Int>(scratch)), std::overflow_error);
+    REQUIRE(c == four);
+    REQUIRE(k == kMinK + 3);
+}
+
+TEST_CASE("canonicalize leaves c and k unchanged when it raises", "[scale_exp]") {
+    check_canonicalize_is_strong<CheckedI64>();
+#if defined(ACN_WITH_GMP)
+    check_canonicalize_is_strong<acn::BigInt>();
 #endif
 }

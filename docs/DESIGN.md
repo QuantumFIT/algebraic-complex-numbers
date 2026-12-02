@@ -372,6 +372,11 @@ The implementation (`canonical.hpp`) computes the same result without forming
 
 For `n < 4` there is no `sqrt(2)`, and the even reduction is all there is.
 
+If the canonical `k` would leave `ScaleExp`, `canonicalize` raises `std::overflow_error`
+and leaves `(c, k)` as it was given: the even reduction checks its `k` before it
+shifts, and a `1/sqrt(2)` step that does not fit undoes the even reduction before it
+throws.
+
 Note that canonicalization **must not** clamp `k` at zero. `z = 1/sqrt(2)` has `k = 1`;
 `z = sqrt(2)` has `k = -1`. The prototype's `normalize()` refuses to reduce when it
 would drive `k` negative (`if (available_k < 0) return;`), which breaks the invariant
