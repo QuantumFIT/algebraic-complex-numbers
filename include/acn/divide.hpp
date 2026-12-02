@@ -148,14 +148,21 @@ AcnT divide_by_unit(const AcnT& a, const AcnT& u) {
 
     if (nonzero == 1 && (uc[unit_index] == Int(1) || uc[unit_index] == Int(-1))) {
         const long long n = static_cast<long long>(uc.size());
-        const AcnT result = a.mul_omega((uc[unit_index] == Int(-1) ? n : 0) - static_cast<long long>(unit_index));
+        const long long rotation = (uc[unit_index] == Int(-1) ? n : 0) - static_cast<long long>(unit_index);
         // u == sign*omega^unit_index * sqrt2^m, and since u's canonical
         // numerator is exactly the monomial sign*omega^unit_index, the
         // (c,k)~c/sqrt2^k convention gives u.scale_exp() == -m. So u^-1's
         // sqrt2^-m factor equals sqrt2^(u.scale_exp()); scale(d) multiplies
         // the value by sqrt2^d, so this is scale(u.scale_exp()) -- NOT
         // scale(-u.scale_exp()), which was the bug.
-        return result.scale(u.scale_exp());
+        // Scaled first, then rotated: the two commute, and on a canonical
+        // a scale changes only k, so the result and the overflow flag (set
+        // only by negating a wrapped INT64_MIN) are the same in either
+        // order. Rotating last writes the result coefficient by coefficient
+        // in place; scaling last copied the rotated value just written,
+        // whose vector loads could not be forwarded from those stores
+        // (Acn<4, CheckedI64> with g++-13: 63 -> 27 cycles a call).
+        return a.scale(u.scale_exp()).mul_omega(rotation);
     }
 
     // Zero is not a unit, and neither is c * omega^j with c != +-1: c is

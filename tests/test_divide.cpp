@@ -551,3 +551,99 @@ TEST_CASE("divide_exact by the tower's norm matches divide_exact by the product 
         REQUIRE_FALSE(CheckedI64::overflow_seen());
     }
 }
+
+namespace {
+
+// divide_by_unit divides by a monomial unit +-omega^j * sqrt(2)^m by
+// scaling a, then rotating it; it used to rotate first, then scale. Both
+// orders against each other on random and boundary coefficients
+// (INT64_MIN wraps to itself when a rotation negates it): the same value
+// and k, and the same overflow flag.
+i64 boundary_or_small(std::mt19937_64& rng) {
+    constexpr i64 kMin = std::numeric_limits<i64>::min();
+    constexpr i64 kMax = std::numeric_limits<i64>::max();
+    const i64 pool[] = {kMin, kMin + 1, kMax, kMax - 1, -1, 0, 1, 2, 3, -7};
+    return (rng() % 2) ? pool[rng() % std::size(pool)] : static_cast<i64>(rng() % 201) - 100;
+}
+
+template <class A>
+A from_boundary_ints(std::mt19937_64& rng, std::size_t n, acn::ScaleExp k) {
+    if constexpr (requires { A::precision(); }) {
+        std::array<i64, A::precision()> coeffs{};
+        for (auto& c : coeffs)
+            c = boundary_or_small(rng);
+        return A::from_ints(coeffs, k);
+    } else {
+        std::vector<i64> coeffs(n);
+        for (auto& c : coeffs)
+            c = boundary_or_small(rng);
+        return A::from_ints(static_cast<acn::u32>(n), std::span<const i64>(coeffs), k);
+    }
+}
+
+// Returns the number of trials that set the flag.
+template <class A>
+int check_monomial_unit_order(std::mt19937_64& rng, std::size_t n, const auto& make_omega, int trials) {
+    using Int = typename A::int_type;
+    int flagged = 0;
+    const long long two_n = 2 * static_cast<long long>(n);
+    for (int trial = 0; trial < trials; ++trial) {
+        const auto k = static_cast<acn::ScaleExp>(static_cast<int>(rng() % 21) - 10);
+        const A a = from_boundary_ints<A>(rng, n, k);
+        const long long j = static_cast<long long>(rng() % static_cast<unsigned long long>(two_n));
+        const auto m = static_cast<acn::ScaleExp>(static_cast<int>(rng() % 13) - 6);
+        A u = make_omega(j).scale(m);
+        if (rng() % 2)
+            u = -u;
+        INFO("n = " << n << ", trial " << trial << ", j = " << j << ", m = " << m);
+        Int::clear_overflow();
+        // The old order: rotate by the inverse of u's monomial, then scale.
+        const auto uc = u.coeffs();
+        std::size_t index = 0;
+        while (uc[index].is_zero())
+            ++index;
+        const long long rotation =
+            (uc[index] == Int(-1) ? static_cast<long long>(n) : 0) - static_cast<long long>(index);
+        const A expected = a.mul_omega(rotation).scale(u.scale_exp());
+        const bool expected_flag = Int::overflow_seen();
+        Int::clear_overflow();
+        const A q = divide_by_unit(a, u);
+        REQUIRE(Int::overflow_seen() == expected_flag);
+        REQUIRE(q == expected);
+        REQUIRE(q.scale_exp() == expected.scale_exp());
+        REQUIRE(std::equal(q.coeffs().begin(), q.coeffs().end(), expected.coeffs().begin(), expected.coeffs().end()));
+        flagged += expected_flag ? 1 : 0;
+        Int::clear_overflow();
+    }
+    return flagged;
+}
+
+template <std::size_t N, class Int>
+int check_monomial_unit_order_static(std::mt19937_64& rng, int trials) {
+    return check_monomial_unit_order<Acn<N, Int>>(rng, N, [](long long j) { return Acn<N, Int>::omega(j); }, trials);
+}
+
+}  // namespace
+
+TEST_CASE("divide_by_unit by +-omega^j * sqrt(2)^m matches rotating, then scaling, flag included",
+          "[divide][unit][overflow]") {
+    std::mt19937_64 rng(5050);
+    int flagged = 0;
+    flagged += check_monomial_unit_order_static<1, CheckedI64>(rng, 300);
+    flagged += check_monomial_unit_order_static<2, CheckedI64>(rng, 600);
+    flagged += check_monomial_unit_order_static<4, CheckedI64>(rng, 1500);
+    flagged += check_monomial_unit_order_static<8, CheckedI64>(rng, 1500);
+    flagged += check_monomial_unit_order_static<16, CheckedI64>(rng, 600);
+    check_monomial_unit_order_static<4, acn::CheckedI128>(rng, 600);
+    for (std::size_t n : {1u, 2u, 4u, 8u, 16u})
+        flagged += check_monomial_unit_order<Dyn>(
+            rng, n, [n](long long j) { return Dyn::omega(static_cast<acn::u32>(n), j); }, 300);
+    CHECK(flagged > 0);  // the boundary values do reach the flag
+#if defined(ACN_WITH_GMP)
+    check_monomial_unit_order_static<4, acn::BigInt>(rng, 300);
+    check_monomial_unit_order_static<8, acn::BigInt>(rng, 300);
+    check_monomial_unit_order<AcnDyn<acn::BigInt>>(
+        rng, 8, [](long long j) { return AcnDyn<acn::BigInt>::omega(8, j); }, 200);
+#endif
+    CheckedI64::clear_overflow();
+}
