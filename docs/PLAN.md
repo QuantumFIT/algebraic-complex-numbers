@@ -8,6 +8,23 @@ The rewrite happens **alongside** the prototype, not on top of it: new code land
 `include/acn/` + `src/`, the prototype stays in `src/legacy/` until Phase 8 deletes it.
 Nothing in the new tree may `#include` a legacy header.
 
+> **Note.** This is the plan the library was built from, kept for its rationale; it is
+> not updated as the code changes. Where they differ, [DESIGN.md](DESIGN.md) and the
+> headers describe the library as it is. The main differences:
+> - The library is header-only; there is no `src/` (and no prototype in this
+>   repository), and no `PROGRESS.md`.
+> - Errors (§0): precondition and representability violations raise exceptions in
+>   every build (`ACN_REQUIRE`, DESIGN §3.5); `ACN_ASSERT` checks internal invariants
+>   iff `ACN_DEBUG`. There is no `Status` enum: `AcnDyn` widens mismatched precisions
+>   instead of reporting `precision_mismatch` (§5.2).
+> - `mul_into` and `fma_into` may alias their operands (§4.1).
+> - `narrow` is the exact inverse of `widen`, which from `n >= 4` to `m = 2` also
+>   accepts some values with nonzero off-sublattice coefficients (§7.1, DESIGN §6).
+> - The `IntBackend` concept (§2.2) lists what the library uses of `Int`
+>   (DESIGN §3.3), not `T{0}`/`T{1}` and a `checked_*` family.
+> - Not implemented: the arena (§5.3), the convolution ladder (§8.2), SIMD (§8.4),
+>   `fma_defer`, and constexpr gate matrices (§9.3).
+
 ---
 
 ## 0. Conventions fixed up front
