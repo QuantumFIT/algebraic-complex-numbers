@@ -151,9 +151,12 @@ bool encloses(const Interval<double>& iv, const Component& exact) {
 // Where the terms are of moderate size, size = sum_j |c_j| / sqrt2^k, the
 // interval is at most 2^-36 * size wide and to_complex's component is
 // within as much of the exact value: the error is a few ulps per term, so
-// cancellation between terms is allowed for.
+// cancellation between terms is allowed for. The value 0 (size 0) has the
+// interval [0, 0] and the component 0 exactly.
 bool tight(const Interval<double>& iv, double approx, const Component& exact, const Mpfr& size) {
-    if (mpfr_zero_p(size.get()) || mpfr_get_exp(size.get()) < -900 || mpfr_get_exp(size.get()) > 900)
+    if (mpfr_zero_p(size.get()))
+        return iv.lo == 0.0 && iv.hi == 0.0 && approx == 0.0;
+    if (mpfr_get_exp(size.get()) < -900 || mpfr_get_exp(size.get()) > 900)
         return true;
     const double tolerance = std::ldexp(mpfr_get_d(size.get(), MPFR_RNDN), -36);
     const double value = mpfr_get_d(exact.value.get(), MPFR_RNDN);
@@ -255,6 +258,7 @@ i64 random_k() { return uniform(0, 3) == 0 ? uniform(-2100, 2100) : uniform(-60,
 
 template <std::size_t N>
 void fuzz_checked(int trials) {
+    check_against_mpfr(Acn<N, CheckedI64>::zero());
     for (int t = 0; t < trials; ++t) {
         const i64 bound = uniform(0, 1) ? 1000 : (i64(1) << 61);
         auto c = random_coeffs<i64>(N, [&] { return uniform(-bound, bound); });
@@ -365,12 +369,14 @@ TEST_CASE("to_interval encloses the MPFR value of random Acn<N, CheckedI64>", "[
 }
 
 TEST_CASE("to_interval encloses the MPFR value of random AcnDyn<CheckedI64>", "[interval][mpfr][dynamic]") {
-    for (acn::u32 n : {64u, 128u, 256u})
+    for (acn::u32 n : {64u, 128u, 256u}) {
+        check_against_mpfr(AcnDyn<CheckedI64>::zero(n));
         for (int t = 0; t < 60; ++t) {
             const i64 bound = uniform(0, 1) ? 1000 : (i64(1) << 61);
             auto c = random_coeffs<i64>(n, [&] { return uniform(-bound, bound); });
             check_against_mpfr(AcnDyn<CheckedI64>::from_ints(n, std::span<const i64>(c), static_cast<acn::ScaleExp>(random_k())));
         }
+    }
 }
 
 #if defined(ACN_WITH_GMP)
