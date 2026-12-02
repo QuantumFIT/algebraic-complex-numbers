@@ -371,7 +371,7 @@ TEST_CASE("BigInt::parse accepts exactly the decimal integers Checked<i64>::pars
     REQUIRE_FALSE(BigInt::parse("3\0xyz"sv).has_value());  // was 3
 
     // Beyond i64 only BigInt holds the value (Checked<i64> flags it).
-    REQUIRE(*BigInt::parse("18446744073709551617") == BigInt(1).shift_left(64) + BigInt(1));
-    REQUIRE(*BigInt::parse("-18446744073709551617") == -(BigInt(1).shift_left(64) + BigInt(1)));
+    REQUIRE(BigInt::parse("18446744073709551617") == BigInt(1).shift_left(64) + BigInt(1));
+    REQUIRE(BigInt::parse("-18446744073709551617") == -(BigInt(1).shift_left(64) + BigInt(1)));
     REQUIRE_FALSE(BigInt::parse("18446744073709551617 ").has_value());
 }
