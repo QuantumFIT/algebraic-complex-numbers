@@ -22,31 +22,34 @@ using acn::u32;
 namespace {
 
 // A coefficient type with exactly what IntBackend requires, and nothing
-// else: an unchecked 64-bit word (the tests keep its values small).
+// else: an unchecked 64-bit word (the tests keep its values small). Its
+// constructor from i64 is explicit (IntBackend asks for
+// constructible_from, not convertible_to), so acn must not convert an
+// integer to Int implicitly.
 class MinimalInt {
     i64 v_ = 0;
 
 public:
     MinimalInt() = default;
-    MinimalInt(i64 v) : v_(v) {}
+    explicit MinimalInt(i64 v) : v_(v) {}
 
     i64 value() const { return v_; }
 
-    friend MinimalInt operator+(MinimalInt a, MinimalInt b) { return a.v_ + b.v_; }
-    friend MinimalInt operator-(MinimalInt a, MinimalInt b) { return a.v_ - b.v_; }
-    friend MinimalInt operator*(MinimalInt a, MinimalInt b) { return a.v_ * b.v_; }
-    MinimalInt operator-() const { return -v_; }
+    friend MinimalInt operator+(MinimalInt a, MinimalInt b) { return MinimalInt(a.v_ + b.v_); }
+    friend MinimalInt operator-(MinimalInt a, MinimalInt b) { return MinimalInt(a.v_ - b.v_); }
+    friend MinimalInt operator*(MinimalInt a, MinimalInt b) { return MinimalInt(a.v_ * b.v_); }
+    MinimalInt operator-() const { return MinimalInt(-v_); }
     friend bool operator==(MinimalInt, MinimalInt) = default;
     friend std::strong_ordering operator<=>(MinimalInt, MinimalInt) = default;
 
     bool is_zero() const { return v_ == 0; }
     bool is_even() const { return v_ % 2 == 0; }
     int ctz() const { return std::countr_zero(static_cast<acn::u64>(v_)); }
-    MinimalInt halve_exact() const { return v_ / 2; }
-    MinimalInt shift_left(int amount) const { return v_ * (i64{1} << amount); }
-    MinimalInt shift_right(int amount) const { return v_ >> amount; }
-    static MinimalInt half_sum(MinimalInt a, MinimalInt b) { return (a.v_ + b.v_) / 2; }
-    static MinimalInt half_difference(MinimalInt a, MinimalInt b) { return (a.v_ - b.v_) / 2; }
+    MinimalInt halve_exact() const { return MinimalInt(v_ / 2); }
+    MinimalInt shift_left(int amount) const { return MinimalInt(v_ * (i64{1} << amount)); }
+    MinimalInt shift_right(int amount) const { return MinimalInt(v_ >> amount); }
+    static MinimalInt half_sum(MinimalInt a, MinimalInt b) { return MinimalInt((a.v_ + b.v_) / 2); }
+    static MinimalInt half_difference(MinimalInt a, MinimalInt b) { return MinimalInt((a.v_ - b.v_) / 2); }
     std::optional<MinimalInt> divide_exact(MinimalInt divisor) const {
         if (v_ % divisor.v_ != 0)
             return std::nullopt;
