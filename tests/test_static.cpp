@@ -1,3 +1,4 @@
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <type_traits>
@@ -97,6 +98,20 @@ TEST_CASE("is_integer is exact for large values and never flags overflow", "[sta
     REQUIRE_FALSE(Acn<1, CheckedI64>::from_ints({1}, -1).is_integer());  // sqrt2
     REQUIRE_FALSE(CheckedI64::overflow_seen());
     CheckedI64::clear_overflow();
+}
+
+// M12 (#25): is_real compared c_j with -c_{N-j}, which wraps to -2^63 for
+// c_{N-j} = -2^63 (and flags), so -2^63 * (w + w^3), which is not real,
+// answered true. A boundary-value differential test (test_boundary) found it.
+TEST_CASE("is_real is exact for coefficients at the i64 limits and never flags overflow", "[static][overflow]") {
+    volatile i64 min = std::numeric_limits<i64>::min();
+    const i64 max = std::numeric_limits<i64>::max();
+    CheckedI64::clear_overflow();
+    REQUIRE_FALSE(Acn4::from_ints({0, min, 0, min}, 0).is_real());       // -2^63 (w + w^3) = -2^63 i sqrt2
+    REQUIRE_FALSE(acn::Acn<2, CheckedI64>::from_ints({1, min}, 0).is_real());
+    REQUIRE(Acn4::from_ints({min, max, 0, -max}, 0).is_real());          // -2^63 + max (w - w^3)
+    REQUIRE_FALSE(Acn4::from_ints({min, max, 0, min}, 0).is_real());
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
 
 TEST_CASE("negation and commutativity of multiplication", "[static]") {

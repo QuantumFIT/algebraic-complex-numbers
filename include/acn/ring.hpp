@@ -53,6 +53,20 @@ void conj(std::span<Int> out, std::span<const Int> a) {
         out[j] = -a[n - j];
 }
 
+/// True iff a equals its conjugate: a[j] == -a[n-j] for 0 < j < n.
+// Each pair is tested once, as a[j] + a[n-j] == 0: equal parity and a zero
+// Int::half_sum. Nothing is negated or added, so a fixed-width Int cannot
+// overflow (-a[n-j] does not fit for the minimum, and used to wrap to it,
+// which made a value with a coefficient of -2^63 look real).
+template <class Int>
+bool is_self_conjugate(std::span<const Int> a) {
+    const std::size_t n = a.size();
+    for (std::size_t j = 1; j <= n / 2; ++j)
+        if (a[j].is_even() != a[n - j].is_even() || !Int::half_sum(a[j], a[n - j]).is_zero())
+            return false;
+    return true;
+}
+
 /// out = omega^j * a (index/sign work only, exact).
 // out = omega^j * a, for j in [0, 2n). Coefficient t of a lands at index
 // (t + j) mod n, with a sign flip each time the index wraps past n (since

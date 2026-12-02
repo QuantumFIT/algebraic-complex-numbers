@@ -2,6 +2,7 @@
 #include <array>
 #include <cmath>
 #include <compare>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <unordered_set>
@@ -356,6 +357,19 @@ TEST_CASE("AcnDyn rejects a precision that is not a power of two in [1, 2^30]", 
     REQUIRE(a.widen(n0 + 16).narrow(n0 + 4) == a);
     REQUIRE(a.narrow(n0 + 4) == a);
     REQUIRE_FALSE(a.narrow(n0 + 2).has_value());
+}
+
+// M12 (#25): see the Acn<N> test in test_static.cpp.
+TEST_CASE("AcnDyn is_real is exact for coefficients at the i64 limits and never flags overflow",
+          "[dynamic][overflow]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    volatile i64 min = std::numeric_limits<i64>::min();
+    const i64 max = std::numeric_limits<i64>::max();
+    CheckedI64::clear_overflow();
+    REQUIRE_FALSE(Dyn::from_ints(4, std::array<i64, 4>{0, min, 0, min}, 0).is_real());
+    REQUIRE_FALSE(Dyn::from_ints(2, std::array<i64, 2>{1, min}, 0).is_real());
+    REQUIRE(Dyn::from_ints(4, std::array<i64, 4>{min, max, 0, -max}, 0).is_real());
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
 
 // M2 (#15): see the Acn<N> test in test_static.cpp.

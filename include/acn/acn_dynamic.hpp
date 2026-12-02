@@ -363,15 +363,8 @@ public:
     }
 
     /// True iff this value equals its own conjugate.
-    // conj() keeps c_0 and k and maps c_j to -c_{n-j} for 0 < j < n (see
-    // ring::conj), so the value is real iff c_j == -c_{n-j} for those j;
-    // each pair is tested once. No allocation.
-    bool is_real() const {
-        for (u32 j = 1; j <= n_ / 2; ++j)
-            if (!(c_[j] == -c_[n_ - j]))
-                return false;
-        return true;
-    }
+    // See Acn<N,Int>::is_real: no allocation, and never flags overflow.
+    bool is_real() const { return ring::is_self_conjugate<Int>(coeff_span()); }
 
     /// True iff this value is a rational integer.
     // See Acn<N,Int>::is_integer for why this is the right test.
