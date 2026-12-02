@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "acn/concepts.hpp"
 #include "acn/config.hpp"
 #include "acn/ring.hpp"
 #include "acn/scale_exp.hpp"
@@ -41,14 +42,6 @@ ACN_COLD AcnT from_coeffs_above_max(std::span<const Int> c, i128 k) {
     const AcnT at_max = AcnT::from_coeffs(c, kMaxK);
     return AcnT::from_coeffs(at_max.coeffs(), scale_exp_sub(k, static_cast<i128>(kMaxK) - at_max.scale_exp()));
 }
-
-// A type whose precision is a runtime value, with widen(m) to a larger one
-// (AcnDyn). Acn<N, Int>'s precision is a compile-time constant instead.
-template <class AcnT>
-concept RuntimePrecision = requires(const AcnT& x, u32 n) {
-    { x.precision() } -> std::same_as<u32>;
-    { x.widen(n) } -> std::same_as<AcnT>;
-};
 
 // Division by a nonzero b through its field norm N(b), a rational integer
 // (ring::field_norm): b * cofactor == N(b), so a / b == a * cofactor /

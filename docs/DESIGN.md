@@ -652,7 +652,14 @@ canonicalization, and interning of frequently occurring amplitudes.
 
 - **`Matrix<T>`** — dense, row-major, generic over `AlgebraicComplex T`, owning its
   storage (no external `zero` pointer). Multiplication uses `fma_into` into
-  preallocated cells. Kronecker product, adjoint, and the qubit-permutation operation
+  preallocated cells. The products (`*` of two matrices, the Kronecker product, the
+  scalar multiple) skip zero terms, which gate matrices and basis states are full of:
+  a matrix-vector product visits only the vector's nonzero entries, and a matrix
+  product only each row's. The results, the overflow flag and the exceptions are those
+  of the full loops. For `Matrix<AcnDyn>` that needs care, because a zero is not
+  neutral for the precision (`x * 0` and `d += x*0` are computed at the larger
+  precision, §6), so a zero term is skipped only when every entry of both factors has
+  the same precision, and a zero cell gets the precision the full loop gives it. Kronecker product, adjoint, and the qubit-permutation operation
   from the prototype belong here. Qubits are numbered most-significant-bit first
   everywhere (`gates.hpp`, `kron`, `apply_qubit_permutation`): qubit 0 is the most
   significant bit of a basis-state index, so `A_0 kron ... kron A_{q-1}` acts on qubits
