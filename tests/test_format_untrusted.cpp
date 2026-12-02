@@ -167,6 +167,14 @@ TEST_CASE("deserialize rejects a size the input cannot hold without allocating f
 #endif
     }
     REQUIRE(decode_bounded<CheckedI64>(encoding(4, {"1", "0", "0", "-7"})) == std::array<bool, 2>{true, true});
+
+    // The walk over the coefficient texts that the decoders run first, on
+    // its own: in Release, Int::parse of the overlong view of wrap_back
+    // stops at the first non-digit past the input and rejects it, so the
+    // checks above only see the overrun under a sanitizer (review of #12).
+    for (const Bytes* bytes : {&len_wrap, &last_len_wrap, &wrap_back})
+        REQUIRE_FALSE(acn::format_detail::well_formed_coefficients(*bytes, 2, 4));
+    REQUIRE(acn::format_detail::well_formed_coefficients(encoding(4, {"1", "0", "0", "-7"}), 2, 4));
 }
 
 // Every proper prefix of an encoding is truncated, and anything after the
