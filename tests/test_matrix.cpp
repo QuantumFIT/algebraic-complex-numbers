@@ -281,7 +281,7 @@ TEST_CASE("apply_qubit_permutation on a square operator matches conjugation by t
 TEST_CASE("apply_qubit_permutation turns the kron product of factors A_i into that of the A_perm(i)",
           "[matrix][permutation]") {
     std::mt19937_64 rng(16);
-    for (std::size_t q : {3, 4}) {
+    for (std::size_t q : {std::size_t{3}, std::size_t{4}}) {
         std::vector<std::size_t> perm(q);
         std::iota(perm.begin(), perm.end(), std::size_t{0});
         do {
@@ -303,7 +303,7 @@ TEST_CASE("apply_qubit_permutation turns the kron product of factors A_i into th
 
 TEST_CASE("apply_qubit_permutation equals conjugation by the SWAP network of perm", "[matrix][permutation]") {
     std::mt19937_64 rng(160);
-    for (std::size_t q : {3, 4}) {
+    for (std::size_t q : {std::size_t{3}, std::size_t{4}}) {
         const std::size_t dim = std::size_t{1} << q;
         std::vector<std::size_t> perm(q);
         std::iota(perm.begin(), perm.end(), std::size_t{0});

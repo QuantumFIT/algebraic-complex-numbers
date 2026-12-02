@@ -41,6 +41,26 @@ jobs:
             stats: OFF
             cmake_build_type: Debug
             cxx_flags: -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+          # The sanitizers in an optimized build as well (Release's -O3 comes
+          # after these flags), where the optimizer exploits UB.
+          - compiler: g++
+            build_type: ASan+UBSan Release
+            gmp: ON
+            stats: OFF
+            cmake_build_type: Release
+            cxx_flags: -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+          # libstdc++'s precondition checks (std::span/std::vector bounds, ...).
+          - compiler: g++
+            build_type: Release+GLIBCXX_ASSERTIONS
+            gmp: ON
+            stats: OFF
+            cmake_build_type: Release
+            cxx_flags: -D_GLIBCXX_ASSERTIONS
+          # -O2 -g -DNDEBUG, the configuration distributions build with.
+          - compiler: clang++
+            build_type: RelWithDebInfo
+            gmp: ON
+            stats: OFF
           # The whole suite with a 64-bit scale exponent k (ACN_SCALE_EXP_64).
           - compiler: g++
             build_type: Release k64
