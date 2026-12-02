@@ -135,6 +135,13 @@ ACN_COLD void canonicalize_words_to_min(std::span<Int> c, ScaleExp& k, int share
 // one word at a time, and a vectorized OR reduction that loads them back
 // as wider words stalls on store forwarding (measured: slower than the old
 // per-coefficient ctz loop despite half the instructions).
+// The early exit is a data-dependent branch on the OR chain. On an input
+// with every coefficient even (no exit), the bare kernel at n = 4 takes
+// about 5% more cycles than the per-coefficient ctz loop with GCC 15,
+// though 16% fewer instructions (GCC 13 and Clang: fewer cycles too).
+// Every path through Acn and AcnDyn is faster. A branch-free OR for
+// n <= 4 made that input 1.2x faster, but canonical input 1.5x and Acn<4>
+// products 1.4x slower in cycles, so it was not taken.
 template <class Int>
 void canonicalize_words(std::span<Int> c, ScaleExp& k) {
     using Word = typename Int::word_type;
