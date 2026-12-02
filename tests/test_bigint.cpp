@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <random>
+#include <string_view>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -303,4 +305,35 @@ TEST_CASE("to_complex and to_interval agree between BigInt and Checked<i64>", "[
         REQUIRE(small_iv.im.lo == big_iv.im.lo);
         REQUIRE(small_iv.im.hi == big_iv.im.hi);
     }
+}
+
+// L8 (#34): BigInt::parse went straight to mpz_set_str, which skips
+// whitespace anywhere in the text and stops at an embedded NUL: "1 2"
+// parsed as 12 and "3\0xyz" as 3, where Checked<i64>::parse returns nullopt.
+// Both now accept exactly -?[0-9]+; the table runs through both.
+TEST_CASE("BigInt::parse accepts exactly the decimal integers Checked<i64>::parse accepts", "[bigint][format]") {
+    using namespace std::string_view_literals;
+    const std::string_view inputs[] = {
+        // Well-formed and within i64.
+        "0", "-0", "7", "-7", "00042", "-00042", "9223372036854775807", "-9223372036854775808",
+        // Malformed.
+        "", "-", "--1", "+5", "-+5", " 7", "7 ", "1 2", "- 1", "\t1", "1\n", "3\0xyz"sv, "\0"sv, "\0" "1"sv,
+        "1-", "0x10", "1e3", "1.0", "1,000", "\xef\xbc\x91" /* fullwidth 1 */};
+    for (std::size_t i = 0; i < std::size(inputs); ++i) {
+        INFO("input #" << i);
+        CheckedI64::clear_overflow();
+        const auto big = BigInt::parse(inputs[i]);
+        const auto checked = CheckedI64::parse(inputs[i]);
+        REQUIRE_FALSE(CheckedI64::overflow_seen());
+        REQUIRE(big.has_value() == checked.has_value());
+        if (checked)
+            REQUIRE(*big == BigInt(checked->value()));
+    }
+    REQUIRE_FALSE(BigInt::parse("1 2").has_value());  // the L8 MWE: was 12
+    REQUIRE_FALSE(BigInt::parse("3\0xyz"sv).has_value());  // was 3
+
+    // Beyond i64 only BigInt holds the value (Checked<i64> flags it).
+    REQUIRE(BigInt::parse("18446744073709551617") == BigInt(1).shift_left(64) + BigInt(1));
+    REQUIRE(BigInt::parse("-18446744073709551617") == -(BigInt(1).shift_left(64) + BigInt(1)));
+    REQUIRE_FALSE(BigInt::parse("18446744073709551617 ").has_value());
 }

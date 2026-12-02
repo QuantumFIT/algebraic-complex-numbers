@@ -28,6 +28,8 @@ acn_add_test(test_dynamic)
 acn_add_test(test_convert)
 acn_add_test(test_divide)
 acn_add_test(test_format)
+# Replaces the global operator new to bound the decoders' allocations.
+acn_add_test(test_format_untrusted)
 acn_add_test(test_interval)
 # test_interval builds the shared root table from several threads at once.
 find_package(Threads REQUIRED)
@@ -58,6 +60,14 @@ target_link_libraries(test_concepts_gnu PRIVATE acn::acn Catch2::Catch2 acn_test
 set_target_properties(test_concepts_gnu PROPERTIES CXX_EXTENSIONS ON)
 target_compile_options(test_concepts_gnu PRIVATE ${ACN_TEST_WARNINGS})
 catch_discover_tests(test_concepts_gnu TEST_SUFFIX " (gnu++20)")
+
+# The decoders' tests and fuzzing with a 64-bit ScaleExp as well, since the
+# k they accept depends on its width.
+add_executable(test_format_untrusted64 test_format_untrusted.cpp)
+target_link_libraries(test_format_untrusted64 PRIVATE acn::acn Catch2::Catch2 acn_test_main)
+target_compile_definitions(test_format_untrusted64 PRIVATE ACN_SCALE_EXP_64)
+target_compile_options(test_format_untrusted64 PRIVATE ${ACN_TEST_WARNINGS})
+catch_discover_tests(test_format_untrusted64 TEST_SUFFIX " (ScaleExp=i64)")
 
 # ACN_REQUIRE's no-exceptions path: prints the message and aborts. Plain
 # executable (no Catch2, which needs exceptions); see require_abort.cpp.
