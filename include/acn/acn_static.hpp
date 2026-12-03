@@ -225,7 +225,7 @@ public:
 
     /// True iff this value is a unit, i.e. has an inverse (see
     /// divide_by_unit). O(N) if at most one coefficient is nonzero (as for
-    /// +-omega^j * sqrt(2)^m), O(N^3) otherwise.
+    /// +-omega^j * sqrt(2)^m), O(N^2) otherwise.
     // A value is a unit iff the field norm of its numerator is +-2^e
     // (ring::is_unit_norm). Besides the monomials +-omega^j * sqrt(2)^m
     // that includes 1 + sqrt(2), 1 + omega + omega^2 at N = 4, and 1 + i at

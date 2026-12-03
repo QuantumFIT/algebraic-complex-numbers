@@ -50,13 +50,23 @@
 #endif
 
 // ACN_INLINE forces inlining of a hot helper; ACN_COLD keeps an error or
-// slow path out of line.
+// slow path out of line. ACN_OPAQUE keeps a function out of line and, for
+// GCC, also out of interprocedural analysis (no clone specialized for
+// constant arguments, noipa), so that its callers' constants do not reach
+// its body.
 #if defined(__GNUC__) || defined(__clang__)
 #define ACN_INLINE inline __attribute__((always_inline))
 #define ACN_COLD __attribute__((cold, noinline))
 #else
 #define ACN_INLINE inline
 #define ACN_COLD
+#endif
+#if defined(__clang__)
+#define ACN_OPAQUE __attribute__((noinline))
+#elif defined(__GNUC__)
+#define ACN_OPAQUE __attribute__((noipa))
+#else
+#define ACN_OPAQUE
 #endif
 
 // ACN_ASSERT checks internal invariants and is compiled out unless

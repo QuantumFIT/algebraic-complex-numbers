@@ -1,5 +1,8 @@
+#include <algorithm>
+#include <array>
 #include <limits>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -373,4 +376,274 @@ TEST_CASE("random products of units are units and divide exactly, checked agains
     check_unit_products<8, acn::BigInt>(rng, 100, 3);
     check_unit_products<16, acn::BigInt>(rng, 40, 3);
 #endif
+}
+
+namespace {
+
+// P8 (#50): ring::field_norm goes down the tower of quadratic subfields,
+// ring::field_norm_by_automorphisms multiplies all n conjugates (the old
+// method, kept as the fallback). Both return N(a) and fill the cofactor
+// N(a) / a.
+template <class Int>
+struct NormResult {
+    Int norm;
+    std::vector<Int> cofactor;
+    bool flagged = false;
+};
+
+template <class Int, bool Tower>
+NormResult<Int> norm_of(const std::vector<Int>& a, bool flag_on_entry = false) {
+    const std::size_t n = a.size();
+    std::vector<Int> cofactor(n), image(n), product(n);
+    Int::clear_overflow();
+    if (flag_on_entry) {
+        if constexpr (requires { Int::mark_overflow(); })
+            Int::mark_overflow();
+    }
+    NormResult<Int> result;
+    if constexpr (Tower)
+        result.norm = acn::ring::field_norm<Int>(a, cofactor, image, product);
+    else
+        result.norm = acn::ring::field_norm_by_automorphisms<Int>(a, cofactor, image, product);
+    result.cofactor = cofactor;
+    result.flagged = Int::overflow_seen();
+    Int::clear_overflow();
+    return result;
+}
+
+template <class Int>
+bool same_result(const NormResult<Int>& x, const NormResult<Int>& y) {
+    return x.norm == y.norm && x.cofactor == y.cofactor;
+}
+
+template <class Int>
+std::vector<Int> random_numerator(std::mt19937_64& rng, std::size_t n, i64 bound) {
+    std::uniform_int_distribution<i64> dist(-bound, bound);
+    std::vector<Int> a(n);
+    do {
+        for (auto& v : a)
+            v = (rng() % 4 == 0) ? Int(0) : Int(dist(rng));
+    } while (std::all_of(a.begin(), a.end(), [](const Int& v) { return v.is_zero(); }));
+    return a;
+}
+
+}  // namespace
+
+TEST_CASE("field_norm's tower agrees with the product of all conjugates", "[divide][norm]") {
+    std::mt19937_64 rng(5001);
+    // |N(a)| <= (sum |a_j|)^n: below 48^8 < 2^63 here. Larger n: BigInt.
+    for (std::size_t n : {1u, 2u, 4u, 8u}) {
+        for (int trial = 0; trial < 300; ++trial) {
+            const auto a = random_numerator<CheckedI64>(rng, n, 6);
+            const auto tower = norm_of<CheckedI64, true>(a);
+            const auto old = norm_of<CheckedI64, false>(a);
+            INFO("n = " << n << ", trial " << trial);
+            REQUIRE_FALSE(old.flagged);
+            REQUIRE_FALSE(tower.flagged);
+            REQUIRE(same_result(tower, old));
+            REQUIRE_FALSE(tower.norm.is_zero());
+        }
+    }
+#if defined(ACN_WITH_GMP)
+    using acn::BigInt;
+    for (std::size_t n : {1u, 2u, 4u, 8u, 16u, 32u}) {
+        for (int trial = 0; trial < (n >= 16 ? 10 : 60); ++trial) {
+            auto a = random_numerator<BigInt>(rng, n, 1000);
+            if (trial % 2 == 0)
+                a[rng() % n] = BigInt(1).shift_left(100) + BigInt(static_cast<i64>(rng() % 1000));
+            INFO("n = " << n << ", trial " << trial);
+            REQUIRE(same_result(norm_of<BigInt, true>(a), norm_of<BigInt, false>(a)));
+        }
+    }
+#endif
+}
+
+// The overflow contract: the tower falls back to the old method when it
+// overflows, so the flag is set only if the old method sets it, and the
+// result is the old one bit for bit whenever the old method computes it
+// without overflowing (or the flag is set). The one difference: the tower
+// may compute exactly a norm whose computation overflows the old way; then
+// the flag stays clear and the result is exact.
+TEST_CASE("field_norm flags overflow only where the product of all conjugates does", "[divide][norm][overflow]") {
+    std::mt19937_64 rng(5002);
+    int fallbacks = 0, both_flagged = 0, spared = 0;
+    for (std::size_t n : {2u, 4u, 8u, 16u}) {
+        for (int trial = 0; trial < 3000; ++trial) {
+            // Magnitudes around where N(a), of degree n in the coefficients, leaves i64.
+            const int bits = static_cast<int>(rng() % (2 + 126 / n)) + 1;
+            const i64 bound = bits >= 62 ? std::numeric_limits<i64>::max() : (i64(1) << bits);
+            auto a = random_numerator<CheckedI64>(rng, n, bound);
+            if (rng() % 8 == 0)
+                a[rng() % n] = CheckedI64((rng() % 2) ? std::numeric_limits<i64>::min() : std::numeric_limits<i64>::max());
+            INFO("n = " << n << ", trial " << trial);
+            const auto tower = norm_of<CheckedI64, true>(a);
+            const auto old = norm_of<CheckedI64, false>(a);
+            if (tower.flagged) {
+                REQUIRE(old.flagged);
+                REQUIRE(same_result(tower, old));  // the fallback's result
+                ++fallbacks;
+            }
+            if (!old.flagged) {
+                REQUIRE_FALSE(tower.flagged);
+                REQUIRE(same_result(tower, old));
+            } else if (!tower.flagged) {
+                ++spared;
+#if defined(ACN_WITH_GMP)
+                std::vector<acn::BigInt> exact(a.size());
+                for (std::size_t j = 0; j < a.size(); ++j)
+                    exact[j] = acn::BigInt(a[j].value());
+                const auto big = norm_of<acn::BigInt, false>(exact);
+                REQUIRE(big.norm == acn::BigInt(tower.norm.value()));
+                for (std::size_t j = 0; j < a.size(); ++j)
+                    REQUIRE(big.cofactor[j] == acn::BigInt(tower.cofactor[j].value()));
+#endif
+            } else {
+                ++both_flagged;
+            }
+            // A flag set on entry: the old method, unchanged.
+            const auto tower_set = norm_of<CheckedI64, true>(a, true);
+            const auto old_set = norm_of<CheckedI64, false>(a, true);
+            REQUIRE(tower_set.flagged);
+            REQUIRE(same_result(tower_set, old_set));
+        }
+    }
+    INFO("fallbacks " << fallbacks << ", both flagged " << both_flagged << ", spared " << spared);
+    CHECK(fallbacks > 0);
+    CHECK(both_flagged > 0);
+}
+
+TEST_CASE("divide_exact by the tower's norm matches divide_exact by the product of all conjugates",
+          "[divide][norm]") {
+    // The quotient a * cofactor / N(b) is computed the same way from the
+    // same cofactor and norm, so divide_exact's results are the old ones.
+    std::mt19937_64 rng(5003);
+    for (int trial = 0; trial < 300; ++trial) {
+        std::uniform_int_distribution<i64> dist(-6, 6);
+        std::array<i64, 8> ca{}, cb{};
+        for (auto& v : ca)
+            v = dist(rng);
+        for (auto& v : cb)
+            v = dist(rng);
+        cb[0] = 7;
+        const auto a = Acn<8, CheckedI64>::from_ints(ca, static_cast<acn::ScaleExp>(trial % 5 - 2));
+        const auto b = Acn<8, CheckedI64>::from_ints(cb, static_cast<acn::ScaleExp>(trial % 3));
+        const auto q = divide_exact(a * b, b);
+        REQUIRE(q.has_value());
+        REQUIRE(*q == a);
+        const auto bc = std::vector<CheckedI64>(b.coeffs().begin(), b.coeffs().end());
+        const auto old = norm_of<CheckedI64, false>(bc);
+        std::vector<CheckedI64> numerator(8);
+        acn::ring::mul<CheckedI64>(numerator, (a * b).coeffs(), std::span<const CheckedI64>(old.cofactor));
+        CheckedI64 odd = old.norm;
+        int e = 0;
+        while (odd.is_even()) {
+            odd = odd.halve_exact();
+            ++e;
+        }
+        for (auto& v : numerator) {
+            const auto quotient = v.divide_exact(odd);
+            REQUIRE(quotient.has_value());
+            v = *quotient;
+        }
+        const auto expected = Acn<8, CheckedI64>::from_coeffs(
+            numerator, static_cast<acn::ScaleExp>((a * b).scale_exp() - b.scale_exp() + 2 * e));
+        REQUIRE(*q == expected);
+        REQUIRE_FALSE(CheckedI64::overflow_seen());
+    }
+}
+
+namespace {
+
+// divide_by_unit divides by a monomial unit +-omega^j * sqrt(2)^m by
+// scaling a, then rotating it; it used to rotate first, then scale. Both
+// orders against each other on random and boundary coefficients
+// (INT64_MIN wraps to itself when a rotation negates it): the same value
+// and k, and the same overflow flag.
+i64 boundary_or_small(std::mt19937_64& rng) {
+    constexpr i64 kMin = std::numeric_limits<i64>::min();
+    constexpr i64 kMax = std::numeric_limits<i64>::max();
+    const i64 pool[] = {kMin, kMin + 1, kMax, kMax - 1, -1, 0, 1, 2, 3, -7};
+    return (rng() % 2) ? pool[rng() % std::size(pool)] : static_cast<i64>(rng() % 201) - 100;
+}
+
+template <class A>
+A from_boundary_ints(std::mt19937_64& rng, std::size_t n, acn::ScaleExp k) {
+    if constexpr (requires { A::precision(); }) {
+        std::array<i64, A::precision()> coeffs{};
+        for (auto& c : coeffs)
+            c = boundary_or_small(rng);
+        return A::from_ints(coeffs, k);
+    } else {
+        std::vector<i64> coeffs(n);
+        for (auto& c : coeffs)
+            c = boundary_or_small(rng);
+        return A::from_ints(static_cast<acn::u32>(n), std::span<const i64>(coeffs), k);
+    }
+}
+
+// Returns the number of trials that set the flag.
+template <class A>
+int check_monomial_unit_order(std::mt19937_64& rng, std::size_t n, const auto& make_omega, int trials) {
+    using Int = typename A::int_type;
+    int flagged = 0;
+    const long long two_n = 2 * static_cast<long long>(n);
+    for (int trial = 0; trial < trials; ++trial) {
+        const auto k = static_cast<acn::ScaleExp>(static_cast<int>(rng() % 21) - 10);
+        const A a = from_boundary_ints<A>(rng, n, k);
+        const long long j = static_cast<long long>(rng() % static_cast<unsigned long long>(two_n));
+        const auto m = static_cast<acn::ScaleExp>(static_cast<int>(rng() % 13) - 6);
+        A u = make_omega(j).scale(m);
+        if (rng() % 2)
+            u = -u;
+        INFO("n = " << n << ", trial " << trial << ", j = " << j << ", m = " << m);
+        Int::clear_overflow();
+        // The old order: rotate by the inverse of u's monomial, then scale.
+        const auto uc = u.coeffs();
+        std::size_t index = 0;
+        while (uc[index].is_zero())
+            ++index;
+        const long long rotation =
+            (uc[index] == Int(-1) ? static_cast<long long>(n) : 0) - static_cast<long long>(index);
+        const A expected = a.mul_omega(rotation).scale(u.scale_exp());
+        const bool expected_flag = Int::overflow_seen();
+        Int::clear_overflow();
+        const A q = divide_by_unit(a, u);
+        REQUIRE(Int::overflow_seen() == expected_flag);
+        REQUIRE(q == expected);
+        REQUIRE(q.scale_exp() == expected.scale_exp());
+        REQUIRE(std::equal(q.coeffs().begin(), q.coeffs().end(), expected.coeffs().begin(), expected.coeffs().end()));
+        flagged += expected_flag ? 1 : 0;
+        Int::clear_overflow();
+    }
+    return flagged;
+}
+
+template <std::size_t N, class Int>
+int check_monomial_unit_order_static(std::mt19937_64& rng, int trials) {
+    return check_monomial_unit_order<Acn<N, Int>>(rng, N, [](long long j) { return Acn<N, Int>::omega(j); }, trials);
+}
+
+}  // namespace
+
+TEST_CASE("divide_by_unit by +-omega^j * sqrt(2)^m matches rotating, then scaling, flag included",
+          "[divide][unit][overflow]") {
+    std::mt19937_64 rng(5050);
+    int flagged = 0;
+    flagged += check_monomial_unit_order_static<1, CheckedI64>(rng, 300);
+    flagged += check_monomial_unit_order_static<2, CheckedI64>(rng, 600);
+    flagged += check_monomial_unit_order_static<4, CheckedI64>(rng, 1500);
+    flagged += check_monomial_unit_order_static<8, CheckedI64>(rng, 1500);
+    flagged += check_monomial_unit_order_static<16, CheckedI64>(rng, 600);
+    check_monomial_unit_order_static<4, acn::CheckedI128>(rng, 600);
+    for (std::size_t n : {1u, 2u, 4u, 8u, 16u})
+        flagged += check_monomial_unit_order<Dyn>(
+            rng, n, [n](long long j) { return Dyn::omega(static_cast<acn::u32>(n), j); }, 300);
+    CHECK(flagged > 0);  // the boundary values do reach the flag
+#if defined(ACN_WITH_GMP)
+    check_monomial_unit_order_static<4, acn::BigInt>(rng, 300);
+    check_monomial_unit_order_static<8, acn::BigInt>(rng, 300);
+    check_monomial_unit_order<AcnDyn<acn::BigInt>>(
+        rng, 8, [](long long j) { return AcnDyn<acn::BigInt>::omega(8, j); }, 200);
+#endif
+    CheckedI64::clear_overflow();
 }

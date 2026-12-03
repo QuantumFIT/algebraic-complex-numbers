@@ -1,6 +1,9 @@
 #include <array>
+#include <cstdint>
+#include <optional>
 #include <random>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -302,3 +305,164 @@ TEST_CASE("basis rows stay in insertion order with distinct pivot columns", "[ec
     REQUIRE(basis.basis_row(1)[1].is_zero());  // eliminated in row 0's pivot column
     REQUIRE_FALSE(basis.insert({A::one(), A::zero(), -A::imag()}).has_value());  // row 1 - row 0
 }
+
+namespace {
+
+// P7 (#49): insert before the pivot-norm cache, as a reference: every
+// division is divide_exact(numerator, prev_pivot), which computes the
+// pivot's field norm again.
+template <class T>
+class UncachedEchelon {
+public:
+    explicit UncachedEchelon(std::size_t width) : width_(width) {}
+
+    std::optional<std::size_t> insert(std::vector<T> row) {
+        T prev_pivot = T::one();
+        for (const auto& [basis_row, p] : rows_) {
+            const T pivot_value = basis_row[p];
+            const T eliminated_component = row[p];
+            std::vector<T> next(width_);
+            for (std::size_t j = 0; j < width_; ++j) {
+                const T numerator = row[j] * pivot_value - basis_row[j] * eliminated_component;
+                if (prev_pivot == T::one()) {
+                    next[j] = numerator;
+                } else {
+                    auto divided = acn::divide_exact(numerator, prev_pivot);
+                    if (!divided)
+                        return std::nullopt;
+                    next[j] = *divided;
+                }
+            }
+            row = std::move(next);
+            prev_pivot = pivot_value;
+        }
+        for (std::size_t j = 0; j < width_; ++j)
+            if (!row[j].is_zero()) {
+                rows_.emplace_back(std::move(row), j);
+                return rows_.size() - 1;
+            }
+        return std::nullopt;
+    }
+
+    std::size_t rank() const { return rows_.size(); }
+    const std::vector<T>& basis_row(std::size_t i) const { return rows_[i].first; }
+
+private:
+    std::vector<std::pair<std::vector<T>, std::size_t>> rows_;
+    std::size_t width_;
+};
+
+// Inserts the same rows into EchelonBasis and the reference, each from a
+// clear overflow flag (as a driver that clears it and goes on would):
+// the flag must agree after every insert, and while it is clear, so must
+// the results and the bases. A norm cached while the flag was set would
+// be reused, possibly wrong, with the flag clear.
+template <class T, class MakeEntry>
+void check_against_uncached(std::uint64_t seed, std::size_t width, int rows_per_trial, int trials, MakeEntry make) {
+    using Int = typename T::int_type;
+    std::mt19937_64 rng(seed);
+    int flagged_inserts = 0;
+    for (int trial = 0; trial < trials; ++trial) {
+        EchelonBasis<T> basis(width);
+        UncachedEchelon<T> reference(width);
+        std::vector<std::vector<T>> inserted;
+        for (int r = 0; r < rows_per_trial; ++r) {
+            std::vector<T> row(width);
+            for (std::size_t j = 0; j < width; ++j)
+                row[j] = make(rng);
+            if (inserted.size() >= 2 && rng() % 3 == 0)  // a combination of earlier rows: dependent
+                for (std::size_t j = 0; j < width; ++j)
+                    row[j] = make(rng) * inserted[rng() % inserted.size()][j] + inserted[rng() % inserted.size()][j];
+            inserted.push_back(row);
+            INFO("trial " << trial << ", row " << r);
+            Int::clear_overflow();
+            const auto want = reference.insert(row);
+            const bool want_flag = Int::overflow_seen();
+            Int::clear_overflow();
+            const auto got = basis.insert(row);
+            const bool got_flag = Int::overflow_seen();
+            Int::clear_overflow();
+            REQUIRE(got_flag == want_flag);
+            if (want_flag) {
+                ++flagged_inserts;
+                continue;  // results computed after an overflow mean nothing
+            }
+            REQUIRE(got == want);
+            REQUIRE(basis.rank() == reference.rank());
+            for (std::size_t i = 0; i < basis.rank(); ++i)
+                REQUIRE(basis.basis_row(i) == reference.basis_row(i));
+        }
+    }
+    INFO("flagged inserts: " << flagged_inserts);
+    if constexpr (std::is_same_v<Int, CheckedI64>)
+        CHECK(flagged_inserts > 0);
+}
+
+}  // namespace
+
+TEST_CASE("insert with cached pivot norms matches uncached divide_exact, overflow flag included",
+          "[echelon][overflow]") {
+    // Small entries, and some whose minors or norms leave i64.
+    auto entry = [](std::mt19937_64& rng) {
+        // 2^14 to 2^22 is where a pivot's norm (degree 4) leaves i64 but
+        // the Bareiss numerators (degree 2) do not.
+        const int bits = (rng() % 3 == 0) ? static_cast<int>(rng() % 9) + 14 : 2;
+        std::uniform_int_distribution<i64> dist(-(i64(1) << bits), i64(1) << bits);
+        const i64 c0 = dist(rng), c1 = (rng() % 2) ? dist(rng) : 0, c3 = (rng() % 3) ? dist(rng) : 0;
+        return Acn4::from_ints({c0, c1, 0, c3}, static_cast<acn::ScaleExp>(static_cast<int>(rng() % 3) - 1));
+    };
+    check_against_uncached<Acn4>(4901, 5, 7, 150, entry);
+
+    using Dyn = AcnDyn<CheckedI64>;
+    check_against_uncached<Dyn>(4902, 4, 6, 100, [&entry](std::mt19937_64& rng) {
+        const Acn4 x = entry(rng);
+        const Dyn at4 = Dyn::from_coeffs(4, x.coeffs(), x.scale_exp());
+        // Mixed precisions: values that fit n = 2 are often stored there.
+        if (rng() % 2 == 0)
+            if (auto narrow = at4.narrow(2))
+                return *narrow;
+        return at4;
+    });
+}
+
+// A pivot whose norm overflows while the numerators divided by it fit.
+// Its norm is not cached (it may be wrong), so every later insert that
+// divides by it flags again after the driver cleared the flag, as the
+// uncached code does.
+TEST_CASE("insert does not keep a pivot norm whose computation overflowed", "[echelon][overflow]") {
+    const i64 big = (i64(1) << 20) + 1;
+    const Acn4 p = Acn4::from_ints({big, big - 4, 0, 5}, 0);  // N(p) ~ 2^80
+    const Acn4 one = Acn4::one(), zero = Acn4::zero();
+    EchelonBasis<Acn4> basis(3);
+    UncachedEchelon<Acn4> reference(3);
+    CheckedI64::clear_overflow();
+    REQUIRE(basis.insert({p, zero, zero}) == 0u);
+    REQUIRE(basis.insert({one, one, zero}) == 1u);  // stored as (0, p, 0)
+    REQUIRE(reference.insert({p, zero, zero}) == 0u);
+    REQUIRE(reference.insert({one, one, zero}) == 1u);
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        // Divides p^2 (it fits) by p, through p's norm (it does not).
+        const std::vector<Acn4> row{Acn4::from_ints({attempt, 0, 0, 0}, 0), one, one};
+        CheckedI64::clear_overflow();
+        const auto want = reference.insert(row);
+        REQUIRE(CheckedI64::overflow_seen());
+        CheckedI64::clear_overflow();
+        const auto got = basis.insert(row);
+        INFO("attempt " << attempt);
+        REQUIRE(CheckedI64::overflow_seen());
+        REQUIRE(got == want);
+        REQUIRE(basis.rank() == 2);
+    }
+    CheckedI64::clear_overflow();
+}
+
+#if defined(ACN_WITH_GMP)
+TEST_CASE("insert with cached pivot norms matches uncached divide_exact with BigInt", "[echelon][bigint]") {
+    check_against_uncached<Acn4Big>(4903, 6, 7, 30, [](std::mt19937_64& rng) {
+        std::uniform_int_distribution<i64> dist(-4, 4);
+        return Acn4Big::from_ints({dist(rng), dist(rng), dist(rng), dist(rng)},
+                                  static_cast<acn::ScaleExp>(static_cast<int>(rng() % 3) - 1));
+    });
+}
+#endif

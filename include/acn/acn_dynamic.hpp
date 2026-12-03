@@ -395,7 +395,7 @@ public:
 
     /// True iff this value is a unit, i.e. has an inverse (see
     /// divide_by_unit). O(n) if at most one coefficient is nonzero (as for
-    /// +-omega^j * sqrt(2)^m), O(n^3) otherwise.
+    /// +-omega^j * sqrt(2)^m), O(n^2) otherwise.
     // See Acn<N,Int>::is_unit for the reasoning.
     bool is_unit() const {
         u32 nonzero = 0;

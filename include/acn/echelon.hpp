@@ -38,6 +38,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "acn/concepts.hpp"
@@ -50,9 +51,18 @@ namespace acn::inline ACN_ABI_NAMESPACE {
 /// tracks linear independence without introducing fractions.
 template <AlgebraicComplex T>
 class EchelonBasis {
+    using Int = typename T::int_type;
+
     struct Row {
         std::vector<T> coeffs;
         std::size_t pivot_col;
+        // The field norm of the pivot, which divide_exact would compute
+        // again for every division by it (every column of every later
+        // insert that passes this row). Built on first use, so a norm the
+        // uncached code never computes is never computed (nor flags an
+        // overflow), and kept only when it was computed with Int's
+        // overflow flag clear, so that a cached norm is exact.
+        std::optional<detail::NormDivisor<Int>> pivot_norm;
     };
 
     // In insertion order, not sorted by pivot_col: each row is zero in the
@@ -85,19 +95,28 @@ public:
     std::optional<std::size_t> insert(std::vector<T> row) {
         ACN_ASSERT(row.size() == width_);
 
-        T prev_pivot = T::one();
-        for (const Row& basis_row_i : rows_) {
+        Row* prev_row = nullptr;  // whose pivot divides this step's numerators
+        std::vector<T> next(width_);
+        // Reused across columns: with BigInt, their limbs are.
+        T numerator = T::zero();
+        T subtrahend = T::zero();
+        for (Row& basis_row_i : rows_) {
             std::size_t p = basis_row_i.pivot_col;
-            T pivot_value = basis_row_i.coeffs[p];
+            const T& pivot_value = basis_row_i.coeffs[p];
             T eliminated_component = row[p];
+            // The first step divides by 1, and so does one after a pivot of 1.
+            const bool divides = prev_row != nullptr && !(prev_row->coeffs[prev_row->pivot_col] == T::one());
 
-            std::vector<T> next(width_);
             for (std::size_t j = 0; j < width_; ++j) {
-                T numerator = row[j] * pivot_value - basis_row_i.coeffs[j] * eliminated_component;
-                if (prev_pivot == T::one()) {
-                    next[j] = numerator;
+                // row[j] * pivot_value - basis_row_i.coeffs[j] * eliminated_component
+                mul_into(numerator, row[j], pivot_value);
+                mul_into(subtrahend, basis_row_i.coeffs[j], eliminated_component);
+                sub_into(numerator, numerator, subtrahend);
+                if (!divides || numerator.is_zero()) {  // 0 / prev_pivot == 0
+                    using std::swap;
+                    swap(next[j], numerator);
                 } else {
-                    auto divided = divide_exact(numerator, prev_pivot);
+                    auto divided = divide_by_pivot(numerator, *prev_row);
                     if (!divided) {
                         // Bareiss guarantees exactness in exact arithmetic,
                         // so this means a fixed-width Int overflowed and the
@@ -106,11 +125,11 @@ public:
                         ACN_ASSERT(T::int_type::overflow_seen());
                         return std::nullopt;
                     }
-                    next[j] = *divided;
+                    next[j] = std::move(*divided);
                 }
             }
-            row = std::move(next);
-            prev_pivot = pivot_value;
+            row.swap(next);
+            prev_row = &basis_row_i;
         }
 
         std::optional<std::size_t> pivot_col;
@@ -123,8 +142,36 @@ public:
         if (!pivot_col)
             return std::nullopt;
 
-        rows_.push_back(Row{std::move(row), *pivot_col});
+        rows_.push_back(Row{std::move(row), *pivot_col, std::nullopt});
         return rows_.size() - 1;
+    }
+
+private:
+    // divide_exact(numerator, pivot) for a nonzero numerator and row's
+    // pivot, with the same result, overflow flag and exceptions.
+    static std::optional<T> divide_by_pivot(const T& numerator, Row& row) {
+        const T& pivot = row.coeffs[row.pivot_col];
+        if constexpr (detail::RuntimePrecision<T>) {
+            // divide_exact widens to the larger precision, and so would
+            // need the pivot's norm at that one.
+            if (numerator.precision() != pivot.precision()) [[unlikely]]
+                return divide_exact(numerator, pivot);
+        }
+        ACN_ASSERT(!numerator.is_zero() && !pivot.is_zero());
+        if (!row.pivot_norm) {
+            detail::NormDivisor<Int> norm(pivot.coeffs());
+            if (Int::overflow_seen()) [[unlikely]]
+                return divide_with(numerator, pivot, norm);  // possibly wrong: not kept
+            row.pivot_norm.emplace(std::move(norm));
+        }
+        return divide_with(numerator, pivot, *row.pivot_norm);
+    }
+
+    // The rest of divide_exact, given the divisor's norm.
+    static std::optional<T> divide_with(const T& numerator, const T& pivot, const detail::NormDivisor<Int>& norm) {
+        if (norm.odd_part.is_zero())
+            return std::nullopt;  // impossible for a nonzero pivot, short of an overflow
+        return norm.divide(numerator, pivot.scale_exp());
     }
 };
 
