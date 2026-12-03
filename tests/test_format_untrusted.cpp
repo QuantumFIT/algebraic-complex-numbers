@@ -243,6 +243,48 @@ TEST_CASE("deserialize rejects a size the input cannot hold without allocating f
     REQUIRE(acn::format_detail::well_formed_coefficients(encoding(4, {"1", "0", "0", "-7"}), 2, 4));
 }
 
+// The same for the versioned binary form (#54): the n it claims is checked
+// against the input before anything is allocated for it, and a coefficient
+// varint of any length is walked, not decoded, until the whole input is
+// known to be well-formed.
+TEST_CASE("deserialize of the versioned form rejects a size the input cannot hold", "[format][untrusted]") {
+    auto versioned = [](std::initializer_list<std::uint8_t> rest) {
+        Bytes bytes{0, 1};
+        bytes.insert(bytes.end(), rest.begin(), rest.end());
+        return bytes;
+    };
+    Bytes long_coefficient = versioned({4, 0});
+    long_coefficient.insert(long_coefficient.end(), 100000, 0xff);  // never ends
+    Bytes n_2_20 = versioned({0x80, 0x80, 0x40, 0, 2});
+    const struct {
+        const char* label;
+        Bytes bytes;
+    } cases[] = {
+        {"n = 2^64 - 1", versioned({0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0})},
+        {"n = 2^40", versioned({0x80, 0x80, 0x80, 0x80, 0x80, 0x20, 0x00})},
+        {"n = 2^20, one coefficient", n_2_20},
+        {"n = 4, a coefficient that runs to the end", long_coefficient},
+        {"n = 4, three coefficients", versioned({4, 0, 2, 0, 0})},
+        {"n = 4, five coefficients", versioned({4, 0, 2, 0, 0, 1, 3})},
+        {"n = 4, a coefficient that is not minimal", versioned({4, 0, 2, 0, 0, 0x81, 0x00})},
+        {"n written with a zero group", versioned({0x84, 0x00, 0, 2, 0, 0, 0})},
+        {"k written with a zero group", versioned({4, 0x80, 0x00, 2, 0, 0, 0})},
+        {"version 2", Bytes{0, 2, 4, 0, 2, 0, 0, 0}},
+        {"version 0", Bytes{0, 0, 4, 0, 2, 0, 0, 0}},
+        {"the marker alone", Bytes{0}},
+    };
+    for (const auto& c : cases) {
+        INFO(c.label);
+        CHECK(decode_bounded<CheckedI64>(c.bytes) == std::array<bool, 2>{false, false});
+#if defined(ACN_WITH_GMP)
+        CHECK(decode_bounded<acn::BigInt>(c.bytes) == std::array<bool, 2>{false, false});
+#endif
+    }
+    REQUIRE(decode_bounded<CheckedI64>(versioned({4, 0, 2, 0, 0, 1})) == std::array<bool, 2>{true, true});
+    REQUIRE(acn::format_detail::well_formed_varints(versioned({4, 0, 2, 0, 0, 1}), 4, 4));
+    REQUIRE_FALSE(acn::format_detail::well_formed_varints(long_coefficient, 4, 4));
+}
+
 // Every proper prefix of an encoding is truncated, and anything after the
 // last coefficient is not part of it (deserialize used to ignore it).
 TEST_CASE("deserialize rejects truncated input and trailing bytes", "[format][untrusted]") {
@@ -325,20 +367,46 @@ void put_varint(Bytes& out, std::uint64_t v) {
     out.push_back(static_cast<std::uint8_t>(v));
 }
 
-// (c, k) written out directly, so it need not be canonical.
+std::uint64_t zigzag_of(i64 v) { return (static_cast<std::uint64_t>(v) << 1) ^ static_cast<std::uint64_t>(v >> 63); }
+
+// The unversioned binary form that serialize() wrote before #54: varint(n),
+// zigzag-varint(k), then varint-prefixed decimal coefficients.
+template <class Value>
+Bytes unversioned_encoding(const Value& value) {
+    Bytes out;
+    put_varint(out, value.coeffs().size());
+    put_varint(out, zigzag_of(value.scale_exp()));
+    for (const auto& x : value.coeffs()) {
+        const std::string digits = x.to_string();
+        put_varint(out, digits.size());
+        out.insert(out.end(), digits.begin(), digits.end());
+    }
+    return out;
+}
+
+// (c, k) written out directly, so it need not be canonical: in the
+// versioned binary form (0, 1, then varints of n, k and each coefficient,
+// zigzag-encoded but for n) or the unversioned one.
 template <class Input>
-Input raw_encoding(const std::vector<i64>& c, i64 k) {
+Input raw_encoding(const std::vector<i64>& c, i64 k, bool versioned) {
     if constexpr (std::is_same_v<Input, Bytes>) {
         Bytes out;
+        if (versioned)
+            out = {0, 1};
         put_varint(out, c.size());
-        put_varint(out, (static_cast<std::uint64_t>(k) << 1) ^ static_cast<std::uint64_t>(k >> 63));
+        put_varint(out, zigzag_of(k));
         for (const i64 x : c) {
+            if (versioned) {
+                put_varint(out, zigzag_of(x));
+                continue;
+            }
             const std::string digits = std::to_string(x);
             put_varint(out, digits.size());
             out.insert(out.end(), digits.begin(), digits.end());
         }
         return out;
     } else {
+        (void)versioned;
         std::string out = "(";
         for (std::size_t j = 0; j < c.size(); ++j)
             out += (j != 0 ? ", " : "") + std::to_string(c[j]);
@@ -350,11 +418,16 @@ Input raw_encoding(const std::vector<i64>& c, i64 k) {
 // AcnDyn<CheckedI64> with n from 1 to 32, or (with GMP) Acn<4, BigInt>
 // with coefficients up to about 2^260; or an encoding that is not
 // canonical, with k near the minimum, where canonicalizing can leave the
-// range.
+// range. A binary form is the versioned one, or a quarter of the time the
+// unversioned one.
 template <class Input>
 Input random_encoding(std::mt19937_64& rng) {
-    auto encode = [](const auto& value) {
+    const bool versioned = below(rng, 4) != 0;
+    auto encode = [versioned](const auto& value) {
+        (void)versioned;  // the text form has no versions
         if constexpr (std::is_same_v<Input, Bytes>) {
+            if (!versioned)
+                return unversioned_encoding(value);
             if constexpr (kIsDyn<std::decay_t<decltype(value)>>)
                 return acn::serialize_dyn(value);
             else
@@ -375,6 +448,20 @@ Input random_encoding(std::mt19937_64& rng) {
 #if defined(ACN_WITH_GMP)
     case 1: {
         std::vector<acn::BigInt> big(4);
+        if constexpr (std::is_same_v<Input, Bytes>) {
+            // Half of the time a versioned (c, k) as written, with shared
+            // trailing zeros and k near the minimum, so that canonicalizing
+            // can leave the range although a coefficient is beyond i64.
+            if (versioned && below(rng, 2) == 0) {
+                const auto shift = static_cast<int>(below(rng, 200));
+                for (auto& x : big)
+                    x = acn::BigInt(random_coefficient(rng)).shift_left(shift + static_cast<int>(below(rng, 3)));
+                const std::uint64_t reach = 2 * static_cast<std::uint64_t>(shift) + 8;  // 2t + s >= 2 * shift
+                const auto above_min = static_cast<acn::ScaleExp>(below(rng, reach));
+                const auto near_min = static_cast<acn::ScaleExp>(std::numeric_limits<acn::ScaleExp>::min() + above_min);
+                return acn::format_detail::encode_versioned<acn::BigInt>(std::span<const acn::BigInt>(big), near_min);
+            }
+        }
         for (auto& x : big)
             x = acn::BigInt(random_coefficient(rng)).shift_left(static_cast<int>(below(rng, 200))) +
                 acn::BigInt(random_coefficient(rng));
@@ -392,7 +479,7 @@ Input random_encoding(std::mt19937_64& rng) {
             for (std::size_t j = 0; j < raw.size() / 2; ++j)
                 raw[j + raw.size() / 2] += (raw[j] - raw[j + raw.size() / 2]) % 2;
         const i64 near_min = i64{std::numeric_limits<acn::ScaleExp>::min()} + static_cast<i64>(below(rng, 5));
-        return raw_encoding<Input>(raw, below(rng, 4) == 0 ? i64{k} : near_min);
+        return raw_encoding<Input>(raw, below(rng, 4) == 0 ? i64{k} : near_min, versioned);
     }
     default:
         c.resize(4);
@@ -462,11 +549,13 @@ Bytes random_varint(std::mt19937_64& rng) {
     return out;
 }
 
-// Where the varints of a binary encoding are: n, k, then each coefficient's
-// length, as [begin, end) offsets, as far as the encoding can be followed.
+// Where the varints of a binary encoding are: n, k, then each coefficient
+// (versioned) or its length (unversioned), as [begin, end) offsets, as far
+// as the encoding can be followed.
 std::vector<std::pair<std::size_t, std::size_t>> varint_fields(const Bytes& b) {
     std::vector<std::pair<std::size_t, std::size_t>> fields;
-    for (std::size_t pos = 0; pos < b.size();) {
+    const bool versioned = !b.empty() && b[0] == 0;
+    for (std::size_t pos = versioned ? 2 : 0; pos < b.size();) {
         const std::size_t begin = pos;
         std::uint64_t value = 0;
         for (int shift = 0; pos < b.size(); shift += 7) {
@@ -479,7 +568,7 @@ std::vector<std::pair<std::size_t, std::size_t>> varint_fields(const Bytes& b) {
         if ((b[pos - 1] & 0x80) != 0)  // runs to the end
             break;
         fields.emplace_back(begin, pos);
-        if (fields.size() > 2) {  // a length: skip its text
+        if (!versioned && fields.size() > 2) {  // a length: skip its text
             if (value > b.size() - pos)
                 break;
             pos += static_cast<std::size_t>(value);
@@ -671,6 +760,7 @@ struct Fields {
     BigInt n;
     BigInt k;
     std::vector<BigInt> coeffs;
+    bool versioned = false;  // the versioned binary form
 };
 
 std::optional<BigInt> decimal(std::string_view text) {
@@ -680,10 +770,48 @@ std::optional<BigInt> decimal(std::string_view text) {
     return BigInt::parse(text);
 }
 
-// The binary form: varint(n), zigzag-varint(k), then varint-prefixed
-// coefficient texts up to exactly the end of the input. A varint has at
-// most 10 bytes, the 10th holding bit 63 only (as in Protocol Buffers).
+BigInt unzigzag(const BigInt& z) { return z.is_even() ? z.halve_exact() : -(z + BigInt(1)).halve_exact(); }
+
+// The versioned binary form (#54): 0, 1, then minimal varints up to exactly
+// the end of the input: n, zigzag(k), and zigzag(c) for each coefficient.
+// A varint may have any length here; check_against() rejects an n or k out
+// of range, and the decoders read neither beyond 64 bits.
+std::optional<Fields> reference_versioned_fields(const Bytes& b) {
+    if (b.size() < 2 || b[0] != 0 || b[1] != 1)
+        return std::nullopt;
+    std::size_t pos = 2;
+    auto varint = [&](BigInt& out) {
+        out = BigInt(0);
+        const std::size_t begin = pos;
+        for (int shift = 0; pos < b.size(); shift += 7) {
+            const std::uint8_t byte = b[pos++];
+            out = out + BigInt(byte & 0x7f).shift_left(shift);
+            if ((byte & 0x80) == 0)
+                return byte != 0 || pos - begin == 1;  // minimal
+        }
+        return false;
+    };
+    Fields f;
+    f.versioned = true;
+    BigInt z;
+    if (!varint(f.n) || !varint(z))
+        return std::nullopt;
+    f.k = unzigzag(z);
+    while (pos < b.size()) {
+        if (!varint(z))
+            return std::nullopt;
+        f.coeffs.push_back(unzigzag(z));
+    }
+    return f;
+}
+
+// The unversioned binary form: varint(n), zigzag-varint(k), then
+// varint-prefixed coefficient texts up to exactly the end of the input. A
+// varint has at most 10 bytes, the 10th holding bit 63 only (as in Protocol
+// Buffers).
 std::optional<Fields> reference_fields(const Bytes& b) {
+    if (!b.empty() && b[0] == 0)
+        return reference_versioned_fields(b);
     std::size_t pos = 0;
     auto varint = [&](BigInt& out) {
         out = BigInt(0);
@@ -701,7 +829,7 @@ std::optional<Fields> reference_fields(const Bytes& b) {
     BigInt zigzag;
     if (!varint(f.n) || !varint(zigzag))
         return std::nullopt;
-    f.k = zigzag.is_even() ? zigzag.halve_exact() : -(zigzag + BigInt(1)).halve_exact();
+    f.k = unzigzag(zigzag);
     while (pos < b.size()) {
         BigInt length;
         if (!varint(length) || length > BigInt(static_cast<i64>(b.size() - pos)))
@@ -772,21 +900,23 @@ void check_against(const std::optional<Value>& got, bool flagged, const std::opt
         REQUIRE_FALSE(flagged);
         return;
     }
+    // The canonical value, canonicalized at k = 0 so that its k cannot
+    // leave the range, then moved to the k as written (zero keeps k = 0).
+    const auto canonical = AcnDyn<BigInt>::from_coeffs(std::span<const BigInt>(f->coeffs), 0);
+    const BigInt k = canonical.is_zero() ? BigInt(0) : f->k + BigInt(canonical.scale_exp());
     if constexpr (!std::is_same_v<Int, BigInt>) {
-        // A well-formed number beyond i64: nullopt, flagged.
+        // A well-formed number beyond i64: nullopt, flagged so that a
+        // driver retries with BigInt -- but not in the versioned form if
+        // that retry would reject the canonical k (malformed input).
         if (!std::all_of(f->coeffs.begin(), f->coeffs.end(), [](const BigInt& c) { return c.fits_i64(); })) {
             REQUIRE_FALSE(got.has_value());
-            REQUIRE(flagged);
+            REQUIRE(flagged == (!f->versioned || (k_min <= k && k <= k_max)));
             return;
         }
         // Every coefficient fits, and canonicalize never flags (#27): a
         // flag here would send a driver to a needless BigInt retry.
         REQUIRE_FALSE(flagged);
     }
-    // The canonical value, canonicalized at k = 0 so that its k cannot
-    // leave the range, then moved to the k as written (zero keeps k = 0).
-    const auto canonical = AcnDyn<BigInt>::from_coeffs(std::span<const BigInt>(f->coeffs), 0);
-    const BigInt k = canonical.is_zero() ? BigInt(0) : f->k + BigInt(canonical.scale_exp());
     if (k < k_min || k > k_max) {
         REQUIRE_FALSE(got.has_value());
         return;

@@ -137,7 +137,9 @@ input (including a `k` outside `ScaleExp`, an invalid `AcnDyn` precision,
 trailing bytes or text, a `+` sign) is `std::nullopt`. A well-formed
 coefficient that `CheckedI64` cannot hold is `std::nullopt` *and* sets the
 overflow flag, so you can retry with `BigInt`. The text form of `k` does
-not depend on the stream's locale.
+not depend on the stream's locale. `serialize` writes a versioned binary
+form with zigzag-varint coefficients, the same bytes for every backend;
+the decoders also read the decimal binary form of earlier versions.
 
 **Qubit order.** `gates.hpp`, `Matrix::kron` and
 `Matrix::apply_qubit_permutation` number qubits most-significant-bit

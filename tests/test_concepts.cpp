@@ -2,11 +2,14 @@
 #include <bit>
 #include <charconv>
 #include <compare>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <catch2/catch.hpp>
 
@@ -26,13 +29,16 @@ namespace {
 // shift_right): an unchecked 64-bit word (the tests keep its values small). Its
 // constructor from i64 is explicit (IntBackend asks for
 // constructible_from, not convertible_to), so acn must not convert an
-// integer to Int implicitly.
+// integer to Int implicitly. The tests also count its default constructions
+// (a static member, which the library does not use).
 template <bool WithShiftRight>
 class BasicMinimalInt {
     i64 v_ = 0;
 
 public:
-    BasicMinimalInt() = default;
+    inline static std::size_t default_constructions = 0;
+
+    BasicMinimalInt() noexcept { ++default_constructions; }
     explicit BasicMinimalInt(i64 v) : v_(v) {}
 
     i64 value() const { return v_; }
@@ -208,6 +214,31 @@ TEST_CASE("A type with exactly IntBackend's members works with the whole library
     acn::Matrix<D> dm(1, 1);
     dm.at(0, 0) = dx;
     REQUIRE((dm * dm).at(0, 0) == dx * dx);
+}
+
+// deserialize<N> constructed its N coefficients before it read the header,
+// so a one-byte input cost N constructions (and destructions); now nothing
+// is constructed until the framing is known to be well-formed, in either
+// binary form, as deserialize_dyn already did.
+TEST_CASE("deserialize constructs no coefficients for malformed framing", "[concepts][format]") {
+    using Bytes = std::vector<std::uint8_t>;
+    const Bytes malformed[] = {
+        {0},                    // the versioned marker alone
+        {0, 1, 0x80, 0x08, 0},  // versioned, n = 1024, k = 0, no coefficients
+        {0x80, 0x08},           // unversioned, n = 1024, no k
+        {0x80, 0x08, 0, 1},     // unversioned, n = 1024, k = 0, a truncated text
+    };
+    for (const Bytes& bytes : malformed) {
+        INFO(bytes.size() << " bytes");
+        MinimalInt::default_constructions = 0;
+        REQUIRE_FALSE(acn::deserialize<1024, MinimalInt>(bytes).has_value());
+        REQUIRE(MinimalInt::default_constructions == 0);
+    }
+    // Well-formed input does construct them.
+    MinimalInt::default_constructions = 0;
+    const auto one = acn::deserialize<4, MinimalInt>(acn::serialize(Acn<4, MinimalInt>::one()));
+    REQUIRE(one == Acn<4, MinimalInt>::one());
+    REQUIRE(MinimalInt::default_constructions >= 4);
 }
 
 // L13 (#39): AcnDyn had no is_real(), and Acn's precision was a static data
