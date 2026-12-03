@@ -11,6 +11,7 @@
 // output span not to alias any input span.
 
 #include <cstddef>
+#include <limits>
 #include <span>
 
 #include "acn/config.hpp"
@@ -155,6 +156,34 @@ void mul_small(std::span<Int> out, std::span<const Int> a, Int scalar) {
         out[j] = a[j] * scalar;
 }
 
+/// a = a * 2^amount in place, componentwise; amount >= 0.
+// One Int::shift_left per coefficient, so the cost does not grow with
+// amount (a scale alignment across a k gap near 2^31 used to take 2^30
+// single-bit shifts per coefficient). Int::shift_left takes an int, so a
+// larger amount is applied in steps of at most INT_MAX; a fixed-width Int
+// is zero after the first such step (flagged, if it was nonzero), which
+// ends the loop. Same result and overflow flag as amount shifts by one: a
+// Checked value overflows the first time its magnitude leaves the word,
+// and a single shift flags exactly when the final magnitude does not fit.
+template <class Int>
+void shift_left(std::span<Int> a, long long amount) {
+    ACN_ASSERT(amount >= 0);
+    constexpr long long max_step = std::numeric_limits<int>::max();
+    if (amount <= max_step) [[likely]] {
+        const int step = static_cast<int>(amount);
+        for (auto& value : a)
+            value = value.shift_left(step);
+        return;
+    }
+    for (auto& value : a) {
+        for (long long left = amount; left > 0 && !value.is_zero();) {
+            const int step = static_cast<int>(left < max_step ? left : max_step);
+            value = value.shift_left(step);
+            left -= step;
+        }
+    }
+}
+
 /// out = sqrt(2) * a; requires n >= 4.
 // sqrt(2) = omega^(n/4) - omega^(3n/4), valid only for n >= 4 (there is no
 // omega^(n/4) for smaller n). scratch must have the same size as out/a and
@@ -174,15 +203,51 @@ void mul_by_sqrt2(std::span<Int> out, std::span<const Int> a, std::span<Int> scr
 }
 
 /// out = a * conj(a); fixed by conjugation (real-valued).
-// a * conj(a); the result is fixed by conjugation (its "imaginary part" is
-// zero) but is not generally a single coefficient. scratch must have the
-// same size as a and must not alias out or a.
+// a * conj(a) = sum_{s,t} a_s a_t omega^(s-t) is fixed by conjugation (its
+// "imaginary part" is zero) but is not generally a single coefficient:
+// out[n/2] == 0 and out[n-l] == -out[l], so only out[l] for l < n/2 is
+// computed, out[l] = sum_t a[t+l] * a[t] with a[t+l-n] negated for
+// t + l >= n: n^2/2 multiplies instead of the n^2 of mul(a, conj(a)).
+// Overflow: every partial sum of out[l] is at most sum_t a[t]^2 = out[0]
+// in magnitude (Cauchy-Schwarz), and the partial sums of out[0] only
+// grow, so a Checked backend flags exactly when out[0] does not fit, as
+// mul(a, conj(a)) did, and the words are the same (modulo 2^bits).
+// out must not alias a.
+template <class Int>
+void norm2(std::span<Int> out, std::span<const Int> a) {
+    ACN_ASSERT(out.size() == a.size());
+    ACN_ASSERT(out.data() != a.data());
+    const std::size_t n = a.size();
+    if (n == 1) {
+        out[0] = a[0] * a[0];
+        return;
+    }
+    const std::size_t half = n / 2;
+    for (std::size_t l = 0; l < half; ++l)
+        out[l] = Int{};
+    for (std::size_t t = 0; t < n; ++t) {
+        if (a[t].is_zero())
+            continue;
+        for (std::size_t l = 0; l < half; ++l) {
+            if (t + l < n)
+                out[l] = out[l] + a[t + l] * a[t];
+            else
+                out[l] = out[l] - a[t + l - n] * a[t];
+        }
+    }
+    out[half] = Int{};
+    for (std::size_t l = 1; l < half; ++l)
+        out[n - l] = -out[l];
+}
+
+/// The same, with a scratch span that is no longer used (kept so callers
+/// are unchanged); scratch must have the size of a and not alias it.
 template <class Int>
 void norm2(std::span<Int> out, std::span<const Int> a, std::span<Int> scratch) {
     ACN_ASSERT(out.size() == a.size() && a.size() == scratch.size());
     ACN_ASSERT(scratch.data() != a.data());
-    conj<Int>(scratch, a);
-    mul<Int>(out, a, std::span<const Int>(scratch));
+    (void)scratch;
+    norm2<Int>(out, a);
 }
 
 /// The field norm N(a), a rational integer, nonzero iff a is. cofactor

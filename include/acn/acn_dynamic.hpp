@@ -188,7 +188,7 @@ private:
     // Borrows no scratch (canonicalize needs none), so it cannot fail to
     // allocate: an operation that resizes its destination and then
     // canonicalizes it keeps the strong guarantee of reallocate.
-    void canonicalize_self() { acn::canonicalize<Int>(coeff_span(), k_, {}); }
+    void canonicalize_self() { acn::canonicalize<Int>(coeff_span(), k_); }
 
     // std::invalid_argument unless n is a valid precision. Every public way
     // to choose a precision checks it, in every build.
@@ -507,8 +507,7 @@ public:
     /// this * conj(this); fixed by conjugation (real-valued).
     AcnDyn norm2() const {
         AcnDyn result(ValidPrecision{}, n_);
-        auto scratch = detail::scratch_span<Int, detail::ScratchTag::Norm2>(n_);
-        ring::norm2<Int>(result.coeff_span(), coeff_span(), scratch);
+        ring::norm2<Int>(result.coeff_span(), coeff_span());
         result.k_ = detail::scale_exp_add(k_, k_);
         result.canonicalize_self();
         return result;
@@ -631,12 +630,7 @@ private:
             return;
         ACN_ASSERT(delta > 0);
         std::size_t n = coeffs.size();
-        long long even_steps = delta / 2;
-        if (even_steps > 0) {
-            for (auto& value : coeffs)
-                for (long long i = 0; i < even_steps; ++i)
-                    value = value.shift_left(1);
-        }
+        ring::shift_left<Int>(coeffs, delta / 2);
         if (delta % 2 != 0) {
             ACN_ASSERT(n >= 4);  // see sum_needs_sqrt2
             auto rotated = detail::scratch_span<Int, detail::ScratchTag::Sqrt2Rotated>(n);

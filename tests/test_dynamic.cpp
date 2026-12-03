@@ -767,7 +767,6 @@ TEST_CASE("AcnDyn scratch buffers reach a stable capacity (amortized zero alloca
     std::size_t cap_s2s = scratch_capacity<CheckedI64, ScratchTag::Sqrt2Scratch>();
     std::size_t cap_fp = scratch_capacity<CheckedI64, ScratchTag::FmaProduct>();
     std::size_t cap_fa = scratch_capacity<CheckedI64, ScratchTag::FmaAccumulator>();
-    std::size_t cap_n2 = scratch_capacity<CheckedI64, ScratchTag::Norm2>();
 
     REQUIRE(cap_ca >= n);
     REQUIRE(cap_cb >= n);
@@ -775,7 +774,6 @@ TEST_CASE("AcnDyn scratch buffers reach a stable capacity (amortized zero alloca
     REQUIRE(cap_s2s >= n);
     REQUIRE(cap_fp >= n);
     REQUIRE(cap_fa >= n);
-    REQUIRE(cap_n2 >= n);
 
     // Run substantially more of the same workload (same n, so no slot
     // should ever need to grow again) and confirm every capacity is
@@ -789,5 +787,4 @@ TEST_CASE("AcnDyn scratch buffers reach a stable capacity (amortized zero alloca
     REQUIRE(scratch_capacity<CheckedI64, ScratchTag::Sqrt2Scratch>() == cap_s2s);
     REQUIRE(scratch_capacity<CheckedI64, ScratchTag::FmaProduct>() == cap_fp);
     REQUIRE(scratch_capacity<CheckedI64, ScratchTag::FmaAccumulator>() == cap_fa);
-    REQUIRE(scratch_capacity<CheckedI64, ScratchTag::Norm2>() == cap_n2);
 }

@@ -40,6 +40,7 @@ acn_add_test(test_gates)
 acn_add_test(test_circuits)
 acn_add_test(test_echelon)
 acn_add_test(test_scale_exp)
+acn_add_test(test_kernels)
 # Replaces the global operator new to count allocations and inject
 # std::bad_alloc, so it is its own executable.
 acn_add_test(test_alloc)
