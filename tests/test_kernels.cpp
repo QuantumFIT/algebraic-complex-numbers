@@ -763,3 +763,38 @@ TEST_CASE("scale and divide_by_unit by a monomial unit match the canonicalizing 
         check_scale(rng, AcnDyn<CheckedI64>::from_ints(n, c, random_k(rng) / 2));
     }
 }
+
+namespace {
+
+template <std::size_t N, class Int>
+void check_mul_fixed(std::mt19937_64& rng) {
+    std::array<Int, N> a{}, b{};
+    const int shift = static_cast<int>(rng() % 64);
+    for (auto* v : {&a, &b})
+        for (auto& value : *v)
+            value = rng() % 3 == 0 ? Int(0) : Int(boundary_int(rng) >> shift);
+    std::array<Int, N> expected{}, got{};
+    const bool expected_flag = flags<Int>([&] {
+        acn::ring::mul<Int>(std::span<Int>(expected), std::span<const Int>(a), std::span<const Int>(b));
+    });
+    const bool got_flag = flags<Int>([&] {
+        acn::ring::mul_fixed<N, Int>(std::span<Int>(got), std::span<const Int>(a), std::span<const Int>(b));
+    });
+    REQUIRE(got == expected);  // the same terms in the same order: equal words even after an overflow
+    REQUIRE(got_flag == expected_flag);
+}
+
+}  // namespace
+
+// #53: Acn<N, Checked> for N >= 8 multiplies with ring::mul_fixed.
+TEST_CASE("ring::mul_fixed matches ring::mul in value and overflow flag", "[kernels][overflow]") {
+    std::mt19937_64 rng(53);
+    for (int round = 0; round < 2000; ++round) {
+        check_mul_fixed<4, CheckedI64>(rng);
+        check_mul_fixed<8, CheckedI64>(rng);
+        check_mul_fixed<16, CheckedI64>(rng);
+        check_mul_fixed<32, CheckedI64>(rng);
+        check_mul_fixed<8, CheckedI128>(rng);
+        check_mul_fixed<16, CheckedI128>(rng);
+    }
+}

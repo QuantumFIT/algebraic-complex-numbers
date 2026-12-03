@@ -148,6 +148,34 @@ void mul(std::span<Int> out, std::span<const Int> a, std::span<const Int> b) {
     }
 }
 
+/// Negacyclic convolution for a compile-time n, accumulating in locals.
+// The same terms as mul, added to each output in the same order (t
+// ascending), so the results and a Checked overflow flag are equal; the
+// accumulators stay in registers instead of a read-modify-write of out
+// per term. out must not alias a or b.
+template <std::size_t N, class Int>
+void mul_fixed(std::span<Int> out, std::span<const Int> a, std::span<const Int> b) {
+    ACN_ASSERT(out.size() == N && a.size() == N && b.size() == N);
+    ACN_ASSERT(out.data() != a.data() && out.data() != b.data());
+    Int acc[N] = {};
+#pragma GCC unroll 64
+    for (std::size_t t = 0; t < N; ++t) {
+        if (a[t].is_zero())
+            continue;
+        const Int at = a[t];
+#pragma GCC unroll 64
+        for (std::size_t u = 0; u < N; ++u) {
+            Int term = at * b[u];
+            if (t + u < N)
+                acc[t + u] = acc[t + u] + term;
+            else
+                acc[t + u - N] = acc[t + u - N] - term;
+        }
+    }
+    for (std::size_t l = 0; l < N; ++l)
+        out[l] = acc[l];
+}
+
 /// out = a * scalar, componentwise.
 template <class Int>
 void mul_small(std::span<Int> out, std::span<const Int> a, Int scalar) {

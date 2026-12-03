@@ -54,6 +54,20 @@ class Acn {
 
     void canonicalize_self() { acn::canonicalize<Int>(coeff_span(), k_); }
 
+    // out = a * b (ring::mul's contract). For a Checked backend and N >= 8
+    // the fixed-N kernel, which accumulates in locals (#53): with GCC 15
+    // about a third fewer instructions at N = 8 and half at N = 16, less
+    // with GCC 13 and Clang (DESIGN.md §3.1). At N = 4, GCC's -O3 code for
+    // ring::mul is faster than the fixed kernel (which only wins at -O2),
+    // so N = 4 keeps ring::mul. Both compute the same terms in the same
+    // order: equal results and overflow flag.
+    static void ring_mul(std::span<Int> out, std::span<const Int> a, std::span<const Int> b) {
+        if constexpr (detail::is_checked_int<Int> && N >= 8)
+            ring::mul_fixed<N, Int>(out, a, b);
+        else
+            ring::mul<Int>(out, a, b);
+    }
+
 public:
     using int_type = Int;
 
@@ -351,10 +365,10 @@ public:
             // ring::mul clears its output before it reads the inputs, so
             // an aliased product goes through a temporary.
             std::array<Int, N> product{};
-            ring::mul<Int>(std::span<Int>(product), a.coeff_span(), b.coeff_span());
+            ring_mul(std::span<Int>(product), a.coeff_span(), b.coeff_span());
             d.c_ = std::move(product);
         } else {
-            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+            ring_mul(d.coeff_span(), a.coeff_span(), b.coeff_span());
         }
         d.k_ = k;
         d.canonicalize_self();
@@ -378,13 +392,13 @@ public:
         ScaleExp product_k = detail::scale_exp_add(a.k_, b.k_);  // before d is written
         if (d.is_zero()) {
             // 0 + a*b == a*b. d is zero and a, b are not, so d aliases neither.
-            ring::mul<Int>(d.coeff_span(), a.coeff_span(), b.coeff_span());
+            ring_mul(d.coeff_span(), a.coeff_span(), b.coeff_span());
             d.k_ = product_k;
             d.canonicalize_self();
             return;
         }
         std::array<Int, N> product{};
-        ring::mul<Int>(std::span<Int>(product), a.coeff_span(), b.coeff_span());
+        ring_mul(std::span<Int>(product), a.coeff_span(), b.coeff_span());
 
         std::array<Int, N> dc = d.c_;
         ScaleExp target_k = std::max(d.k_, product_k);
