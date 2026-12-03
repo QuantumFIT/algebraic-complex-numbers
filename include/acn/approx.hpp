@@ -71,20 +71,27 @@ inline constexpr int kRootUlpMargin = 4;
 /// std::nextafter(v, +inf), bit for bit, for every double v (finite,
 /// infinite, zero, subnormal; NaN is returned as is), without the call:
 /// nextafter is an out-of-line libm function, and to_interval() rounds
-/// outward ten times per coefficient. It does not set errno or the
-/// floating-point exception flags, which nextafter may.
+/// outward ten times per coefficient. It does not set errno, and it does
+/// not set the floating-point exception flags, which nextafter may, for
+/// any input but a signaling NaN: that raises FE_INVALID, as it does in
+/// nextafter.
 // An IEEE double's bits, read as an integer, are ordered like its value
 // within each sign, so the next double up is one step of that integer:
 // up in magnitude for v > 0, down for v < 0 (-denorm_min goes to -0.0,
 // -inf to -DBL_MAX, DBL_MAX to +inf). Both zeros go to +denorm_min.
+// v must not meet a relational operator: v < inf on a NaN is a signaling
+// comparison and raises FE_INVALID (GCC emits comisd). std::isless is the
+// quiet form, and zero and the sign are read from the bits. A quiet
+// comparison still raises FE_INVALID on a signaling NaN; only classifying
+// v by its bits alone would avoid that, and it costs more on the hot path.
 inline double next_up(double v) {
     static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double) == sizeof(u64));
-    if (!(v < std::numeric_limits<double>::infinity()))
+    if (!std::isless(v, std::numeric_limits<double>::infinity()))
         return v;  // +inf or NaN
-    if (v == 0.0)
-        return std::numeric_limits<double>::denorm_min();
     const u64 bits = std::bit_cast<u64>(v);
-    return std::bit_cast<double>(v > 0.0 ? bits + 1 : bits - 1);
+    if ((bits << 1) == 0)
+        return std::numeric_limits<double>::denorm_min();  // +0.0 or -0.0
+    return std::bit_cast<double>(static_cast<i64>(bits) < 0 ? bits - 1 : bits + 1);
 }
 
 /// std::nextafter(v, -inf), bit for bit, like next_up.

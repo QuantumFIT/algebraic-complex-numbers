@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cfenv>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -642,6 +643,43 @@ TEST_CASE("next_up and next_down equal std::nextafter bit for bit", "[interval]"
     for (int i = 0; i < 200000; ++i)
         require_next_matches_nextafter(std::bit_cast<double>(rng()));
 }
+
+#ifdef FE_INVALID
+// next_up/next_down promise not to touch the floating-point exception
+// flags. A relational operator on a NaN (v < inf) is a signaling
+// comparison and raised FE_INVALID with GCC (comisd). The inputs and
+// results are volatile so that the steps stay between feclearexcept and
+// fetestexcept. A signaling NaN is left out on purpose: it raises
+// FE_INVALID in next_up/next_down as it does in std::nextafter.
+TEST_CASE("next_up and next_down raise no floating-point exception", "[interval]") {
+    using limits = std::numeric_limits<double>;
+    const double values[] = {limits::quiet_NaN(),
+                             std::bit_cast<double>(acn::u64{0x7ff8'0000'0000'1234}),  // NaN with a payload
+                             limits::infinity(),
+                             limits::max(),
+                             1.0,
+                             limits::min(),
+                             limits::denorm_min(),
+                             0.0};
+    for (double value : values) {
+        for (bool negate : {false, true}) {
+            volatile double v = negate ? -value : value;
+            const acn::u64 bits = std::bit_cast<acn::u64>(static_cast<double>(v));
+            INFO("v = " << v << " (bits 0x" << std::hex << bits << std::dec << ")");
+            std::feclearexcept(FE_ALL_EXCEPT);
+            volatile double up = acn::detail::next_up(v);
+            const int up_flags = std::fetestexcept(FE_ALL_EXCEPT);
+            std::feclearexcept(FE_ALL_EXCEPT);
+            volatile double down = acn::detail::next_down(v);
+            const int down_flags = std::fetestexcept(FE_ALL_EXCEPT);
+            CHECK(up_flags == 0);
+            CHECK(down_flags == 0);
+            (void)up;
+            (void)down;
+        }
+    }
+}
+#endif
 
 // The interval primitives with the inlined steps against the same
 // formulas written with std::nextafter, bit for bit, for random bounds
