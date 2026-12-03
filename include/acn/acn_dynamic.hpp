@@ -24,9 +24,9 @@
 // it creates, so ordinary construction/copy/assignment of AcnDyn itself
 // does not need a context. (PLAN.md §5.1/§5.3's full bump-allocator Arena
 // for a value's *own* coefficient storage is not implemented: a value with
-// n > kInlineN owns a plain new[] array. Internal *scratch* temporaries -- canonicalize's 2n
-// buffer, the scale-aligned copies add/sub/fma need, fma_into's product
-// and accumulator copies -- now come from acn/scratch.hpp's thread-local
+// n > kInlineN owns a plain new[] array. Internal *scratch* temporaries --
+// the scale-aligned copies add/sub/fma need, fma_into's product and
+// accumulator copies -- now come from acn/scratch.hpp's thread-local
 // reusable slots instead of a fresh std::vector<Int> per call, which is
 // the concrete performance property PLAN.md's ScratchBuffer was after.)
 
@@ -185,11 +185,10 @@ private:
     std::span<Int> coeff_span() { return std::span<Int>(c_, n_); }
     std::span<const Int> coeff_span() const { return std::span<const Int>(c_, n_); }
 
-    void canonicalize_self() {
-        auto scratch =
-            detail::scratch_span<Int, detail::ScratchTag::Canonicalize>(2 * static_cast<std::size_t>(n_));
-        acn::canonicalize<Int>(coeff_span(), k_, scratch);
-    }
+    // Borrows no scratch (canonicalize needs none), so it cannot fail to
+    // allocate: an operation that resizes its destination and then
+    // canonicalizes it keeps the strong guarantee of reallocate.
+    void canonicalize_self() { acn::canonicalize<Int>(coeff_span(), k_, {}); }
 
     // std::invalid_argument unless n is a valid precision. Every public way
     // to choose a precision checks it, in every build.
@@ -319,8 +318,10 @@ public:
     /// Builds sum(coeffs[j]*omega^j) / sqrt2^k from machine-word
     /// coefficients; std::invalid_argument unless there are n of them.
     static AcnDyn from_ints(u32 n, std::span<const i64> coeffs, ScaleExp k) {
-        AcnDyn result(n);
+        // The count first, so that a mismatch does not allocate n
+        // coefficients (or fail to). The constructor then checks n.
         ACN_REQUIRE(coeffs.size() == n, std::invalid_argument, "acn: from_ints(n, coeffs, k) needs n coefficients");
+        AcnDyn result(n);
         for (u32 i = 0; i < n; ++i)
             result.c_[i] = Int(coeffs[i]);
         result.k_ = k;
@@ -332,8 +333,9 @@ public:
     // Like from_ints, but takes already-Int-typed coefficients (needed when
     // Int is BigInt and a coefficient may not fit in i64).
     static AcnDyn from_coeffs(u32 n, std::span<const Int> coeffs, ScaleExp k) {
-        AcnDyn result(n);
+        // The count first, as in from_ints.
         ACN_REQUIRE(coeffs.size() == n, std::invalid_argument, "acn: from_coeffs(n, coeffs, k) needs n coefficients");
+        AcnDyn result(n);
         for (u32 i = 0; i < n; ++i)
             result.c_[i] = coeffs[i];
         result.k_ = k;
@@ -718,12 +720,33 @@ private:
         combine_same_precision(d, at_precision(a, n, wide_a), at_precision(b, n, wide_b), subtract);
     }
 
+    // A zero factor makes the product zero at precision n; the other
+    // factor is not widened then, as widening can raise
+    // std::overflow_error (see widen) for a value whose product with zero
+    // is still zero.
     ACN_COLD static void mul_at(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, u32 n) {
+        if (a.is_zero() || b.is_zero()) {
+            if (d.n_ != n) {
+                d.reallocate(n);  // zero, k = 0
+            } else {
+                for (u32 i = 0; i < n; ++i)
+                    d.c_[i] = Int();
+                d.k_ = 0;
+            }
+            return;
+        }
         std::optional<AcnDyn> wide_a, wide_b;
         mul_same_precision(d, at_precision(a, n, wide_a), at_precision(b, n, wide_b));
     }
 
     ACN_COLD static void fma_at(AcnDyn& d, const AcnDyn& a, const AcnDyn& b, u32 n) {
+        if (a.is_zero() || b.is_zero()) {
+            // d + 0 is d at precision n; a and b are not widened (see
+            // mul_at).
+            if (d.n_ != n)
+                d = d.widen(n);
+            return;
+        }
         std::optional<AcnDyn> wide_a, wide_b;
         const AcnDyn& a_at_n = at_precision(a, n, wide_a);
         const AcnDyn& b_at_n = at_precision(b, n, wide_b);

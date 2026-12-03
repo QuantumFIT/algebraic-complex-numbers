@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -364,4 +365,73 @@ TEST_CASE("the decoders reject a k outside ScaleExp as given or after canonicali
             AcnDyn<acn::BigInt>::from_ints(4, std::array<i64, 4>{1, 0, 0, 0}, opaque(kMinK)));
     REQUIRE_FALSE(acn::parse_dyn<acn::BigInt>(big_text("0, " + p100 + ", 0, -" + p100, 200)).has_value());
 #endif
+}
+
+// Review of #18 (CodeRabbit on PR #56): canonicalize applied the even
+// reduction to (c, k) before it found that the sqrt(2) step after it took
+// k below the minimum, so a caller that caught the std::overflow_error
+// was left with a partly reduced (c, k), which is not canonical.
+template <class Int>
+void check_canonicalize_is_strong() {
+    // 2 + 2i = 2 * sqrt2 * omega: the even reduction lowers k by 2, the
+    // sqrt(2) step by one more.
+    const std::array<Int, 4> two_two{Int(2), Int(0), Int(2), Int(0)};
+    std::array<Int, 8> scratch{};
+    std::array<Int, 4> c = two_two;
+    ScaleExp k = opaque(kMinK + 2);
+    REQUIRE_THROWS_AS(acn::canonicalize<Int>(std::span<Int>(c), k, std::span<Int>(scratch)), std::overflow_error);
+    REQUIRE(c == two_two);
+    REQUIRE(k == kMinK + 2);
+    // One more step of k, and it completes: omega / sqrt2^min.
+    k = opaque(kMinK + 3);
+    acn::canonicalize<Int>(std::span<Int>(c), k, std::span<Int>(scratch));
+    REQUIRE(c == std::array<Int, 4>{Int(0), Int(1), Int(0), Int(0)});
+    REQUIRE(k == kMinK);
+    // An even reduction that does not fit by itself changes nothing either.
+    const std::array<Int, 4> four{Int(4), Int(0), Int(0), Int(0)};
+    c = four;
+    k = opaque(kMinK + 3);
+    REQUIRE_THROWS_AS(acn::canonicalize<Int>(std::span<Int>(c), k, std::span<Int>(scratch)), std::overflow_error);
+    REQUIRE(c == four);
+    REQUIRE(k == kMinK + 3);
+}
+
+TEST_CASE("canonicalize leaves c and k unchanged when it raises", "[scale_exp]") {
+    check_canonicalize_is_strong<CheckedI64>();
+#if defined(ACN_WITH_GMP)
+    check_canonicalize_is_strong<acn::BigInt>();
+#endif
+}
+
+// Review of #9 (CodeRabbit on PR #56): mul_into and fma_into widened both
+// factors to the larger precision before they looked at either. 1 + i at
+// n = 2 and the minimum k cannot be widened (at n >= 4 its k is one
+// lower), so a product with a zero factor raised std::overflow_error,
+// although it is zero at every precision.
+TEST_CASE("AcnDyn mul_into and fma_into do not widen the other factor of a zero product", "[scale_exp][dynamic]") {
+    const Dyn odd2 = Dyn::from_ints(2, std::array<i64, 2>{1, 1}, opaque(kMinK));
+    REQUIRE_THROWS_AS(odd2.widen(4), std::overflow_error);
+    for (const Dyn& zero : {Dyn::zero(4), Dyn::zero(8)}) {
+        CAPTURE(zero.precision());
+        Dyn d = Dyn::one(16);
+        mul_into(d, odd2, zero);
+        REQUIRE(d == zero);
+        REQUIRE(d.precision() == zero.precision());
+        d = Dyn::one(zero.precision());
+        mul_into(d, zero, odd2);
+        REQUIRE(d == zero);
+        REQUIRE(d.precision() == zero.precision());
+        REQUIRE(odd2 * zero == zero);
+
+        // d + 0 * odd2 is d at the larger precision.
+        Dyn acc = Dyn::one(2);
+        fma_into(acc, odd2, zero);
+        REQUIRE(acc == Dyn::one(2));
+        REQUIRE(acc.precision() == zero.precision());
+        fma_into(acc, zero, odd2);
+        REQUIRE(acc.precision() == zero.precision());
+        acc = odd2;
+        REQUIRE_THROWS_AS(fma_into(acc, zero, odd2), std::overflow_error);  // acc itself cannot be widened
+        REQUIRE(acc == odd2);
+    }
 }

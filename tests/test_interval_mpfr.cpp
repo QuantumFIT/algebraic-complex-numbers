@@ -53,6 +53,12 @@ private:
     mpfr_t value_;
 };
 
+// An Mpfr holding a double exactly.
+class ExactMpfr : public Mpfr {
+public:
+    explicit ExactMpfr(double v) { mpfr_set_d(get(), v, MPFR_RNDN); }
+};
+
 class Mpz {
 public:
     Mpz() { mpz_init(value_); }
@@ -264,6 +270,94 @@ void fuzz_checked(int trials) {
 }
 
 }  // namespace
+
+namespace {
+
+// One component of a root against its value v = cos or sin of pi*j/n:
+// [lo, hi] contains v, is not a point unless v is 0 or +-1, and (for the
+// entries libm computes) covers every value within the documented error
+// bound of the estimate, (2 + 1.52)*2^-53 relatively (approx.hpp), so the
+// margin does not rely on this libm being more accurate than assumed.
+void check_root_component(const acn::detail::RootComponent& r, mpfr_srcptr v, bool libm) {
+    REQUIRE(r.lo <= r.estimate);
+    REQUIRE(r.estimate <= r.hi);
+    REQUIRE(mpfr_cmp_d(v, r.lo) >= 0);
+    REQUIRE(mpfr_cmp_d(v, r.hi) <= 0);
+    const bool point = mpfr_zero_p(v) || mpfr_cmp_si(v, 1) == 0 || mpfr_cmp_si(v, -1) == 0;
+    REQUIRE((r.lo < r.hi) == !point);
+    if (!libm)
+        return;
+    Mpfr bound, edge;
+    mpfr_set_d(bound.get(), std::fabs(r.estimate), MPFR_RNDN);
+    mpfr_mul_d(bound.get(), bound.get(), 3.52, MPFR_RNDU);
+    mpfr_mul_2si(bound.get(), bound.get(), -53, MPFR_RNDU);
+    mpfr_sub(edge.get(), ExactMpfr(r.estimate).get(), bound.get(), MPFR_RNDD);
+    REQUIRE(mpfr_cmp_d(edge.get(), r.lo) >= 0);
+    mpfr_add(edge.get(), ExactMpfr(r.estimate).get(), bound.get(), MPFR_RNDU);
+    REQUIRE(mpfr_cmp_d(edge.get(), r.hi) <= 0);
+}
+
+void check_root(const acn::detail::RootEntry& root, std::size_t j, std::size_t n) {
+    INFO("n = " << n << ", j = " << j);
+    Mpfr angle, c, s;
+    // Multiples of pi/4 are exact (0, +-1) or the rounded sqrt2/2; MPFR's
+    // cos(pi/2) is not exactly 0, so their values are set here.
+    const bool libm = (4 * j) % n != 0;
+    if (libm) {
+        mpfr_const_pi(angle.get(), MPFR_RNDN);
+        mpfr_mul_ui(angle.get(), angle.get(), static_cast<unsigned long>(j), MPFR_RNDN);
+        mpfr_div_ui(angle.get(), angle.get(), static_cast<unsigned long>(n), MPFR_RNDN);
+        mpfr_sin_cos(s.get(), c.get(), angle.get(), MPFR_RNDN);
+    } else {
+        Mpfr half_sqrt2;
+        mpfr_sqrt_ui(half_sqrt2.get(), 2, MPFR_RNDN);
+        mpfr_div_2ui(half_sqrt2.get(), half_sqrt2.get(), 1, MPFR_RNDN);
+        switch (4 * j / n) {  // the angle is (4j/n) * pi/4 < pi
+        case 0:
+            mpfr_set_ui(c.get(), 1, MPFR_RNDN);
+            mpfr_set_ui(s.get(), 0, MPFR_RNDN);
+            break;
+        case 1:
+            mpfr_set(c.get(), half_sqrt2.get(), MPFR_RNDN);
+            mpfr_set(s.get(), half_sqrt2.get(), MPFR_RNDN);
+            break;
+        case 2:
+            mpfr_set_ui(c.get(), 0, MPFR_RNDN);
+            mpfr_set_ui(s.get(), 1, MPFR_RNDN);
+            break;
+        default:
+            mpfr_neg(c.get(), half_sqrt2.get(), MPFR_RNDN);
+            mpfr_set(s.get(), half_sqrt2.get(), MPFR_RNDN);
+            break;
+        }
+    }
+    check_root_component(root.cos, c.get(), libm);
+    check_root_component(root.sin, s.get(), libm);
+}
+
+}  // namespace
+
+// Review of #7: the soundness margins of the roots (kRootUlpMargin and the
+// pi/4 widening) are redundant with the widening of every sum and product
+// in to_interval, so the value-level tests above pass without them. Every
+// table entry up to n = 2^12, and roots of larger tabled and computed
+// precisions, against MPFR.
+TEST_CASE("every root encloses cos and sin of pi*j/n with the documented margin", "[interval][mpfr]") {
+    for (std::size_t n = 1; n <= (std::size_t{1} << 12); n *= 2) {
+        const acn::detail::RootEntry* table = acn::detail::root_table(n);
+        for (std::size_t j = 0; j < n; ++j)
+            check_root(table[j], j, n);
+    }
+    std::mt19937_64 rng(77);
+    for (const std::size_t n : {std::size_t{1} << 16, std::size_t{1} << 17, std::size_t{1} << 30}) {
+        for (int t = 0; t < 2000; ++t) {
+            const std::size_t j = static_cast<std::size_t>(rng() % n);
+            check_root(acn::detail::computed_root(j, n), j, n);
+        }
+        for (const std::size_t j : {std::size_t{1}, n / 4 - 1, n / 4, n / 4 + 1, n / 2 - 1, n / 2, n - 1})
+            check_root(acn::detail::computed_root(j, n), j, n);
+    }
+}
 
 TEST_CASE("to_interval encloses the MPFR value of random Acn<N, CheckedI64>", "[interval][mpfr]") {
     fuzz_checked<1>(100);

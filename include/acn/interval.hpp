@@ -41,6 +41,7 @@
 #include <cstddef>
 #include <limits>
 #include <numbers>
+#include <span>
 
 #include "acn/approx.hpp"
 #include "acn/types.hpp"
@@ -137,27 +138,26 @@ inline Interval<double> times_pow2(const Interval<double>& x, int e) {
 
 /// Sound complex-interval evaluation of any Acn\<N,Int\>/AcnDyn\<Int\>:
 /// the exact value is always contained in the returned bounds.
-// Sound complex-interval evaluation of any AcnT exposing coeffs() (a span
-// of Int with is_zero()/to_double()) and scale_exp(). Works identically
-// for Acn<N,Int> and AcnDyn<Int>. value = 2^shift * sum_j (c_j * 2^-shift)
-// * omega^j / sqrt2^k, the scale applied last (see approx.hpp).
+// Sound complex-interval evaluation of any AcnT exposing coeffs() and
+// scale_exp(). Works identically for Acn<N,Int> and AcnDyn<Int>. value =
+// 2^shift * sum_j (c_j * 2^-shift) * omega^j / sqrt2^k, the scale applied
+// last; the coefficients go through detail::coefficient_shift and
+// scaled_to_double, which use a WideIntBackend's bit_length() and
+// to_double_2exp() (see approx.hpp).
 template <class AcnT>
 ComplexInterval to_interval(const AcnT& value) {
-    auto c = value.coeffs();
-    const std::size_t n = c.size();
-    const detail::RootEntry* roots = detail::root_table(n);
+    using Int = typename AcnT::int_type;
+    const std::span<const Int> c = value.coeffs();
     const long long shift = detail::coefficient_shift(c);
 
     Interval<double> re_sum = Interval<double>::exact(0.0);
     Interval<double> im_sum = Interval<double>::exact(0.0);
 
-    for (std::size_t j = 0; j < n; ++j) {
-        if (c[j].is_zero())
-            continue;
-        Interval<double> coeff = Interval<double>::rounded(detail::scaled_to_double(c[j], shift));
-        re_sum = re_sum + coeff * Interval<double>(roots[j].cos.lo, roots[j].cos.hi);
-        im_sum = im_sum + coeff * Interval<double>(roots[j].sin.lo, roots[j].sin.hi);
-    }
+    detail::for_each_term(c, [&](const Int& coeff_value, const detail::RootEntry& root) {
+        const Interval<double> coeff = Interval<double>::rounded(detail::scaled_to_double(coeff_value, shift));
+        re_sum = re_sum + coeff * Interval<double>(root.cos.lo, root.cos.hi);
+        im_sum = im_sum + coeff * Interval<double>(root.sin.lo, root.sin.hi);
+    });
 
     const detail::ScaleFactor scale = detail::scale_factor(shift, value.scale_exp());
     if (scale.odd) {

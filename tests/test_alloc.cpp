@@ -2,10 +2,16 @@
 // executable: the replacement operator new and delete below apply to the
 // whole program.
 
+#include <array>
+#include <cmath>
+#include <complex>
 #include <cstddef>
 #include <cstdlib>
 #include <new>
+#include <numbers>
 #include <optional>
+#include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch.hpp>
@@ -19,8 +25,13 @@ namespace {
 // well, so tests arm it only around the operation under test.
 long fail_countdown = -1;
 std::size_t allocation_count = 0;
+// When nonzero, every allocation of more than this many bytes throws
+// std::bad_alloc.
+std::size_t fail_above = 0;
 
 void* counted_allocate(std::size_t size) {
+    if (fail_above != 0 && size > fail_above)
+        throw std::bad_alloc();
     if (fail_countdown == 0) {
         fail_countdown = -1;
         throw std::bad_alloc();
@@ -226,4 +237,109 @@ TEST_CASE("Acn<N, CheckedI64> arithmetic allocates nothing", "[static][alloc]") 
     REQUIRE_FALSE(predicates);
     REQUIRE_FALSE(acc.is_zero());
     REQUIRE_FALSE(narrowed.has_value());
+}
+
+// Review of #7: the root table of a precision is kept for the lifetime of
+// the process, 48 bytes per root, so one to_complex() at n = 2^24 kept
+// 768 MiB allocated. Above detail::kMaxRootTable the roots of the nonzero
+// coefficients are computed instead, and nothing is allocated.
+TEST_CASE("to_complex and to_interval cache no roots above kMaxRootTable", "[dynamic][alloc][interval]") {
+    static_assert(acn::detail::kMaxRootTable < (u32{1} << 18));
+    for (const u32 n : {u32{1} << 18, u32{1} << 20}) {
+        INFO(n);
+        volatile i64 opaque = 3;
+        std::vector<i64> c(n);
+        c[0] = opaque;
+        c[n / 4] = -1;           // omega^(n/4) = e^(i*pi/4)
+        c[n / 2 + 1] = opaque;   // a root computed from the first octant
+        const Dyn x = Dyn::from_ints(n, c, 2);
+        const std::size_t before = allocation_count;
+        const std::complex<double> z = x.to_complex();
+        const acn::ComplexInterval iv = acn::to_interval(x);
+        REQUIRE(allocation_count == before);
+        REQUIRE(iv.contains(z));
+        // pi*(n/2 + 1)/n = pi/2 + pi/n.
+        const double angle = std::numbers::pi / n;
+        const std::complex<double> expected =
+            (3.0 - std::complex<double>(std::numbers::sqrt2 / 2, std::numbers::sqrt2 / 2) +
+             3.0 * std::complex<double>(-std::sin(angle), std::cos(angle))) / 2.0;
+        REQUIRE(std::abs(z - expected) < 1e-15);
+    }
+}
+
+// Review of #19 (CodeRabbit on PR #56): from_ints and from_coeffs
+// allocated the n coefficients before they checked that there are n, so a
+// mismatch at a large n raised std::bad_alloc if that allocation failed,
+// instead of std::invalid_argument.
+TEST_CASE("AcnDyn from_ints and from_coeffs check the coefficient count before allocating", "[dynamic][alloc]") {
+    const std::array<i64, 1> one_int{1};
+    const std::array<acn::CheckedI64, 1> one_coeff{acn::CheckedI64(1)};
+    const std::vector<i64> ints_1024(1024, 1);
+    enum Outcome { kNothing, kInvalidArgument, kBadAlloc };
+    // What make() raises while every allocation above 1 KiB fails. n = 1024
+    // coefficients take 8 KiB.
+    auto outcome = [](auto make) {
+        Outcome result = kNothing;
+        fail_above = 1024;
+        try {
+            (void)make();
+        } catch (const std::invalid_argument&) {
+            result = kInvalidArgument;
+        } catch (const std::bad_alloc&) {
+            result = kBadAlloc;
+        }
+        fail_above = 0;
+        return result;
+    };
+    REQUIRE(outcome([&] { return Dyn::from_ints(1024, one_int, 0); }) == kInvalidArgument);
+    REQUIRE(outcome([&] { return Dyn::from_coeffs(1024, one_coeff, 0); }) == kInvalidArgument);
+    REQUIRE(outcome([&] { return Dyn::from_ints(1024, ints_1024, 0); }) == kBadAlloc);  // the count matches
+    REQUIRE(outcome([&] { return Dyn::from_ints(3, one_int, 0); }) == kInvalidArgument);
+}
+
+// Review of #30 (CodeRabbit on PR #56): an operation that resizes d
+// allocated d's new storage, wrote the result into it, and only then
+// borrowed canonicalize's scratch buffer. On a thread that had not used
+// that buffer at this size yet the borrow allocates, and if that failed,
+// d was left resized and holding the result before canonicalization.
+// (The test above warms the buffer through sample(), so it did not see
+// this.) canonicalize uses no scratch any more, and AcnDyn passes none.
+TEST_CASE("AcnDyn operations that resize their destination stay strong on a thread with cold scratch",
+          "[dynamic][alloc]") {
+    // On a fresh thread, so that every scratch buffer is empty: op(d)
+    // with its first, second, ... allocation failing, as in
+    // require_strong_guarantee. Returns the number of failures that
+    // changed d, or -1 if op allocated nothing. The assertions are made on
+    // this thread, as Catch2's are not thread-safe.
+    auto changes = [](auto op) {
+        int changed = -1;
+        std::thread([&] {
+            for (int k = 0;; ++k) {
+                Dyn d = Dyn::zero(4);
+                bool threw = false;
+                fail_countdown = k;
+                try {
+                    op(d);
+                } catch (const std::bad_alloc&) {
+                    threw = true;
+                }
+                fail_countdown = -1;
+                if (!threw) {
+                    if (k == 0)
+                        changed = -1;
+                    return;
+                }
+                if (changed < 0)
+                    changed = 0;
+                if (d.precision() != 4 || !d.is_zero() || d.scale_exp() != 0)
+                    ++changed;
+            }
+        }).join();
+        return changed;
+    };
+    // one(16) is built without canonicalizing, so it borrows no scratch.
+    REQUIRE(changes([](Dyn& d) { mul_into(d, Dyn::one(16), Dyn::one(16)); }) == 0);
+    REQUIRE(changes([](Dyn& d) { add_into(d, Dyn::one(16), Dyn::one(16)); }) == 0);
+    REQUIRE(changes([](Dyn& d) { sub_into(d, Dyn::one(16), Dyn::imag(16)); }) == 0);
+    REQUIRE(changes([](Dyn& d) { fma_into(d, Dyn::one(16), Dyn::imag(16)); }) == 0);
 }

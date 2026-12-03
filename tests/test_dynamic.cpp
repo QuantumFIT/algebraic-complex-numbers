@@ -761,7 +761,6 @@ TEST_CASE("AcnDyn scratch buffers reach a stable capacity (amortized zero alloca
     // size, then record capacities.
     auto acc = run_workload(5);
 
-    std::size_t cap_canon = scratch_capacity<CheckedI64, ScratchTag::Canonicalize>();
     std::size_t cap_ca = scratch_capacity<CheckedI64, ScratchTag::AlignCa>();
     std::size_t cap_cb = scratch_capacity<CheckedI64, ScratchTag::AlignCb>();
     std::size_t cap_rot = scratch_capacity<CheckedI64, ScratchTag::Sqrt2Rotated>();
@@ -770,7 +769,6 @@ TEST_CASE("AcnDyn scratch buffers reach a stable capacity (amortized zero alloca
     std::size_t cap_fa = scratch_capacity<CheckedI64, ScratchTag::FmaAccumulator>();
     std::size_t cap_n2 = scratch_capacity<CheckedI64, ScratchTag::Norm2>();
 
-    REQUIRE(cap_canon >= 2 * n);
     REQUIRE(cap_ca >= n);
     REQUIRE(cap_cb >= n);
     REQUIRE(cap_rot >= n);
@@ -785,7 +783,6 @@ TEST_CASE("AcnDyn scratch buffers reach a stable capacity (amortized zero alloca
     (void)run_workload(500);
     (void)acc;
 
-    REQUIRE(scratch_capacity<CheckedI64, ScratchTag::Canonicalize>() == cap_canon);
     REQUIRE(scratch_capacity<CheckedI64, ScratchTag::AlignCa>() == cap_ca);
     REQUIRE(scratch_capacity<CheckedI64, ScratchTag::AlignCb>() == cap_cb);
     REQUIRE(scratch_capacity<CheckedI64, ScratchTag::Sqrt2Rotated>() == cap_rot);
