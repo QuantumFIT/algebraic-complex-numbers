@@ -2,7 +2,7 @@
 # Run: doxygen Doxyfile   (output in docs/api/, gitignored)
 
 PROJECT_NAME           = "acn"
-PROJECT_BRIEF          = "Exact arithmetic in Z[sqrt2][i]/sqrt2^k for quantum circuit verification"
+PROJECT_BRIEF          = "Exact arithmetic in Z[omega][1/sqrt2], omega = e^(i*pi/N), for quantum circuit verification"
 OUTPUT_DIRECTORY       = docs/api
 
 INPUT                  = include/acn docs/DESIGN.md

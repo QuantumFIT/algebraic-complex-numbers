@@ -6,8 +6,7 @@
 // std::vector<Int> on every call for canonicalize's 2n scratch, the
 // scale-aligned copies in align_and_combine, and fma_into's product/
 // accumulator copies -- exactly the per-term allocation cost DESIGN.md
-// §5.4/§8 says the _into forms exist to avoid (flagged in PROGRESS.md
-// across several sessions).
+// §5.4/§8 says the _into forms exist to avoid.
 //
 // This is a lighter-weight stand-in for PLAN.md's full per-NumberContext
 // ScratchBuffer: a plain thread_local growable buffer per named role
@@ -15,8 +14,8 @@
 // NumberContext. It gets the actual performance property PLAN.md is after
 // (no repeated heap allocation once a thread's largest-seen n has been
 // reached for a role) without threading a context through every
-// operation. See PROGRESS.md for the fuller PLAN.md-vs-this-session
-// comparison.
+// operation. A buffer never shrinks: it keeps the largest size a thread
+// asked for (BigInt limbs included) until the thread exits.
 //
 // A distinct Tag is required per role that can be *concurrently* live
 // within one call (e.g. align_and_combine needs its `ca` and `cb` copies

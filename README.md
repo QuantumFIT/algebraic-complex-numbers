@@ -9,8 +9,8 @@ packages, and model checkers — anywhere floating point's rounding error and
 lack of canonical form (`1/sqrt(2)*sqrt(2) != 1`) are disqualifying.
 
 See [`docs/DESIGN.md`](docs/DESIGN.md) for the full design rationale and
-[`docs/PLAN.md`](docs/PLAN.md) / [`PROGRESS.md`](PROGRESS.md) for
-implementation status and history.
+[`docs/PLAN.md`](docs/PLAN.md) for the implementation plan it was built
+from.
 
 ## What it provides
 
@@ -36,10 +36,12 @@ Two implementations share one concept (`AlgebraicComplex`):
 - `AcnDyn<Int>` — runtime precision, for when `N` is only known after
   parsing the input circuit or must vary across subproblems.
 
-`Int` is itself a choice: `Checked<i64>` / `CheckedI64` (default, overflow
-is a checked, reported condition rather than silent UB), `Checked<i128>` /
-`CheckedI128` (the same with 128-bit words), or `BigInt` (a GMP `mpz_t`
-wrapper, opt-in via `ACN_WITH_GMP`).
+`Int` is itself a choice: `Checked<i64>` / `CheckedI64` (the default for
+`Acn`, `AcnDyn` and `NumberContext`; overflow is a checked, reported
+condition rather than silent UB), `Checked<i128>` / `CheckedI128` (the same
+with 128-bit words, also in strict ISO C++20), or `BigInt` (a GMP `mpz_t`
+wrapper, opt-in via `ACN_WITH_GMP`). Any type that models the `IntBackend`
+concept in `acn/concepts.hpp` works.
 
 On top of the number type: `Matrix<T>` (dense, `fma_into`-based products,
 Kronecker product, qubit permutation), `include/acn/gates.hpp` (H, X, Y, Z,
@@ -101,6 +103,52 @@ target_link_libraries(your_target PRIVATE acn::acn)
 If acn was configured with `ACN_WITH_GMP` (the default) when it was
 installed, `find_package(acn)` also finds GMP.
 
+## Semantics worth knowing
+
+**Errors.** Three kinds, kept apart (details in
+[`docs/DESIGN.md`](docs/DESIGN.md) §3.5):
+
+- A `Checked` result that does not fit the machine word sets the overflow
+  flag (see the example below); nothing throws.
+- A precondition or representability violation throws, in every build:
+  `std::invalid_argument` for a bad argument (an `AcnDyn` precision that is
+  not a power of two in `[1, 2^30]`, `AcnDyn::sqrt2(n)` for `n < 4`, a
+  non-unit passed to `divide_by_unit`, a bad qubit permutation, ...),
+  `std::domain_error` for an `Acn<N>` sum that `N < 4` cannot represent
+  (such as `1 + 1/sqrt(2)` at `N = 2`), `std::overflow_error` when the
+  scale exponent `k` leaves `acn::ScaleExp`, and `std::length_error` for a
+  `Matrix` shape too large for `size_t`. Built without exceptions, the
+  library prints the message and calls `std::abort()` instead.
+- Internal invariants are `ACN_ASSERT`s, checked iff `ACN_DEBUG` is set
+  (by default when `NDEBUG` is not; `-DACN_DEBUG=1` keeps them in an
+  optimized build).
+
+**`AcnDyn` precisions.** An operation on values of different precisions
+widens the lower one: the result has the larger precision (for `fma_into`,
+the accumulator's counts too). A sum at a precision below 4 that needs
+`sqrt(2)` is computed at precision 4. `==`, `<=>` and `hash_value` compare
+and hash *values*, across precisions, so `x == x.widen(16)` and both hash
+alike. `zero()` and `one()` default to precision 1, which acts as the
+identity at every precision. A moved-from `AcnDyn` is `zero()`.
+
+**Decoders.** `parse`, `deserialize` and their `_dyn` forms
+(`acn/format.hpp`) accept untrusted input and never throw on it: malformed
+input (including a `k` outside `ScaleExp`, an invalid `AcnDyn` precision,
+trailing bytes or text, a `+` sign) is `std::nullopt`. A well-formed
+coefficient that `CheckedI64` cannot hold is `std::nullopt` *and* sets the
+overflow flag, so you can retry with `BigInt`. The text form of `k` does
+not depend on the stream's locale.
+
+**Qubit order.** `gates.hpp`, `Matrix::kron` and
+`Matrix::apply_qubit_permutation` number qubits most-significant-bit
+first: qubit 0 is the most significant bit of a basis-state index.
+`apply_qubit_permutation(perm)` turns `A_0 ⊗ ... ⊗ A_{q-1}` into
+`A_perm[0] ⊗ ... ⊗ A_perm[q-1]`.
+
+**Approximations.** `to_complex()` is a heuristic; `to_interval()` returns
+a sound enclosure (`ComplexInterval`), and `!to_interval(x).may_be_zero()`
+proves `x != 0`.
+
 ## Building the tests / benchmarks
 
 ```sh
@@ -113,9 +161,9 @@ Useful CMake options (pass as `-D<OPTION>=<ON|OFF>`):
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `ACN_WITH_GMP` | `ON` | Build the `BigInt` backend against GMP; gates `test_bigint`, `test_overflow`, and the `BigInt`-based reference oracle/benchmarks. |
+| `ACN_WITH_GMP` | `ON` | Build the `BigInt` backend against GMP; gates `test_bigint`, `test_overflow`, `test_boundary`, and the `BigInt`-based reference oracle/benchmarks. |
 | `ACN_BUILD_TESTS` | `ON` as the top-level project, else `OFF` | Build the Catch2 test suite (`tests/`). |
-| `ACN_BUILD_BENCH` | `OFF` | Build the benchmark programs (`bench/`). |
+| `ACN_BUILD_BENCH` | `OFF` | Build the benchmark programs (`bench/`), at the build type's optimization level. With the tests on, `ctest` also runs `bench_arith --smoke`. |
 | `ACN_STATS` | `OFF` | Enable instrumentation counters (canonicalize calls/iterations, overflow/promotion counts, ...); see `include/acn/stats.hpp`. Zero-cost when off. Program-wide (see below). |
 | `ACN_SCALE_EXP_64` | `OFF` | Make the scale exponent `k` (`acn::ScaleExp`) 64-bit instead of 32-bit. Program-wide (see below). |
 | `ACN_WERROR` | `OFF` | Compile the tests with `-Werror` (CI turns it on). |
@@ -242,6 +290,44 @@ int main() {
 }
 ```
 
+### Overflow: retrying with `BigInt`
+
+`CheckedI64` arithmetic never wraps silently: an operation whose exact
+result does not fit 64 bits sets a sticky, thread-local flag
+(`CheckedI64::overflow_seen()`), and every value computed from then on is
+meaningless. Poll the flag at a checkpoint; if it is set, run the
+computation again from its *inputs* with `BigInt` coefficients.
+`acn::promote` (in `acn/convert.hpp`) converts a `CheckedI64` value to
+`BigInt`, but only a value computed while the flag was clear: promoting a
+result computed after an overflow gives a wrong `BigInt` value.
+
+```cpp
+#include "acn/acn.hpp"  // with ACN_WITH_GMP
+
+using A = acn::Acn<4, acn::CheckedI64>;
+using B = acn::Acn<4, acn::BigInt>;
+
+template <class T>
+T power_of_two_power(T x, int squarings) {
+    for (int i = 0; i < squarings; ++i)
+        x = x * x;
+    return x;
+}
+
+B exact_power(const A& input, int squarings) {
+    acn::CheckedI64::clear_overflow();
+    A fast = power_of_two_power(input, squarings);
+    if (!acn::CheckedI64::overflow_seen())
+        return acn::promote<4>(fast);                            // exact
+    acn::CheckedI64::clear_overflow();
+    return power_of_two_power(acn::promote<4>(input), squarings);  // retry from the input
+}
+```
+
+The flag is per thread and per word type (`CheckedI64` and `CheckedI128`
+have separate flags), so a parallel driver polls it in every worker.
+`acn::try_narrow` converts back from `BigInt` when the coefficients fit.
+
 More worked examples — `H^{(x)q}` state preparation, a hand-derived 2-qubit
 QFT circuit, `CNOT == (I⊗H) CZ (I⊗H)`, echelon-basis rank tracking — live in
 `tests/test_circuits.cpp`, `tests/test_echelon.cpp`, and `tests/test_gates.cpp`.
@@ -249,20 +335,19 @@ QFT circuit, `CNOT == (I⊗H) CZ (I⊗H)`, echelon-basis rank tracking — live 
 ## Project layout
 
 ```
-include/acn/     Public headers (header-only library)
-src/              (reserved; currently empty — no legacy prototype in this repo)
+include/acn/      Public headers (header-only library)
+cmake/            FindGMP.cmake and the package config template
 tests/            Catch2 test suite, plus tests/reference/ (independent symbolic oracle)
 bench/            Benchmark programs (bench_arith, bench_hash, bench_matmul, bench_circuit)
 docs/DESIGN.md    Design document (math model, canonical form, performance rationale)
 docs/PLAN.md      Implementation plan / phases
-PROGRESS.md       Session-by-session progress log
 ```
 
 ## Status
 
-Under active development; see `PROGRESS.md` for what is implemented,
-verified, and still outstanding. There is no stability guarantee on the
-API yet.
+Under active development; there is no stability guarantee on the API yet
+(the CMake package is version 0.1). Known limitations are listed in
+[`docs/DESIGN.md`](docs/DESIGN.md) §12.
 
 ## License
 

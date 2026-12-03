@@ -61,9 +61,10 @@ TEST_CASE("canonicalize_calls counts every canonicalizing operation", "[stats]")
 
 TEST_CASE("mul_by_sqrt2_calls and canonicalize_iterations increment on an odd-k rescale", "[stats]") {
     counters().reset();
-    // sqrt2() itself needs one odd-reduction step to canonicalize (0,1,0,-1)
-    // down to (1,0,0,0),k=-1, so it alone exercises the odd-step path.
-    auto s = Acn4::sqrt2();
+    // Canonicalizing omega - omega^3 = sqrt(2) down to (1,0,0,0), k=-1 needs
+    // one odd-reduction step (sqrt2() itself is constexpr and writes that
+    // form directly).
+    auto s = Acn4::from_ints({0, 1, 0, -1}, 0);
     REQUIRE(s.scale_exp() == -1);
     REQUIRE(counters().mul_by_sqrt2_calls >= 1);
     REQUIRE(counters().canonicalize_iterations >= 1);

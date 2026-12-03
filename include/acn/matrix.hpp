@@ -9,9 +9,9 @@
 //
 // operator* accumulates each output cell with repeated fma_into calls (one
 // canonicalize per term), not the single-canonicalize-per-cell
-// "fma_defer + one flush" PLAN.md §4.1/§9.1 describes -- that API doesn't
-// exist yet (see PROGRESS.md). Documented here as the concrete performance
-// gap versus the design; correctness is unaffected.
+// "fma_defer + one flush" PLAN.md §4.1/§9.1 describes -- that API is not
+// implemented. Documented here as the concrete performance gap versus the
+// design; correctness is unaffected.
 
 #include <cstddef>
 #include <limits>

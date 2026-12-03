@@ -2,9 +2,11 @@
 
 // PLAN.md §7.2: sound (non-heuristic) bounds on the value to_complex()
 // only approximates. This is what a verifier's zero-pruning is allowed to
-// trust: the exact value always lies inside the returned interval, and
-// to_interval(x).contains(0) is false whenever x.is_zero() is false and the
-// interval is tight enough.
+// trust: the exact value always lies inside the returned interval, so
+// to_interval(x).may_be_zero() (equivalently contains(0)) is true whenever
+// x.is_zero() is. The converse is the useful direction for pruning: if it
+// is false, x is certainly nonzero; if it is true, x may still be nonzero
+// (the interval was not tight enough), and the caller decides exactly.
 //
 // Rounding strategy: PLAN.md prefers explicit nextafter widening over
 // std::fesetround ("it does not fight the optimizer"). Every primitive
@@ -35,6 +37,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstddef>
 #include <limits>
 #include <numbers>
@@ -107,6 +110,11 @@ private:
 struct ComplexInterval {
     Interval<double> re;
     Interval<double> im;
+
+    /// True iff z lies in the enclosure (both components).
+    bool contains(std::complex<double> z) const { return re.contains(z.real()) && im.contains(z.imag()); }
+    /// contains(0): false proves the enclosed value nonzero.
+    bool may_be_zero() const { return re.contains_zero() && im.contains_zero(); }
 };
 
 namespace interval_detail {

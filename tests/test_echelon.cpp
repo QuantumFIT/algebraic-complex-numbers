@@ -288,3 +288,17 @@ TEST_CASE("coefficient growth after many insertions stays within a recorded boun
 }
 
 #endif
+
+// D1 (#42): echelon.hpp said the rows were "sorted by pivot_col,
+// ascending"; they are in insertion order, with distinct pivot columns.
+TEST_CASE("basis rows stay in insertion order with distinct pivot columns", "[echelon]") {
+    using A = acn::Acn<4, acn::CheckedI64>;
+    acn::EchelonBasis<A> basis(3);
+    REQUIRE(basis.insert({A::zero(), A::one(), A::imag()}) == std::optional<std::size_t>(0));  // pivot 1
+    REQUIRE(basis.insert({A::one(), A::one(), A::zero()}) == std::optional<std::size_t>(1));   // pivot 0
+    REQUIRE(basis.basis_row(0)[0].is_zero());
+    REQUIRE_FALSE(basis.basis_row(0)[1].is_zero());
+    REQUIRE_FALSE(basis.basis_row(1)[0].is_zero());
+    REQUIRE(basis.basis_row(1)[1].is_zero());  // eliminated in row 0's pivot column
+    REQUIRE_FALSE(basis.insert({A::one(), A::zero(), -A::imag()}).has_value());  // row 1 - row 0
+}
