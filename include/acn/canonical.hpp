@@ -74,17 +74,27 @@ void divide_by_sqrt2(std::span<Int> c) {
     }
 }
 
+namespace detail {
+
+// True iff a numerator c that is not all zero is canonical, at any k:
+// sqrt(2) (for c.size() < 4: 2) does not divide it. A parity scan.
+template <class Int>
+bool is_canonical_nonzero(std::span<const Int> c) {
+    if (c.size() < 4)
+        return !all_even<Int>(c);
+    return !sqrt2_divides<Int>(c);
+}
+
+}  // namespace detail
+
 /// True iff (c, k) is already in canonical form.
 // scratch is unused, as in canonicalize.
 template <class Int>
 bool is_canonical(std::span<const Int> c, ScaleExp k, std::span<Int> scratch) {
     (void)scratch;
-    const std::size_t n = c.size();
     if (all_zero<Int>(c))
         return k == 0;
-    if (n < 4)
-        return !all_even<Int>(c);
-    return !sqrt2_divides<Int>(c);
+    return detail::is_canonical_nonzero<Int>(c);
 }
 
 namespace detail {
