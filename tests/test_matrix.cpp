@@ -4,6 +4,7 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -344,6 +345,72 @@ TEST_CASE("apply_qubit_permutation on random permutations of 6 qubits", "[matrix
         const Mat u = random_matrix(rng, std::size_t{1} << q, std::size_t{1} << q);
         REQUIRE(u.apply_qubit_permutation(perm).apply_qubit_permutation(inverse) == u);
     }
+}
+
+namespace {
+
+// apply_qubit_permutation by its definition, cell by cell: bit q-1-i of a
+// permuted index is bit q-1-perm[i] of the original one (qubit 0 is the
+// most significant bit), built one bit at a time with no shared index map.
+template <class T>
+Matrix<T> reference_permutation(const Matrix<T>& m, const std::vector<std::size_t>& perm) {
+    const std::size_t q = perm.size();
+    auto permuted = [&](std::size_t x) {
+        std::size_t result = 0;
+        for (std::size_t i = 0; i < q; ++i)
+            if ((x >> (q - 1 - perm[i])) & 1)
+                result |= std::size_t{1} << (q - 1 - i);
+        return result;
+    };
+    Matrix<T> result(m.rows(), m.cols());
+    for (std::size_t r = 0; r < m.rows(); ++r)
+        for (std::size_t c = 0; c < m.cols(); ++c)
+            result.at(permuted(r), m.cols() == 1 ? 0 : permuted(c)) = m.at(r, c);
+    return result;
+}
+
+// A matrix whose cells all differ, so a cell written to the wrong place shows.
+template <class T>
+Matrix<T> distinct_cells(std::size_t rows, std::size_t cols, acn::u32 n) {
+    Matrix<T> m(rows, cols);
+    for (std::size_t r = 0; r < rows; ++r)
+        for (std::size_t c = 0; c < cols; ++c) {
+            std::vector<i64> coeffs(n, 0);
+            coeffs[0] = static_cast<i64>(r * cols + c) + 1;
+            coeffs[n - 1] = static_cast<i64>(r) - static_cast<i64>(c);
+            if constexpr (std::is_same_v<T, Acn4>)
+                m.at(r, c) = Acn4::from_ints({coeffs[0], coeffs[1], coeffs[2], coeffs[3]}, 0);
+            else
+                m.at(r, c) = T::from_ints(n, coeffs, 1);
+        }
+    return m;
+}
+
+template <class T>
+void require_permutation_matches_reference(acn::u32 n) {
+    std::mt19937_64 rng(55);
+    for (std::size_t q = 0; q <= 6; ++q) {
+        const std::size_t dim = std::size_t{1} << q;
+        const Matrix<T> state = distinct_cells<T>(dim, 1, n);
+        const Matrix<T> op = distinct_cells<T>(dim, dim, n);
+        std::vector<std::size_t> perm(q);
+        std::iota(perm.begin(), perm.end(), std::size_t{0});
+        for (int trial = 0; trial < (q <= 4 ? 24 : 6); ++trial) {
+            INFO("q = " << q << ", perm = " << ::Catch::Detail::stringify(perm));
+            REQUIRE(state.apply_qubit_permutation(perm) == reference_permutation(state, perm));
+            if (q > 0)
+                REQUIRE(op.apply_qubit_permutation(perm) == reference_permutation(op, perm));
+            std::shuffle(perm.begin(), perm.end(), rng);
+        }
+    }
+}
+
+}  // namespace
+
+// #55: the index map is computed once per call rather than per cell.
+TEST_CASE("apply_qubit_permutation matches a cell-by-cell reference", "[matrix][permutation]") {
+    require_permutation_matches_reference<Acn4>(4);
+    require_permutation_matches_reference<acn::AcnDyn<CheckedI64>>(16);
 }
 
 TEST_CASE("apply_qubit_permutation relabels CNOT, Toffoli and a basis state on 3 qubits",

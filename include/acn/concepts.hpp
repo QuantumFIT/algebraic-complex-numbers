@@ -80,4 +80,19 @@ concept AlgebraicComplex = requires(T a, T b, T& d, long long j, ScaleExp s) {
     { fma_into(d, a, b) };
 };
 
+namespace detail {
+
+// A type whose precision is a runtime value, with widen(m) to a larger one
+// (AcnDyn). Acn<N, Int>'s precision is a compile-time constant instead.
+// Generic code needs the distinction where a zero operand is not neutral
+// for the precision: AcnDyn computes a + b, a * b and d += a*b at the
+// largest operand precision, a zero's included (see Matrix).
+template <class AcnT>
+concept RuntimePrecision = requires(const AcnT& x, u32 n) {
+    { x.precision() } -> std::same_as<u32>;
+    { x.widen(n) } -> std::same_as<AcnT>;
+};
+
+}  // namespace detail
+
 }  // namespace acn

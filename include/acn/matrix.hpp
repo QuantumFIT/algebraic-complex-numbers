@@ -17,10 +17,12 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "acn/concepts.hpp"
 #include "acn/config.hpp"
+#include "acn/types.hpp"
 
 namespace acn::inline ACN_ABI_NAMESPACE {
 
@@ -87,25 +89,37 @@ public:
     }
 
     /// Elementwise scalar multiply.
+    // A zero entry (or scalar) gives a zero cell without a multiplication
+    // (see shared_precision).
     Matrix operator*(const T& scalar) const {
-        Matrix result(rows_, cols_);
-        for (std::size_t i = 0; i < data_.size(); ++i)
-            result.data_[i] = data_[i] * scalar;
+        const u32 n = shared_precision(data_, std::span<const T>(&scalar, 1));
+        Matrix result(rows_, cols_, zero_at(n));
+        for (std::size_t i = 0; i < data_.size(); ++i) {
+            if (data_[i].is_zero() || scalar.is_zero()) {
+                if (n == 0)
+                    set_zero_product(result.data_[i], data_[i], scalar);
+            } else {
+                result.data_[i] = data_[i] * scalar;
+            }
+        }
         return result;
     }
 
     /// Matrix product; std::invalid_argument unless cols() == other.rows().
+    // Clifford+T matrices and states are sparse, so zero terms are skipped
+    // (for AcnDyn only when every entry of both factors has one precision,
+    // see shared_precision). A zero term changes nothing and cannot
+    // throw, so the cells and their remaining terms are computed in the
+    // same order as by the full loop, with the same results, overflow flag
+    // and exceptions.
     Matrix operator*(const Matrix& other) const {
         ACN_REQUIRE(cols_ == other.rows_, std::invalid_argument, "acn: matrix product needs matching inner dimensions");
-        Matrix result(rows_, other.cols_);
-        for (std::size_t r = 0; r < rows_; ++r) {
-            for (std::size_t c = 0; c < other.cols_; ++c) {
-                T acc = T::zero();
-                for (std::size_t k = 0; k < cols_; ++k)
-                    fma_into(acc, at(r, k), other.at(k, c));
-                result.at(r, c) = acc;
-            }
-        }
+        // With no terms (cols_ == 0), both are empty: every cell is zero at
+        // precision 1.
+        const u32 n = shared_precision(data_, other.data_);
+        const T zero = zero_at(n);
+        Matrix result(rows_, other.cols_, zero);
+        product_into(result, other, zero, /*skip_zeros=*/n != 0);
         return result;
     }
 
@@ -128,13 +142,30 @@ public:
     }
 
     /// Kronecker (tensor) product; std::length_error if its shape overflows.
+    // A product with a zero entry is a zero cell without a multiplication,
+    // and a zero entry of this leaves its whole block zero (see
+    // shared_precision).
     Matrix kron(const Matrix& other) const {
-        Matrix result(checked_product(rows_, other.rows_), checked_product(cols_, other.cols_));
+        const u32 n = shared_precision(data_, other.data_);
+        Matrix result(checked_product(rows_, other.rows_), checked_product(cols_, other.cols_), zero_at(n));
         for (std::size_t i = 0; i < rows_; ++i)
-            for (std::size_t j = 0; j < cols_; ++j)
+            for (std::size_t j = 0; j < cols_; ++j) {
+                const T& x = at(i, j);
+                const bool x_zero = x.is_zero();
+                if (x_zero && n != 0)
+                    continue;
                 for (std::size_t k = 0; k < other.rows_; ++k)
-                    for (std::size_t l = 0; l < other.cols_; ++l)
-                        result.at(i * other.rows_ + k, j * other.cols_ + l) = at(i, j) * other.at(k, l);
+                    for (std::size_t l = 0; l < other.cols_; ++l) {
+                        T& cell = result.at(i * other.rows_ + k, j * other.cols_ + l);
+                        const T& y = other.at(k, l);
+                        if (x_zero || y.is_zero()) {
+                            if (n == 0)
+                                set_zero_product(cell, x, y);
+                        } else {
+                            mul_into(cell, x, y);
+                        }
+                    }
+            }
         return result;
     }
 
@@ -162,24 +193,140 @@ public:
     // (state vector, generally non-square as a 2^q x 1 matrix) case,
     // which is exactly where a width/height swap would corrupt the shape
     // rather than just silently transposing a square result.
+    //
+    // A square operator permutes its rows and its columns by the same
+    // index map, computed once (O(rows * q)) rather than once per cell
+    // (O(rows * cols * q)). A state vector needs each index once.
     Matrix apply_qubit_permutation(std::span<const std::size_t> perm) const {
         check_qubit_permutation(perm);
         Matrix result(rows_, cols_);
+        if (cols_ == 1) {
+            for (std::size_t a = 0; a < rows_; ++a)
+                result.at(permute_bits(a, perm), 0) = at(a, 0);
+            return result;
+        }
+        std::vector<std::size_t> index_map(rows_);
+        for (std::size_t a = 0; a < rows_; ++a)
+            index_map[a] = permute_bits(a, perm);
         for (std::size_t a = 0; a < rows_; ++a) {
-            std::size_t pa = permute_bits(a, perm);
-            if (cols_ == 1) {
-                result.at(pa, 0) = at(a, 0);
-            } else {
-                for (std::size_t b = 0; b < cols_; ++b) {
-                    std::size_t pb = permute_bits(b, perm);
-                    result.at(pa, pb) = at(a, b);
-                }
-            }
+            const std::size_t pa = index_map[a];
+            for (std::size_t b = 0; b < cols_; ++b)
+                result.at(pa, index_map[b]) = at(a, b);
         }
         return result;
     }
 
 private:
+    // rows x cols, every cell a copy of fill.
+    Matrix(std::size_t rows, std::size_t cols, const T& fill)
+        : data_(checked_product(rows, cols), fill), rows_(rows), cols_(cols) {}
+
+    // Zero terms. For Acn<N> zero is neutral: x * 0 is the result's zero,
+    // and d += x*0 leaves d. AcnDyn computes x * y and d += x*y at the
+    // largest operand precision, a zero's included, so x * 0 is the zero at
+    // the larger precision, and d += x*0 widens d. That shows in
+    // precision() and the serialized form, and fma_into's later terms are
+    // summed at the higher precision, where (from n = 2 to 4) the
+    // intermediate values, and so the overflow flag, can differ. Nothing
+    // is computed for a zero term, nothing that can overflow or throw (a
+    // zero's k is 0).
+    //
+    // shared_precision(a, b) is 1 for Acn<N>. For AcnDyn it is the
+    // precision n of every entry of a and b, or 0 if they differ or both
+    // are empty. When it is not 0, zero terms are skipped and every zero
+    // cell is zero_at(n), as the full loops give it. When it is 0, the
+    // products compute the zero cells one by one (set_zero_product), and
+    // operator* runs its full loop.
+    static u32 shared_precision(std::span<const T> a, std::span<const T> b) {
+        if constexpr (detail::RuntimePrecision<T>) {
+            if (a.empty() && b.empty())
+                return 0;
+            const u32 n = a.empty() ? b.front().precision() : a.front().precision();
+            for (const T& x : a)
+                if (x.precision() != n)
+                    return 0;
+            for (const T& x : b)
+                if (x.precision() != n)
+                    return 0;
+            return n;
+        } else {
+            return 1;
+        }
+    }
+
+    // The zero at precision n (AcnDyn, n != 0), or T::zero().
+    static T zero_at(u32 n) {
+        if constexpr (detail::RuntimePrecision<T>) {
+            if (n != 0)
+                return T::zero(n);
+        }
+        return T::zero();
+    }
+
+    // cell = x * y for a zero x or y, where cell is a zero of the result.
+    static void set_zero_product(T& cell, const T& x, const T& y) {
+        if constexpr (detail::RuntimePrecision<T>)
+            cell = T::zero(x.precision() > y.precision() ? x.precision() : y.precision());
+    }
+
+    // this * other into result, whose cells are all zero; each cell's sum
+    // starts from zero. Every cell sums the terms k of one list, in order:
+    // all k, or with skip_zeros only the nonzero ones (see
+    // shared_precision). A matrix-vector product lists the vector's nonzero
+    // entries once, for every row. A product with more columns lists each
+    // row's nonzero entries once, and a row of zeros is left out (fma_into
+    // itself returns at once for a zero entry of other). A list of all k
+    // runs as a plain loop, over a pointer into the row and an offset into
+    // the column: indexed by k, GCC 13 and 15 recompute r * cols_ + k and
+    // reload the row's base from the stack for every term, which a sparse
+    // matrix times a dense vector pays once per zero entry (#44). A column
+    // pointer would step past the end of other after the last term. These
+    // two are the only fma_into call sites: with a third, GCC stops
+    // inlining it (dense products 0.8x).
+    // For AcnDyn with every entry at precision n, zero is zero_at(n), where
+    // the full loop's accumulator is after its first term, and a zero term
+    // changes neither its value nor its precision, so the cells and their
+    // remaining terms are computed as by the full loop.
+    void product_into(Matrix& result, const Matrix& other, const T& zero, bool skip_zeros) const {
+        if (other.cols_ == 0)
+            return;
+        std::vector<std::size_t> terms;
+        const bool row_lists = skip_zeros && other.cols_ > 1;
+        if (!row_lists) {
+            for (std::size_t k = 0; k < cols_; ++k)
+                if (!skip_zeros || !other.at(k, 0).is_zero())
+                    terms.push_back(k);
+            if (terms.empty())
+                return;
+        }
+        for (std::size_t r = 0; r < rows_; ++r) {
+            if (row_lists) {
+                terms.clear();
+                for (std::size_t k = 0; k < cols_; ++k)
+                    if (!at(r, k).is_zero())
+                        terms.push_back(k);
+                if (terms.empty())
+                    continue;
+            }
+            const bool all_terms = terms.size() == cols_;
+            for (std::size_t c = 0; c < other.cols_; ++c) {
+                T acc = zero;
+                if (!all_terms) {
+                    for (std::size_t k : terms)
+                        fma_into(acc, at(r, k), other.at(k, c));
+                } else {
+                    const T* x = &at(r, 0);
+                    const T* const end = x + cols_;
+                    const T* const col = &other.at(0, c);
+                    const std::size_t stride = other.cols_;
+                    for (std::size_t offset = 0; x != end; ++x, offset += stride)
+                        fma_into(acc, *x, col[offset]);
+                }
+                result.at(r, c) = std::move(acc);
+            }
+        }
+    }
+
     // a * b for a shape: a product that wrapped would allocate too few
     // elements, which at() then indexes out of bounds.
     static std::size_t checked_product(std::size_t a, std::size_t b) {

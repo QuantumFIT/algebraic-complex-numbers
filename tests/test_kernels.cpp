@@ -11,6 +11,7 @@
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -358,4 +359,238 @@ TEST_CASE("ring::norm2 matches mul(a, conj(a)) in value and overflow flag", "[ke
         REQUIRE(got == norm2_by_mul(a));
     }
 #endif
+}
+
+namespace {
+
+// Matrix product, Kronecker product and scalar multiple before #44: every
+// term, zero or not.
+template <class T>
+acn::Matrix<T> product_all_terms(const acn::Matrix<T>& a, const acn::Matrix<T>& b) {
+    acn::Matrix<T> result(a.rows(), b.cols());
+    for (std::size_t r = 0; r < a.rows(); ++r)
+        for (std::size_t c = 0; c < b.cols(); ++c) {
+            T acc = T::zero();
+            for (std::size_t k = 0; k < a.cols(); ++k)
+                fma_into(acc, a.at(r, k), b.at(k, c));
+            result.at(r, c) = acc;
+        }
+    return result;
+}
+
+template <class T>
+acn::Matrix<T> kron_all_terms(const acn::Matrix<T>& a, const acn::Matrix<T>& b) {
+    acn::Matrix<T> result(a.rows() * b.rows(), a.cols() * b.cols());
+    for (std::size_t i = 0; i < a.rows(); ++i)
+        for (std::size_t j = 0; j < a.cols(); ++j)
+            for (std::size_t k = 0; k < b.rows(); ++k)
+                for (std::size_t l = 0; l < b.cols(); ++l)
+                    result.at(i * b.rows() + k, j * b.cols() + l) = a.at(i, j) * b.at(k, l);
+    return result;
+}
+
+template <class T>
+acn::Matrix<T> scaled_all_terms(const acn::Matrix<T>& a, const T& scalar) {
+    acn::Matrix<T> result(a.rows(), a.cols());
+    for (std::size_t r = 0; r < a.rows(); ++r)
+        for (std::size_t c = 0; c < a.cols(); ++c)
+            result.at(r, c) = a.at(r, c) * scalar;
+    return result;
+}
+
+// A sparse matrix with boundary coefficients; k sometimes at the limits.
+template <std::size_t N>
+acn::Matrix<Acn<N, CheckedI64>> sparse_matrix(std::mt19937_64& rng, std::size_t rows, std::size_t cols) {
+    using A = Acn<N, CheckedI64>;
+    acn::Matrix<A> m(rows, cols);
+    const unsigned density = 1 + static_cast<unsigned>(rng() % 4);  // in quarters
+    const bool extreme_k = rng() % 8 == 0;
+    for (std::size_t r = 0; r < rows; ++r)
+        for (std::size_t c = 0; c < cols; ++c) {
+            if (rng() % 4 >= density)
+                continue;
+            std::array<i64, N> coeffs{};
+            for (auto& value : coeffs)
+                value = rng() % 2 ? boundary_int(rng) : static_cast<i64>(rng() % 7) - 3;
+            ScaleExp k = static_cast<ScaleExp>(static_cast<int>(rng() % 9) - 4);
+            if (extreme_k)
+                k = rng() % 2 ? std::numeric_limits<ScaleExp>::max() - 2 : std::numeric_limits<ScaleExp>::min() + 200;
+            if constexpr (N < 4)
+                k = static_cast<ScaleExp>(k & ~ScaleExp(1)) + static_cast<ScaleExp>(rng() % 8 == 0);
+            m.at(r, c) = A::from_ints(coeffs, k);
+        }
+    CheckedI64::clear_overflow();
+    return m;
+}
+
+// Same result and flag, or the same exception type.
+template <class T, class F, class G>
+void check_same_outcome(F&& got_fn, G&& expected_fn) {
+    auto run = [](auto&& fn) {
+        std::optional<acn::Matrix<T>> value;
+        int thrown = 0;
+        const bool flagged = flags<CheckedI64>([&] {
+            try {
+                value = fn();
+            } catch (const std::overflow_error&) {
+                thrown = 1;
+            } catch (const std::domain_error&) {
+                thrown = 2;
+            }
+        });
+        return std::make_tuple(value, thrown, flagged);
+    };
+    const auto got = run(got_fn);
+    const auto expected = run(expected_fn);
+    REQUIRE(std::get<1>(got) == std::get<1>(expected));
+    REQUIRE(std::get<2>(got) == std::get<2>(expected));
+    REQUIRE(std::get<0>(got) == std::get<0>(expected));
+    // AcnDyn's == compares values across precisions: the cells must also
+    // have the same precision (and so serialize to the same bytes).
+    if constexpr (acn::detail::RuntimePrecision<T>) {
+        if (std::get<0>(got)) {
+            const acn::Matrix<T>& x = *std::get<0>(got);
+            const acn::Matrix<T>& y = *std::get<0>(expected);
+            for (std::size_t r = 0; r < x.rows(); ++r)
+                for (std::size_t c = 0; c < x.cols(); ++c) {
+                    INFO("cell (" << r << ", " << c << ")");
+                    REQUIRE(x.at(r, c).precision() == y.at(r, c).precision());
+                }
+        }
+    }
+}
+
+template <std::size_t N>
+void check_sparse_matrices(std::mt19937_64& rng) {
+    using M = acn::Matrix<Acn<N, CheckedI64>>;
+    const std::size_t rows = 1 + rng() % 5, inner = 1 + rng() % 5, cols = 1 + rng() % 5;
+    const M a = sparse_matrix<N>(rng, rows, inner);
+    const M b = sparse_matrix<N>(rng, inner, cols);
+    check_same_outcome<Acn<N, CheckedI64>>([&] { return a * b; }, [&] { return product_all_terms(a, b); });
+    const M c = sparse_matrix<N>(rng, 1 + rng() % 3, 1 + rng() % 3);
+    check_same_outcome<Acn<N, CheckedI64>>([&] { return a.kron(c); }, [&] { return kron_all_terms(a, c); });
+    const Acn<N, CheckedI64> scalar = sparse_matrix<N>(rng, 1, 1).at(0, 0);
+    check_same_outcome<Acn<N, CheckedI64>>([&] { return a * scalar; }, [&] { return scaled_all_terms(a, scalar); });
+    // A matrix-vector product, with a sparse, dense or zero vector.
+    const M v = sparse_matrix<N>(rng, inner, 1);
+    check_same_outcome<Acn<N, CheckedI64>>([&] { return a * v; }, [&] { return product_all_terms(a, v); });
+}
+
+// An AcnDyn matrix whose entries, zero or not, have precision n, or random
+// precisions 1..8 for n = 0. Nonzero entries have small or boundary coefficients, among them the
+// n = 2 values a + a*i with a odd near 2^31, which widen(4) turns into
+// (a, 0)/sqrt2^(k-1): there the precision a cell's terms are summed at
+// decides whether the overflow flag fires.
+template <class Int>
+acn::Matrix<AcnDyn<Int>> mixed_precision_matrix(std::mt19937_64& rng, std::size_t rows, std::size_t cols, u32 n_all) {
+    using D = AcnDyn<Int>;
+    acn::Matrix<D> m(rows, cols);
+    const unsigned density = 1 + static_cast<unsigned>(rng() % 4);  // in quarters
+    for (std::size_t r = 0; r < rows; ++r)
+        for (std::size_t c = 0; c < cols; ++c) {
+            const u32 n = n_all != 0 ? n_all : u32{1} << (rng() % 4);
+            if (rng() % 4 >= density) {
+                m.at(r, c) = D::zero(n);
+                continue;
+            }
+            std::vector<i64> coeffs(n);
+            ScaleExp k = static_cast<ScaleExp>(static_cast<int>(rng() % 9) - 4);
+            if (n == 2 && rng() % 2 == 0) {
+                const i64 a = ((i64(1) << 31) + static_cast<i64>(rng() % 5) * 2 + 1) * (rng() % 2 ? 1 : -1);
+                coeffs = {a, rng() % 2 ? a : -a};
+            } else {
+                for (auto& value : coeffs)
+                    value = rng() % 4 == 0 ? boundary_int(rng) : static_cast<i64>(rng() % 7) - 3;
+            }
+            if (n < 4)
+                k = static_cast<ScaleExp>(k & ~ScaleExp(1)) + static_cast<ScaleExp>(rng() % 4 == 0);
+            m.at(r, c) = D::from_ints(n, coeffs, k);
+        }
+    CheckedI64::clear_overflow();
+    return m;
+}
+
+template <class Int>
+void check_mixed_precision_matrices(std::mt19937_64& rng) {
+    using D = AcnDyn<Int>;
+    using M = acn::Matrix<D>;
+    // Matrix's products skip zero terms when all entries have one
+    // precision (n_all), and otherwise run the full loop.
+    const u32 n_all = rng() % 2 ? 0 : u32{1} << (rng() % 4);
+    const std::size_t rows = rng() % 5, inner = rng() % 5, cols = rng() % 5;
+    const M a = mixed_precision_matrix<Int>(rng, rows, inner, n_all);
+    const M b = mixed_precision_matrix<Int>(rng, inner, cols, n_all);
+    check_same_outcome<D>([&] { return a * b; }, [&] { return product_all_terms(a, b); });
+    const M v = mixed_precision_matrix<Int>(rng, inner, 1, n_all);
+    check_same_outcome<D>([&] { return a * v; }, [&] { return product_all_terms(a, v); });
+    const M c = mixed_precision_matrix<Int>(rng, 1 + rng() % 3, 1 + rng() % 3, n_all);
+    check_same_outcome<D>([&] { return a.kron(c); }, [&] { return kron_all_terms(a, c); });
+    const D scalar = mixed_precision_matrix<Int>(rng, 1, 1, n_all).at(0, 0);
+    check_same_outcome<D>([&] { return a * scalar; }, [&] { return scaled_all_terms(a, scalar); });
+}
+
+}  // namespace
+
+// #44: Matrix::operator*, kron and the scalar multiple skip zero terms.
+TEST_CASE("sparse Matrix products match the all-terms loops in value, flag and exception", "[kernels][matrix]") {
+    std::mt19937_64 rng(44);
+    for (int round = 0; round < 1500; ++round) {
+        check_sparse_matrices<4>(rng);
+        check_sparse_matrices<2>(rng);
+    }
+}
+
+// AcnDyn sums every term, a zero's included: x * 0 and d += x*0 come out
+// at the larger operand precision, and a cell's later terms are summed at
+// that precision.
+TEST_CASE("AcnDyn Matrix products keep every term's precision", "[kernels][matrix]") {
+    using D = AcnDyn<CheckedI64>;
+    SECTION("a zero(4) term widens the accumulator before an n = 2 sum") {
+        // a^2*i/sqrt2^-2 fits. Summed at n = 2, 2*a^2*i at k = 0 does not;
+        // widened to n = 4 first, the terms are a^2 and the sum fits.
+        const i64 a = (i64(1) << 31) + 1;
+        const std::array<i64, 2> coeffs{a, a};
+        const D x = D::from_ints(2, coeffs, 0);
+        acn::Matrix<D> left(1, 2), right(2, 2);
+        left.at(0, 0) = D::zero(4);
+        left.at(0, 1) = x;
+        right.at(1, 0) = x;
+        right.at(1, 1) = x;
+        acn::Matrix<D> product;
+        REQUIRE_FALSE(flags<CheckedI64>([&] { product = left * right; }));
+        REQUIRE(product.at(0, 0).precision() == 4);
+        REQUIRE(product == product_all_terms(left, right));
+    }
+    SECTION("zero cells take the precision of their zero terms") {
+        acn::Matrix<D> m(2, 2);
+        m.at(0, 0) = D::zero(8);
+        m.at(1, 1) = D::one(1);
+        REQUIRE((m * m).at(0, 0).precision() == 8);
+        REQUIRE((m * m).at(0, 0).narrow(4).has_value());
+        REQUIRE((m * D::one(1)).at(0, 0).precision() == 8);
+        REQUIRE(m.kron(m).at(0, 0).precision() == 8);
+        REQUIRE(m.kron(m).at(3, 3).precision() == 1);
+        acn::Matrix<D> v(2, 1);
+        v.at(1, 0) = D::zero(8);
+        REQUIRE((m * v).at(1, 0).precision() == 8);
+        // All entries at one precision: the zero row and the zero vector
+        // are skipped, and their cells come out at that precision.
+        acn::Matrix<D> u(2, 2), w(2, 1);
+        for (std::size_t r = 0; r < 2; ++r) {
+            u.at(r, 0) = u.at(r, 1) = w.at(r, 0) = D::zero(8);
+        }
+        u.at(1, 1) = D::one(8);
+        REQUIRE((u * u).at(0, 0).precision() == 8);
+        REQUIRE((u * u).at(0, 1).precision() == 8);
+        REQUIRE((u * w).at(1, 0).precision() == 8);
+        REQUIRE((u * u) == u);
+    }
+    std::mt19937_64 rng(4444);
+    for (int round = 0; round < 1500; ++round) {
+        check_mixed_precision_matrices<CheckedI64>(rng);
+#if defined(ACN_WITH_GMP)
+        if (round % 4 == 0)
+            check_mixed_precision_matrices<acn::BigInt>(rng);
+#endif
+    }
 }

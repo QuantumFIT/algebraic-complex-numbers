@@ -134,6 +134,29 @@ TEST_CASE("AcnDyn counts each operand a mixed-precision operation widens", "[sta
     REQUIRE(counters().widen_calls == 0);
 }
 
+// #44: a matrix product visits only the nonzero terms of a sparse vector
+// (the number of fma_into calls), and kron multiplies only nonzero pairs.
+TEST_CASE("Matrix products and kron of Acn<N> skip zero terms", "[stats][matrix]") {
+    using Mat = acn::Matrix<Acn4>;
+    for (std::size_t q : {4u, 6u}) {
+        const std::size_t dim = std::size_t{1} << q;
+        counters().reset();
+        const Mat gate = acn::gates::H<4, CheckedI64>().kron(Mat::identity(dim / 2));  // H on qubit 0
+        REQUIRE(counters().mul_count == 2 * dim);
+        Mat psi(dim, 1);
+        psi.at(0, 0) = Acn4::one();  // |0...0>
+        counters().reset();
+        const Mat out = gate * psi;
+        REQUIRE(counters().fma_count == dim);  // one term per row, not dim
+        REQUIRE(out.at(0, 0) == Acn4::inv_sqrt2());
+        REQUIRE(out.at(dim / 2, 0) == Acn4::inv_sqrt2());
+        counters().reset();
+        const Mat squared = gate * gate;
+        REQUIRE(counters().fma_count == 2 * dim * dim);  // two nonzeros per row
+        REQUIRE(squared == Mat::identity(dim));
+    }
+}
+
 TEST_CASE("overflow_flags_seen increments on Checked<i64> overflow", "[stats]") {
     counters().reset();
     acn::CheckedI64::clear_overflow();
