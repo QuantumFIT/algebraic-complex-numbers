@@ -2,8 +2,10 @@
 #include <array>
 #include <cmath>
 #include <compare>
+#include <limits>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -49,6 +51,7 @@ void run_differential(std::mt19937_64& rng) {
     auto [as, ad] = random_value();
     require_equal(as, ad);
 
+    int compared = 0, restarts = 0;
     for (int step = 0; step < 200; ++step) {
         auto [bs, bd] = random_value();
         require_equal(bs, bd);
@@ -86,17 +89,30 @@ void run_differential(std::mt19937_64& rng) {
             default:
                 break;
         }
+        if (CheckedI64::overflow_seen()) {
+            // Wrapped values are meaningless; Acn<N> and AcnDyn wrapping
+            // alike would prove nothing. Start a new chain instead.
+            CheckedI64::clear_overflow();
+            std::tie(as, ad) = random_value();
+            ++restarts;
+            continue;
+        }
         require_equal(as, ad);
+        ++compared;
     }
+    // Most steps compare values that did not overflow.
+    REQUIRE(compared >= 150);
+    (void)restarts;
 }
 
 }  // namespace
 
 TEST_CASE("AcnDyn is bit-identical to Acn<N> across precisions", "[dynamic][differential]") {
-    // Long chains of multiplication legitimately overflow i64 (values grow
-    // roughly exponentially); this test's contract is that Acn<N> and
-    // AcnDyn overflow identically and stay bit-identical up to that point,
-    // not that they never overflow.
+    // Long chains of multiplication overflow i64 (values grow roughly
+    // exponentially). M12 (#25): the comparison used to go on with wrapped
+    // values after the first overflow, up to 113 of 200 steps; now a chain
+    // that overflows is replaced by a new one, and only values computed
+    // without an overflow are compared.
     CheckedI64::clear_overflow();
     std::mt19937_64 rng(0xD17FEED);
     run_differential<1>(rng);
@@ -356,6 +372,19 @@ TEST_CASE("AcnDyn rejects a precision that is not a power of two in [1, 2^30]", 
     REQUIRE(a.widen(n0 + 16).narrow(n0 + 4) == a);
     REQUIRE(a.narrow(n0 + 4) == a);
     REQUIRE_FALSE(a.narrow(n0 + 2).has_value());
+}
+
+// M12 (#25): see the Acn<N> test in test_static.cpp.
+TEST_CASE("AcnDyn is_real is exact for coefficients at the i64 limits and never flags overflow",
+          "[dynamic][overflow]") {
+    using Dyn = AcnDyn<CheckedI64>;
+    volatile i64 min = std::numeric_limits<i64>::min();
+    const i64 max = std::numeric_limits<i64>::max();
+    CheckedI64::clear_overflow();
+    REQUIRE_FALSE(Dyn::from_ints(4, std::array<i64, 4>{0, min, 0, min}, 0).is_real());
+    REQUIRE_FALSE(Dyn::from_ints(2, std::array<i64, 2>{1, min}, 0).is_real());
+    REQUIRE(Dyn::from_ints(4, std::array<i64, 4>{min, max, 0, -max}, 0).is_real());
+    REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
 
 // M2 (#15): see the Acn<N> test in test_static.cpp.

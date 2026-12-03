@@ -179,10 +179,10 @@ TEST_CASE("Checked<i64>::parse rejects out-of-range numbers and flags them", "[i
         REQUIRE(CheckedI64::overflow_seen());
     }
     CheckedI64::clear_overflow();
-    REQUIRE(CheckedI64::parse("9223372036854775807")->value() == kMax);
-    REQUIRE(CheckedI64::parse("-9223372036854775808")->value() == kMin);
-    REQUIRE(CheckedI64::parse("-0")->value() == 0);
-    REQUIRE(CheckedI64::parse("00000000000000000000000000042")->value() == 42);
+    REQUIRE(CheckedI64::parse("9223372036854775807") == CheckedI64(kMax));
+    REQUIRE(CheckedI64::parse("-9223372036854775808") == CheckedI64(kMin));
+    REQUIRE(CheckedI64::parse("-0") == CheckedI64(0));
+    REQUIRE(CheckedI64::parse("00000000000000000000000000042") == CheckedI64(42));
     REQUIRE_FALSE(CheckedI64::overflow_seen());
 }
 

@@ -1,3 +1,4 @@
+#include <array>
 #include <cstdint>
 #include <iomanip>
 #include <ios>
@@ -132,7 +133,7 @@ TEST_CASE("the decoders reject a k outside ScaleExp and varints beyond 64 bits",
     }
 
     const std::vector<std::uint8_t> one{4, 0, 1, '1', 1, '0', 1, '0', 1, '0'};
-    REQUIRE(*acn::deserialize<4, CheckedI64>(one) == Acn4::one());
+    REQUIRE(acn::deserialize<4, CheckedI64>(one) == Acn4::one());
     // Each varint of `one` written in 10 bytes: fine while the 10th byte is
     // 0 or 1, rejected when it carries bits above 2^64 (0x7e and 0x02 were
     // dropped, leaving n = 4, k = 0 and a first length of 1).
@@ -145,10 +146,10 @@ TEST_CASE("the decoders reject a k outside ScaleExp and varints beyond 64 bits",
         bytes.insert(bytes.end(), one.begin() + static_cast<std::ptrdiff_t>(index) + 1, one.end());
         return bytes;
     };
-    REQUIRE(*acn::deserialize<4, CheckedI64>(spread(0, 0x84, 0x00)) == Acn4::one());
-    REQUIRE(*acn::deserialize_dyn<CheckedI64>(spread(1, 0x80, 0x00)) == AcnDyn<CheckedI64>::one(4));
-    REQUIRE(*acn::deserialize<4, CheckedI64>(spread(2, 0x81, 0x00)) == Acn4::one());
-    for (std::uint8_t last : {0x02, 0x7e, 0x7f, 0x80, 0xff}) {
+    REQUIRE(acn::deserialize<4, CheckedI64>(spread(0, 0x84, 0x00)) == Acn4::one());
+    REQUIRE(acn::deserialize_dyn<CheckedI64>(spread(1, 0x80, 0x00)) == AcnDyn<CheckedI64>::one(4));
+    REQUIRE(acn::deserialize<4, CheckedI64>(spread(2, 0x81, 0x00)) == Acn4::one());
+    for (std::uint8_t last : std::array<std::uint8_t, 5>{0x02, 0x7e, 0x7f, 0x80, 0xff}) {
         INFO("10th byte " << int(last));
         REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(spread(0, 0x84, last)).has_value());  // n
         REQUIRE_FALSE(acn::deserialize_dyn<CheckedI64>(spread(0, 0x84, last)).has_value());
@@ -312,7 +313,7 @@ TEST_CASE("binary deserialize rejects truncated or mismatched-precision input", 
     REQUIRE_FALSE(acn::deserialize<8, CheckedI64>(bytes).has_value());  // precision mismatch
 
     auto truncated = bytes;
-    truncated.resize(truncated.size() - 1);
+    truncated.pop_back();
     REQUIRE_FALSE(acn::deserialize<4, CheckedI64>(truncated).has_value());
 }
 

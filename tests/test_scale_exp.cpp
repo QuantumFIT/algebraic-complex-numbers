@@ -299,10 +299,10 @@ TEST_CASE("to_complex and to_interval saturate at the ends of ScaleExp", "[scale
 // took k below the minimum, e.g. (2, 0, 0, 0)/sqrt2^min. Both are nullopt.
 TEST_CASE("the decoders reject a k outside ScaleExp as given or after canonicalizing", "[scale_exp][format]") {
     const std::array<i64, 4> unit{1, 0, 0, 0};
-    REQUIRE(*acn::parse<4, CheckedI64>(text_form(unit, kMaxK, 0)) == unit_at(kMaxK));
-    REQUIRE(*acn::parse_dyn<CheckedI64>(text_form(unit, kMinK, 0)) == dyn_unit_at(kMinK));
-    REQUIRE(*acn::deserialize<4, CheckedI64>(acn::serialize(unit_at(kMinK))) == unit_at(kMinK));
-    REQUIRE(*acn::deserialize_dyn<CheckedI64>(acn::serialize_dyn(dyn_unit_at(kMaxK))) == dyn_unit_at(kMaxK));
+    REQUIRE(acn::parse<4, CheckedI64>(text_form(unit, kMaxK, 0)) == unit_at(kMaxK));
+    REQUIRE(acn::parse_dyn<CheckedI64>(text_form(unit, kMinK, 0)) == dyn_unit_at(kMinK));
+    REQUIRE(acn::deserialize<4, CheckedI64>(acn::serialize(unit_at(kMinK))) == unit_at(kMinK));
+    REQUIRE(acn::deserialize_dyn<CheckedI64>(acn::serialize_dyn(dyn_unit_at(kMaxK))) == dyn_unit_at(kMaxK));
     for (const auto& [k, delta] : {std::pair{kMaxK, 1}, std::pair{kMinK, -1}, std::pair{kMaxK, 1000}}) {
         INFO("k = " << k_text(k, delta));
         REQUIRE_FALSE(acn::parse<4, CheckedI64>(text_form(unit, k, delta)).has_value());
@@ -358,9 +358,9 @@ TEST_CASE("the decoders reject a k outside ScaleExp as given or after canonicali
     const std::string p100 = acn::BigInt(1).shift_left(100).to_string();
     auto big_text = [&](const std::string& coeffs, int delta) { return "(" + coeffs + ")/sqrt2^" + k_text(kMinK, delta); };
     const Big4 big_unit = Big4::from_ints({1, 0, 0, 0}, opaque(kMinK));
-    REQUIRE(*acn::parse<4, acn::BigInt>(big_text(p100 + ", 0, 0, 0", 200)) == big_unit);
+    REQUIRE(acn::parse<4, acn::BigInt>(big_text(p100 + ", 0, 0, 0", 200)) == big_unit);
     REQUIRE_FALSE(acn::parse<4, acn::BigInt>(big_text(p100 + ", 0, 0, 0", 199)).has_value());
-    REQUIRE(*acn::parse_dyn<acn::BigInt>(big_text("0, " + p100 + ", 0, -" + p100, 201)) ==
+    REQUIRE(acn::parse_dyn<acn::BigInt>(big_text("0, " + p100 + ", 0, -" + p100, 201)) ==
             AcnDyn<acn::BigInt>::from_ints(4, std::array<i64, 4>{1, 0, 0, 0}, opaque(kMinK)));
     REQUIRE_FALSE(acn::parse_dyn<acn::BigInt>(big_text("0, " + p100 + ", 0, -" + p100, 200)).has_value());
 #endif

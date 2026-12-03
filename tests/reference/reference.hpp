@@ -19,15 +19,17 @@
 //
 // RefValue never canonicalizes -- add/sub/mul just produce whatever
 // (coeffs, k) the direct formulas give, exactly like DESIGN.md's
-// definition of the ring operations before Phase 2's canonical-form layer
-// is applied. To compare a RefValue against a value from the real
-// library, canonicalize a *copy* of its raw coefficients through
-// acn::canonicalize<BigInt> (reusing that one piece of the real library --
-// its correctness is covered independently and thoroughly by Phase 2's
-// uniqueness/idempotence/parity-fast-path tests, so treating it as a
-// trusted primitive here is reasonable) and compare coefficient-by-
-// coefficient against the real value's own coeffs()/scale_exp() (widened
-// to BigInt first if the real value uses Checked<Word>).
+// definition of the ring operations before the canonical-form layer is
+// applied. A RefValue is compared with a value from the real library in
+// two independent ways:
+//   - by value: ref_same_value lifts both to the larger k with
+//     ref_mul_by_sqrt2 and compares coefficients, so it needs no
+//     canonical form at all;
+//   - by canonical form: canonicalize_ref computes it here, by the
+//     definition (divide by sqrt(2) while sqrt(2) * u is all even, i.e.
+//     while sqrt(2) divides u), not with the library's canonicalize, so a
+//     bug in canonical.hpp cannot hide behind a shared implementation.
+// It uses only BigInt's own arithmetic (+, -, *, is_even, halve_exact).
 //
 // Only usable when GMP is available (RefValue is BigInt-based throughout);
 // gated on ACN_WITH_GMP in tests/CMakeLists.txt, same as test_bigint.cpp.
@@ -80,10 +82,20 @@ RefValue ref_mul_by_sqrt2(const RefValue& a);
 RefValue ref_add(const RefValue& a, const RefValue& b);
 RefValue ref_sub(const RefValue& a, const RefValue& b);
 
-// Canonicalizes a *copy* of ref's raw (coeffs, k) via the real library's
-// acn::canonicalize<BigInt> and returns the result, for the caller to
-// compare against a real Acn<N,Int>/AcnDyn<Int> value's own
-// coeffs()/scale_exp().
+// True iff a and b denote the same number: both are lifted to max(a.k,
+// b.k) (one sqrt(2) step at a time for n >= 4, by 2 at a time below that),
+// then compared coefficient by coefficient. For n < 4 a value with an odd
+// gap cannot be lifted (no sqrt(2) in R_n); two such values are equal iff
+// both are zero, since c / sqrt(2) with c in Q(i) is never in Q(i) unless
+// c = 0.
+bool ref_same_value(const RefValue& a, const RefValue& b);
+
+// The canonical form of ref's (coeffs, k), computed from the definition
+// (DESIGN.md §4.2) independently of include/acn/canonical.hpp: zero gets
+// k = 0; otherwise, for n >= 4, while sqrt(2) * u has only even
+// coefficients, u becomes sqrt(2) * u / 2 and k decreases by one; for
+// n < 4, while every coefficient is even, u is halved and k decreases by
+// two.
 std::pair<std::vector<BigInt>, ScaleExp> canonicalize_ref(const RefValue& ref);
 
 }  // namespace acn::reference

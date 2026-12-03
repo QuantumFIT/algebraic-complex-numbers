@@ -38,6 +38,27 @@ inline void do_not_optimize(const T& value) {
 #endif
 }
 
+// Makes the optimizer forget what it knows about value, so a computation
+// on it cannot be hoisted out of the benchmark loop or folded (e.g. a == b
+// on two loop-invariant operands). The "memory" clobber also covers data
+// that value points to (AcnDyn's heap coefficients).
+template <class T>
+inline void launder(T& value) {
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : "+m"(value) : : "memory");
+#else
+    (void)value;
+#endif
+}
+
+// Smoke mode (a benchmark's --smoke argument, used by ctest): every run()
+// does a single iteration, so the program only checks that each benchmark
+// runs and computes what it claims.
+inline bool& smoke_mode() {
+    static bool smoke = false;
+    return smoke;
+}
+
 struct Result {
     std::string name;
     double ns_per_op;
@@ -56,7 +77,7 @@ Result run(std::string name, Fn&& fn, double target_ms = 200.0) {
         auto start = clock::now();
         fn(iterations);
         double elapsed_ms = std::chrono::duration<double, std::milli>(clock::now() - start).count();
-        if (elapsed_ms >= target_ms || iterations >= (std::uint64_t{1} << 34)) {
+        if (smoke_mode() || elapsed_ms >= target_ms || iterations >= (std::uint64_t{1} << 34)) {
             double ns_per_op = elapsed_ms * 1.0e6 / static_cast<double>(iterations);
             return Result{std::move(name), ns_per_op, iterations};
         }

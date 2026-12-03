@@ -5,7 +5,8 @@ add_library(acn_test_main OBJECT test_main.cpp)
 target_link_libraries(acn_test_main PUBLIC acn::acn Catch2::Catch2)
 
 # Warning flags of every test target; ACN_WERROR (on in CI) makes them errors.
-set(ACN_TEST_WARNINGS -Wall -Wextra -Wpedantic -Wshadow)
+# -Wconversion covers the headers through the tests that instantiate them.
+set(ACN_TEST_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion)
 if(ACN_WERROR)
     list(APPEND ACN_TEST_WARNINGS -Werror)
 endif()
@@ -153,6 +154,7 @@ target_compile_definitions(test_config_acn_debug_1 PRIVATE NDEBUG ACN_DEBUG=1 AC
 if(ACN_WITH_GMP)
     acn_add_test(test_bigint)
     acn_add_test(test_overflow)
+    acn_add_test(test_boundary)
 
     # tests/reference: PLAN.md §9.5's independent oracle. BigInt-based
     # throughout, so it only exists when GMP is available, same as the
@@ -234,3 +236,32 @@ add_library(acn_self_contained OBJECT ${acn_self_contained_sources})
 target_link_libraries(acn_self_contained PRIVATE acn::acn)
 target_include_directories(acn_self_contained PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(acn_self_contained PRIVATE ${ACN_TEST_WARNINGS})
+
+# README.md's C++ examples compile (#25): one TU per ```cpp block, with the
+# tests' warnings, never linked. A block that uses BigInt needs GMP.
+file(READ "${PROJECT_SOURCE_DIR}/README.md" acn_readme)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/README.md")
+set(acn_readme_sources "")
+set(acn_readme_index 0)
+while(TRUE)
+    string(FIND "${acn_readme}" "```cpp\n" start)
+    if(start EQUAL -1)
+        break()
+    endif()
+    math(EXPR start "${start} + 7")
+    string(SUBSTRING "${acn_readme}" ${start} -1 acn_readme)
+    string(FIND "${acn_readme}" "```" end)
+    string(SUBSTRING "${acn_readme}" 0 ${end} snippet)
+    math(EXPR end "${end} + 3")
+    string(SUBSTRING "${acn_readme}" ${end} -1 acn_readme)
+    math(EXPR acn_readme_index "${acn_readme_index} + 1")
+    if(NOT ACN_WITH_GMP AND snippet MATCHES "BigInt")
+        continue()
+    endif()
+    set(source "${CMAKE_CURRENT_BINARY_DIR}/readme/snippet_${acn_readme_index}.cpp")
+    file(CONFIGURE OUTPUT "${source}" CONTENT "// Generated from README.md by tests/CMakeLists.txt.\n${snippet}" @ONLY)
+    list(APPEND acn_readme_sources "${source}")
+endwhile()
+add_library(acn_readme_snippets OBJECT ${acn_readme_sources})
+target_link_libraries(acn_readme_snippets PRIVATE acn::acn)
+target_compile_options(acn_readme_snippets PRIVATE ${ACN_TEST_WARNINGS})

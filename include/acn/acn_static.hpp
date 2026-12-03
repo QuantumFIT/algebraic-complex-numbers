@@ -156,12 +156,10 @@ public:
     }
 
     /// True iff this value equals its own conjugate.
-    // Fixed by conjugation: c_j == -c_{N-j} for 0 < j < N/2 style symmetry.
-    bool is_real() const {
-        std::array<Int, N> conjugate{};
-        ring::conj<Int>(std::span<Int>(conjugate), coeff_span());
-        return *this == from_raw(conjugate, k_);
-    }
+    // conj() keeps c_0 and k and maps c_j to -c_{N-j} for 0 < j < N, so the
+    // value is real iff c_j == -c_{N-j} for those j. No coefficient is
+    // negated, so this never flags overflow (see ring::is_self_conjugate).
+    bool is_real() const { return ring::is_self_conjugate<Int>(coeff_span()); }
 
     /// True iff this value is a rational integer.
     // Canonical form pushes k as negative as possible (e.g. the integer 2
@@ -458,13 +456,6 @@ private:
         } else {
             return std::nullopt;
         }
-    }
-
-    static Acn from_raw(const std::array<Int, N>& coeffs, ScaleExp k) {
-        Acn result;
-        result.c_ = coeffs;
-        result.k_ = k;
-        return result;
     }
 
     // Multiplies coefficients by sqrt(2)^delta, delta >= 0, staying in R_n.
