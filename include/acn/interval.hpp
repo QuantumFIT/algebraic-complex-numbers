@@ -11,7 +11,8 @@
 // Rounding strategy: PLAN.md prefers explicit nextafter widening over
 // std::fesetround ("it does not fight the optimizer"). Every primitive
 // interval operation here computes the double result the normal
-// (round-to-nearest) way and then widens outward by one ULP on each side.
+// (round-to-nearest) way and then widens outward by one ULP on each side
+// (detail::next_up/next_down: std::nextafter, bit for bit, but inlined).
 // That single-ULP margin is enough to cover round-to-nearest's own <=0.5
 // ULP error; two extra sources need their own accounting, handled where
 // they're introduced:
@@ -42,6 +43,7 @@
 #include <limits>
 #include <numbers>
 #include <span>
+#include <type_traits>
 
 #include "acn/approx.hpp"
 #include "acn/types.hpp"
@@ -103,8 +105,19 @@ public:
 private:
     static T bound_product(T x, T y) { return (x == T(0) || y == T(0)) ? T(0) : x * y; }
 
-    static T round_down(T v) { return std::nextafter(v, -std::numeric_limits<T>::infinity()); }
-    static T round_up(T v) { return std::nextafter(v, std::numeric_limits<T>::infinity()); }
+    // One ulp outward: std::nextafter, inlined for double (detail::next_up).
+    static T round_down(T v) {
+        if constexpr (std::is_same_v<T, double>)
+            return detail::next_down(v);
+        else
+            return std::nextafter(v, -std::numeric_limits<T>::infinity());
+    }
+    static T round_up(T v) {
+        if constexpr (std::is_same_v<T, double>)
+            return detail::next_up(v);
+        else
+            return std::nextafter(v, std::numeric_limits<T>::infinity());
+    }
 };
 
 /// Real/imaginary parts as sound Interval<double> bounds.
@@ -124,13 +137,12 @@ namespace interval_detail {
 // the normal range (overflow, or gradual underflow); only then is a bound
 // stepped outward, though not across 0, which scaling cannot cross.
 inline Interval<double> times_pow2(const Interval<double>& x, int e) {
-    const double inf = std::numeric_limits<double>::infinity();
     double lo = std::ldexp(x.lo, e);
     double hi = std::ldexp(x.hi, e);
     if (x.lo != 0.0 && !std::isnormal(lo))
-        lo = x.lo > 0.0 ? std::max(std::nextafter(lo, -inf), 0.0) : std::nextafter(lo, -inf);
+        lo = x.lo > 0.0 ? std::max(detail::next_down(lo), 0.0) : detail::next_down(lo);
     if (x.hi != 0.0 && !std::isnormal(hi))
-        hi = x.hi < 0.0 ? std::min(std::nextafter(hi, inf), 0.0) : std::nextafter(hi, inf);
+        hi = x.hi < 0.0 ? std::min(detail::next_up(hi), 0.0) : detail::next_up(hi);
     return Interval<double>(lo, hi);
 }
 
