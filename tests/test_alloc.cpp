@@ -157,6 +157,32 @@ TEST_CASE("AcnDyn operations that resize their destination have the strong excep
     REQUIRE(d == x4.widen(16) * b16);
 }
 
+// #47: x += y assigned a temporary x + y, which allocates at n > kInlineN.
+// The compound forms now work in place through the _into forms, and moves
+// of inline values allocate nothing either.
+TEST_CASE("AcnDyn compound assignment and moves allocate nothing at a fixed precision", "[dynamic][alloc]") {
+    for (u32 n : {u32{4}, u32{16}}) {
+        CAPTURE(n);
+        const Dyn y = sample(n, 2);
+        Dyn x = sample(n, 1);
+        for (int warmup = 0; warmup < 2; ++warmup) {  // grows the scratch buffers
+            x += y;
+            x -= y;
+            x *= y;
+        }
+        const Dyn expected = ((x + y) - y) * y;
+        const std::size_t before = allocation_count;
+        x += y;
+        x -= y;
+        x *= y;
+        Dyn moved(std::move(x));
+        x = std::move(moved);
+        const std::size_t allocations = allocation_count - before;
+        REQUIRE(x == expected);
+        REQUIRE(allocations == 0);
+    }
+}
+
 TEST_CASE("AcnDyn copy construction under allocation failure leaves the source intact", "[dynamic][alloc]") {
     // The sanitizer build's leak check covers the storage of the copy.
     const Dyn source = sample(32, 4);
