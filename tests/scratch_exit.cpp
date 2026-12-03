@@ -4,6 +4,7 @@
 // construction. The destructor of a static object, or of a thread_local
 // object created before its thread's first AcnDyn operation, ran after the
 // scratch buffers were freed, and AcnDyn arithmetic there wrote into them.
+// Since #46 Acn<N, BigInt> borrows the same buffers, so it is checked too.
 //
 // A plain executable without Catch2: the checks run while a thread exits
 // and after main returns. Each prints a line that ctest matches (see
@@ -13,6 +14,7 @@
 // after the arithmetic that every pattern is intact and that the exiting
 // thread freed all it allocated.
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
@@ -115,9 +117,9 @@ bool freed_blocks_intact() {
 long live_blocks() { return g_live_blocks.load(); }
 #endif
 
-// n = 16 > kInlineN, and an odd k difference in the sum, so this uses every
-// scratch slot: AlignCa/Cb, Sqrt2Rotated/Scratch and FmaProduct/
-// Accumulator.
+// n = 16 > kInlineN, an odd k difference in the sum, and an aliased
+// product, so this uses every scratch slot: AlignCa/Cb, Sqrt2Rotated/
+// Scratch, FmaProduct/Accumulator and MulProduct.
 template <class Dyn>
 Dyn workload() {
     constexpr acn::u32 n = 16;
@@ -128,12 +130,36 @@ Dyn workload() {
     const Dyn y = Dyn::sqrt2(n) + Dyn::one(n);
     Dyn product = x * y;
     fma_into(product, x, y);
+    product *= y;
     return (product - y).norm2() + Dyn::inv_sqrt2(n);
 }
+
+#if defined(ACN_WITH_GMP)
+// The same for Acn<N, BigInt> (no FmaAccumulator: it aligns d in place):
+// fma_into raising the accumulator by an odd amount, a sum whose k differ
+// by an odd amount, and an aliased product.
+template <std::size_t N>
+acn::Acn<N, acn::BigInt> static_workload() {
+    using A = acn::Acn<N, acn::BigInt>;
+    std::array<acn::i64, N> coeffs{};
+    for (std::size_t j = 0; j < N; ++j)
+        coeffs[j] = static_cast<acn::i64>(j % 5) - 2;
+    const A x = A::from_ints(coeffs, 0);
+    const A y = A::sqrt2() + A::one();
+    A product = x;
+    fma_into(product, x, A::inv_sqrt2());
+    add_into(product, product, y.scale(-1));
+    product *= y;
+    mul_into(product, product, product);
+    return product + A::inv_sqrt2();
+}
+#endif
 
 using DynI64 = acn::AcnDyn<acn::CheckedI64>;
 #if defined(ACN_WITH_GMP)
 using DynBig = acn::AcnDyn<acn::BigInt>;
+using Big4 = acn::Acn<4, acn::BigInt>;
+using Big16 = acn::Acn<16, acn::BigInt>;
 #endif
 
 // Checks the workload's results against the ones main computed, and that
@@ -142,12 +168,16 @@ struct Expected {
     DynI64 i64_result = DynI64::zero(16);
 #if defined(ACN_WITH_GMP)
     DynBig big_result = DynBig::zero(16);
+    Big4 big4_result;
+    Big16 big16_result;
 #endif
 
     bool matches_late_workload() const {
         bool ok = workload<DynI64>() == i64_result;
 #if defined(ACN_WITH_GMP)
         ok = workload<DynBig>() == big_result && ok;
+        ok = static_workload<4>() == big4_result && ok;
+        ok = static_workload<16>() == big16_result && ok;
 #endif
         return ok && freed_blocks_intact();
     }
@@ -156,8 +186,8 @@ struct Expected {
 Expected g_expected;  // set by main before the thread starts
 std::atomic<int> g_thread_verdict{-1};
 
-// Created before its thread's first AcnDyn operation, so destroyed after
-// that thread's scratch buffers.
+// Created before its thread's first AcnDyn or Acn<N, BigInt> operation,
+// so destroyed after that thread's scratch buffers.
 struct LateThreadWork {
     ~LateThreadWork() { g_thread_verdict.store(g_expected.matches_late_workload() ? 1 : 0); }
 };
@@ -168,6 +198,8 @@ void thread_body() {
     (void)workload<DynI64>();
 #if defined(ACN_WITH_GMP)
     (void)workload<DynBig>();
+    (void)static_workload<4>();
+    (void)static_workload<16>();
 #endif
 }
 
@@ -190,6 +222,8 @@ int main() {
     g_expected.i64_result = workload<DynI64>();
 #if defined(ACN_WITH_GMP)
     g_expected.big_result = workload<DynBig>();
+    g_expected.big4_result = static_workload<4>();
+    g_expected.big16_result = static_workload<16>();
 #endif
 
     const long live_before = live_blocks();

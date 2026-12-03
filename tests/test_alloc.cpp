@@ -265,6 +265,75 @@ TEST_CASE("Acn<N, CheckedI64> arithmetic allocates nothing", "[static][alloc]") 
     REQUIRE_FALSE(narrowed.has_value());
 }
 
+#if defined(ACN_WITH_GMP)
+
+namespace {
+
+// op(d) for Acn<N, BigInt> on a fresh thread, whose scratch buffers are
+// still unallocated (since #46, Acn<N, BigInt> borrows them), with the
+// first, second, ... allocation failing in turn, until op completes. After
+// every failure d must be unchanged or hold the exact result, possibly not
+// canonical (DESIGN.md §3.5; scale(0) canonicalizes it). Returns the number
+// of failures injected, or -1 for a wrong value.
+template <class A, class Op>
+int require_basic_guarantee_cold(const A& before, const A& expected, Op op) {
+    for (int k = 0;; ++k) {
+        bool threw = false, correct = false;
+        std::thread([&] {
+            A d = before;
+            fail_countdown = k;
+            try {
+                op(d);
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+            fail_countdown = -1;
+            const A value = d.scale(0);
+            correct = value == expected || (threw && value == before);
+        }).join();
+        CAPTURE(k);
+        REQUIRE(correct);
+        if (!threw)
+            return k;
+    }
+}
+
+template <std::size_t N>
+void check_cold_scratch() {
+    using A = acn::Acn<N, acn::BigInt>;
+    std::array<i64, N> unit{}, other{};
+    unit[0] = 1;
+    other[0] = 3;
+    other[1] = -1;
+    const A one = A::from_ints(unit, 0);
+    const A x = A::from_ints(other, 1);    // canonical, k = 1: an odd distance to one
+    const A half = A::from_ints(unit, 2);  // 1/2
+    REQUIRE(x.scale_exp() == 1);
+    // d += a*b with the accumulator raised by an odd amount (k 0 -> 3),
+    // and with the product raised.
+    REQUIRE(require_basic_guarantee_cold(one, one + x * half, [&](A& d) { fma_into(d, x, half); }) >= 1);
+    REQUIRE(require_basic_guarantee_cold(x * half, x * half + x, [&](A& d) { fma_into(d, x, one); }) >= 1);
+    REQUIRE(require_basic_guarantee_cold(one, one + x, [&](A& d) { add_into(d, d, x); }) >= 1);
+    REQUIRE(require_basic_guarantee_cold(one, one - x, [&](A& d) { sub_into(d, d, x); }) >= 1);
+    REQUIRE(require_basic_guarantee_cold(x, x + one, [&](A& d) { d += one; }) >= 1);
+    REQUIRE(require_basic_guarantee_cold(x, x * x, [&](A& d) { mul_into(d, d, d); }) >= 1);
+    REQUIRE(require_basic_guarantee_cold(x, x * half, [&](A& d) { d *= half; }) >= 1);
+}
+
+}  // namespace
+
+// Review of #46: fma_into aligned d in place by shifting it and only then
+// borrowing the temporaries of the odd sqrt(2) step, so a std::bad_alloc
+// from a thread's first borrow left d shifted with its old k: a wrong
+// value. The temporaries are now borrowed before d is written.
+TEST_CASE("Acn<N, BigInt> operations on cold scratch leave d unchanged or exact under allocation failure",
+          "[static][alloc][bigint]") {
+    check_cold_scratch<4>();
+    check_cold_scratch<16>();
+}
+
+#endif
+
 // Review of #7: the root table of a precision is kept for the lifetime of
 // the process, 48 bytes per root, so one to_complex() at n = 2^24 kept
 // 768 MiB allocated. Above detail::kMaxRootTable the roots of the nonzero

@@ -8,7 +8,9 @@
 // componentwise compare and hash_value may hash the raw representation.
 //
 // Operators are convenience; the _into forms are the performance API and
-// are what the library's own internals (matrix, echelon) use.
+// are what the library's own internals (matrix, echelon) use. With a
+// Checked backend nothing allocates. With BigInt the internal temporaries
+// are thread-local scratch buffers, allocated on a thread's first use.
 //
 // For N < 4, R_N has no sqrt(2): a sum of two nonzero values whose k
 // differ by an odd amount, such as 1 + 1/sqrt(2), is not representable,
@@ -25,6 +27,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include "acn/approx.hpp"
@@ -35,6 +38,7 @@
 #include "acn/int_backend.hpp"
 #include "acn/ring.hpp"
 #include "acn/scale_exp.hpp"
+#include "acn/scratch.hpp"
 #include "acn/stats.hpp"
 #include "acn/types.hpp"
 
@@ -51,6 +55,19 @@ class Acn {
 
     constexpr std::span<Int> coeff_span() { return std::span<Int>(c_); }
     constexpr std::span<const Int> coeff_span() const { return std::span<const Int>(c_); }
+
+    // Size Ints for an internal temporary: an array on the stack for a
+    // trivially copyable Int (Checked), and otherwise (BigInt) the
+    // thread's reused scratch buffer for Tag (scratch.hpp), whose limbs
+    // persist across calls, so that writing a coefficient into it does not
+    // allocate. Its old values are stale: callers overwrite before reading.
+    template <detail::ScratchTag Tag, std::size_t Size = N>
+    static auto temporary() {
+        if constexpr (std::is_trivially_copyable_v<Int>)
+            return std::array<Int, Size>{};
+        else
+            return detail::scratch_span<Int, Tag>(Size);
+    }
 
     void canonicalize_self() { acn::canonicalize<Int>(coeff_span(), k_); }
 
@@ -328,9 +345,22 @@ public:
         return result;
     }
 
-    Acn& operator+=(const Acn& other) { return *this = *this + other; }
-    Acn& operator-=(const Acn& other) { return *this = *this - other; }
-    Acn& operator*=(const Acn& other) { return *this = *this * other; }
+    // The _into forms are alias-safe, so these work in place (no temporary
+    // Acn, which for BigInt costs N allocations). Like them, they give the
+    // basic guarantee (DESIGN.md §3.5): a canonicalize step whose k leaves
+    // the range throws with *this written and possibly not canonical.
+    Acn& operator+=(const Acn& other) {
+        add_into(*this, *this, other);
+        return *this;
+    }
+    Acn& operator-=(const Acn& other) {
+        sub_into(*this, *this, other);
+        return *this;
+    }
+    Acn& operator*=(const Acn& other) {
+        mul_into(*this, *this, other);
+        return *this;
+    }
 
     /// this * conj(this); fixed by conjugation (real-valued).
     Acn norm2() const {
@@ -346,6 +376,9 @@ public:
     std::complex<double> to_complex() const { return detail::approximate(coeff_span(), k_); }
 
     /// d = a + b, allocation-free. Performance API; see class docs.
+    // For BigInt "allocation-free" means: once the thread's scratch
+    // buffers exist (temporary()). The first use on a thread allocates them
+    // and can throw std::bad_alloc, with d unchanged (DESIGN.md §3.5).
     friend void add_into(Acn& d, const Acn& a, const Acn& b) {
         ACN_STAT_INC(add_count);
         align_and_combine(d, a, b, /*subtract=*/false);
@@ -364,9 +397,10 @@ public:
         if (&d == &a || &d == &b) {
             // ring::mul clears its output before it reads the inputs, so
             // an aliased product goes through a temporary.
-            std::array<Int, N> product{};
+            auto product = temporary<detail::ScratchTag::MulProduct>();
             ring_mul(std::span<Int>(product), a.coeff_span(), b.coeff_span());
-            d.c_ = std::move(product);
+            for (std::size_t j = 0; j < N; ++j)
+                detail::take_value(d.c_[j], product[j]);
         } else {
             ring_mul(d.coeff_span(), a.coeff_span(), b.coeff_span());
         }
@@ -379,8 +413,8 @@ public:
     // followed by add_into's), by combining mul_into's convolution and
     // add_into's scale-alignment into one pass before ever calling
     // canonicalize_self. Safe even when d aliases a or b: a/b are only
-    // read (into the freshly computed `product`, and via the copy `dc` of
-    // d's own coefficients) before d's storage is written.
+    // read (into the freshly computed `product`) before d's storage is
+    // written. d is then aligned in place.
     // A zero term or a zero accumulator is neutral and takes no part in
     // the scale alignment: zero's canonical k is 0, and aligning to it
     // would lift the other side to k = 0 (overflowing a Checked backend
@@ -397,15 +431,16 @@ public:
             d.canonicalize_self();
             return;
         }
-        std::array<Int, N> product{};
+        auto product = temporary<detail::ScratchTag::FmaProduct>();
         ring_mul(std::span<Int>(product), a.coeff_span(), b.coeff_span());
 
-        std::array<Int, N> dc = d.c_;
+        // Only one side is raised. The product first: for N < 4 an odd
+        // distance raises std::domain_error before d is written.
         ScaleExp target_k = std::max(d.k_, product_k);
-        apply_sqrt2_power(dc, detail::scale_exp_distance(target_k, d.k_));
         apply_sqrt2_power(product, detail::scale_exp_distance(target_k, product_k));
-
-        ring::add<Int>(d.coeff_span(), std::span<const Int>(dc), std::span<const Int>(product));
+        apply_sqrt2_power(d.c_, detail::scale_exp_distance(target_k, d.k_));
+        for (std::size_t j = 0; j < N; ++j)
+            detail::set_sum(d.c_[j], d.c_[j], product[j]);
         d.k_ = target_k;
         d.canonicalize_self();
     }
@@ -488,25 +523,56 @@ private:
     // 2s, so a nonzero value's k keeps its parity. The callers align two
     // nonzero terms (zero takes no part), and if their k differ by an odd
     // amount the sum is x + y*sqrt(2) with x, y in Q(i) both nonzero, which
-    // no (c, k) at N < 4 denotes. The callers align copies, so their
-    // destination is left unchanged.
-    static void apply_sqrt2_power(std::array<Int, N>& coeffs, long long delta) {
+    // no (c, k) at N < 4 denotes. The check comes before anything is
+    // shifted, so the destination is left unchanged.
+    // coeffs is d.c_ or a temporary(): N Ints, indexed with a compile-time
+    // bound so that a fixed-size loop stays unrolled.
+    // For BigInt the temporaries of the odd remainder are borrowed before
+    // coeffs is shifted: a thread's first borrow allocates and can throw
+    // std::bad_alloc, and fma_into aligns d.c_ in place, which must then be
+    // unchanged (DESIGN.md §3.5). For Checked they are arrays on the stack
+    // and nothing throws; that path keeps a single shift_left call site,
+    // which GCC inlines (with two it did not). For Checked and N >= 8 the
+    // sqrt(2) step is the fixed-N kernel ring::mul_by_sqrt2_fixed: GCC did
+    // not inline ring::mul_by_sqrt2 into Acn<8> and Acn<16> sums whose k
+    // differ by an odd amount (1.3-1.8x more cycles than before #43). At
+    // N = 4 it does, and the fixed kernel is not faster there. Both compute
+    // the same negations and differences: equal results and overflow flag.
+    template <class Coeffs>
+    static void apply_sqrt2_power(Coeffs& coeffs, long long delta) {
         if (delta == 0)
             return;
         ACN_ASSERT(delta > 0);
-        if constexpr (N < 4)
+        if constexpr (N < 4) {
             ACN_REQUIRE(delta % 2 == 0, std::domain_error,
                         "acn: sum not representable at N < 4 (scale exponents differ by an odd amount; "
                         "widen to N >= 4)");
-        ring::shift_left<Int>(std::span<Int>(coeffs), delta / 2);
-        if constexpr (N >= 4) {
+            ring::shift_left<Int>(std::span<Int>(coeffs), delta / 2);
+        } else if constexpr (std::is_trivially_copyable_v<Int>) {
+            ring::shift_left<Int>(std::span<Int>(coeffs), delta / 2);
             if (delta % 2 != 0) {
-                std::array<Int, N> rotated{};
-                std::array<Int, N> scratch{};
-                ring::mul_by_sqrt2<Int>(std::span<Int>(rotated), std::span<const Int>(coeffs),
-                                         std::span<Int>(scratch));
-                coeffs = rotated;
+                auto rotated = temporary<detail::ScratchTag::Sqrt2Rotated>();
+                if constexpr (detail::is_checked_int<Int> && N >= 8) {
+                    ring::mul_by_sqrt2_fixed<N, Int>(std::span<Int>(rotated), std::span<const Int>(coeffs));
+                } else {
+                    auto scratch = temporary<detail::ScratchTag::Sqrt2Scratch>();
+                    ring::mul_by_sqrt2<Int>(std::span<Int>(rotated), std::span<const Int>(coeffs),
+                                             std::span<Int>(scratch));
+                }
+                for (std::size_t j = 0; j < N; ++j)
+                    detail::take_value(coeffs[j], rotated[j]);
             }
+        } else {
+            if (delta % 2 == 0) {
+                ring::shift_left<Int>(std::span<Int>(coeffs), delta / 2);
+                return;
+            }
+            auto rotated = temporary<detail::ScratchTag::Sqrt2Rotated>();
+            auto scratch = temporary<detail::ScratchTag::Sqrt2Scratch>();
+            ring::shift_left<Int>(std::span<Int>(coeffs), delta / 2);
+            ring::mul_by_sqrt2<Int>(std::span<Int>(rotated), std::span<const Int>(coeffs), std::span<Int>(scratch));
+            for (std::size_t j = 0; j < N; ++j)
+                detail::take_value(coeffs[j], rotated[j]);
         }
     }
 
@@ -521,13 +587,17 @@ private:
             d = subtract ? -b : b;
             return;
         }
-        std::array<Int, N> ca = a.c_;
-        std::array<Int, N> cb = b.c_;
         ScaleExp target_k = std::max(a.k_, b.k_);
         const long long distance_a = detail::scale_exp_distance(target_k, a.k_);
         const long long distance_b = detail::scale_exp_distance(target_k, b.k_);
         ACN_STAT_INC(scale_alignment_calls);
         ACN_STAT_ADD(scale_alignment_total_distance, distance_a + distance_b);
+        auto ca = temporary<detail::ScratchTag::AlignCa>();
+        auto cb = temporary<detail::ScratchTag::AlignCb>();
+        for (std::size_t j = 0; j < N; ++j) {
+            ca[j] = a.c_[j];
+            cb[j] = b.c_[j];
+        }
         apply_sqrt2_power(ca, distance_a);
         apply_sqrt2_power(cb, distance_b);
         if (subtract)

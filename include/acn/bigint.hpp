@@ -42,9 +42,22 @@ public:
     // mpz_init does not allocate (GMP >= 6.2) and GMP aborts rather than
     // throws, so zero is noexcept, as IntBackend requires.
     BigInt() noexcept { mpz_init(value_); }
-    BigInt(i64 v) { mpz_init_set_si(value_, v); }
 
-    BigInt(const BigInt& other) { mpz_init_set(value_, other.value_); }
+    // mpz_init_set_si and mpz_init_set allocate a limb even for zero, and
+    // mpz_init does not, so a zero is built without allocating.
+    BigInt(i64 v) {
+        if (v == 0)
+            mpz_init(value_);
+        else
+            mpz_init_set_si(value_, v);
+    }
+
+    BigInt(const BigInt& other) {
+        if (mpz_sgn(other.value_) == 0)
+            mpz_init(value_);
+        else
+            mpz_init_set(value_, other.value_);
+    }
 
     BigInt(BigInt&& other) noexcept {
         // Standard GMP move idiom: steal the struct's contents, then
@@ -71,6 +84,8 @@ public:
     }
 
     ~BigInt() { mpz_clear(value_); }
+
+    friend void swap(BigInt& a, BigInt& b) noexcept { mpz_swap(a.value_, b.value_); }
 
     static bool overflow_seen() { return false; }
     static void clear_overflow() {}
@@ -100,9 +115,47 @@ public:
         return result;
     }
 
-    BigInt& operator+=(const BigInt& other) { return *this = *this + other; }
-    BigInt& operator-=(const BigInt& other) { return *this = *this - other; }
-    BigInt& operator*=(const BigInt& other) { return *this = *this * other; }
+    BigInt& operator+=(const BigInt& other) {
+        mpz_add(value_, value_, other.value_);
+        return *this;
+    }
+    BigInt& operator-=(const BigInt& other) {
+        mpz_sub(value_, value_, other.value_);
+        return *this;
+    }
+    BigInt& operator*=(const BigInt& other) {
+        mpz_mul(value_, value_, other.value_);
+        return *this;
+    }
+
+    // In-place kernels, used through acn::detail::set_sum and friends
+    // (ring.hpp): they write into this value's limbs instead of building a
+    // temporary and moving it in, which costs an allocation (and frees the
+    // old limbs) per coefficient operation. GMP lets the output alias
+    // either input.
+    void set_sum(const BigInt& a, const BigInt& b) { mpz_add(value_, a.value_, b.value_); }
+    void set_difference(const BigInt& a, const BigInt& b) { mpz_sub(value_, a.value_, b.value_); }
+    void set_negation(const BigInt& a) { mpz_neg(value_, a.value_); }
+    void set_product(const BigInt& a, const BigInt& b) { mpz_mul(value_, a.value_, b.value_); }
+    void add_product(const BigInt& a, const BigInt& b) { mpz_addmul(value_, a.value_, b.value_); }
+    void sub_product(const BigInt& a, const BigInt& b) { mpz_submul(value_, a.value_, b.value_); }
+    void set_zero() { mpz_set_ui(value_, 0); }
+    void set_shift_left(const BigInt& a, int amount) {
+        ACN_ASSERT(amount >= 0);
+        mpz_mul_2exp(value_, a.value_, static_cast<mp_bitcnt_t>(amount));
+    }
+    // Exact, like shift_right: a must be divisible by 2^amount.
+    void set_shift_right(const BigInt& a, int amount) {
+        ACN_ASSERT(amount >= 0);
+        ACN_ASSERT(a.is_zero() || a.ctz() >= amount);
+        mpz_tdiv_q_2exp(value_, a.value_, static_cast<mp_bitcnt_t>(amount));
+    }
+    // (a - b) / 2 for a and b of equal parity, like half_difference.
+    void set_half_difference(const BigInt& a, const BigInt& b) {
+        mpz_sub(value_, a.value_, b.value_);
+        ACN_ASSERT(is_even());
+        mpz_tdiv_q_2exp(value_, value_, 1);
+    }
 
     friend bool operator==(const BigInt& a, const BigInt& b) { return mpz_cmp(a.value_, b.value_) == 0; }
 

@@ -108,6 +108,19 @@ void bench_precision(const char* backend_name) {
         }
     }));
 
+    // Terms whose k differ by an odd amount (common after H gates): the
+    // scale alignment multiplies one side by sqrt(2).
+    const auto b_odd = b.scale(-1);
+    auto sum_odd = a;
+    std::snprintf(name, sizeof(name), "add<%zu,%s> (k gap 1)", N, backend_name);
+    print_result(run(name, [&](std::uint64_t iters) {
+        for (std::uint64_t i = 0; i < iters; ++i) {
+            sum_odd = a + b_odd;
+            do_not_optimize(sum_odd);
+        }
+    }));
+    check(b_odd.is_zero() || sum_odd - b_odd == a, name);
+
     std::snprintf(name, sizeof(name), "mul<%zu,%s>", N, backend_name);
     print_result(run(name, [&](std::uint64_t iters) {
         for (std::uint64_t i = 0; i < iters; ++i) {

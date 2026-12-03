@@ -30,9 +30,9 @@ unique tables and echelon-basis dedup depend on.
 
 Two implementations share one concept (`AlgebraicComplex`):
 
-- `Acn<N, Int>` — compile-time precision `N`, no heap allocation, trivially
-  copyable, fits in a cache line for small `N` (`Acn<4, CheckedI64>` is 40
-  bytes). The default choice when the gate set is known ahead of time.
+- `Acn<N, Int>` — compile-time precision `N`, no heap allocation (with a
+  `Checked` backend), trivially copyable, fits in a cache line for small `N`
+  (`Acn<4, CheckedI64>` is 40 bytes). The default choice when the gate set is known ahead of time.
 - `AcnDyn<Int>` — runtime precision, for when `N` is only known after
   parsing the input circuit or must vary across subproblems.
 

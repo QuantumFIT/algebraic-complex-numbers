@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -701,12 +702,16 @@ void check_canonical_scale(const A& scaled, const A& expected) {
 
 // x + x at the minimum k: the sum 2 * x reduces to x at k - 2, which does
 // not fit, so canonicalize throws after the destination was written and
-// leaves (2 * x) at the minimum k there.
+// leaves (2 * x) at the minimum k there. x += x works in place through
+// add_into and leaves the same value.
 template <class A>
 void check_scale_after_throw(const A& x) {
     A d = x;
     REQUIRE_THROWS_AS(add_into(d, x, x), std::overflow_error);
     check_canonical_scale(d.scale(-2), x);
+    A sum = x;
+    REQUIRE_THROWS_AS(sum += x, std::overflow_error);
+    check_canonical_scale(sum.scale(-2), x);
 }
 
 // (1 - omega) * (1 + omega) = 1 - omega^2 = sqrt(2) * -omega^3 at n = 4:
@@ -796,5 +801,85 @@ TEST_CASE("ring::mul_fixed matches ring::mul in value and overflow flag", "[kern
         check_mul_fixed<32, CheckedI64>(rng);
         check_mul_fixed<8, CheckedI128>(rng);
         check_mul_fixed<16, CheckedI128>(rng);
+    }
+}
+
+namespace {
+
+// A boundary value for Int, also near the i128 limits for CheckedI128.
+template <class Int>
+Int boundary_value(std::mt19937_64& rng) {
+    const i64 v = boundary_int(rng);
+    if constexpr (std::is_same_v<Int, CheckedI128>) {
+        if (rng() % 2)
+            return Int(static_cast<i128>(v) * (i128(1) << 64) + static_cast<i128>(rng() % 3));  // no -1: v = INT64_MIN would overflow
+    }
+    return Int(v);
+}
+
+template <std::size_t N, class Int>
+void check_mul_by_sqrt2_fixed(std::mt19937_64& rng) {
+    std::array<Int, N> a{};
+    for (auto& value : a)
+        value = rng() % 4 == 0 ? Int(0) : boundary_value<Int>(rng);
+    std::array<Int, N> expected{}, scratch{}, got{};
+    const bool expected_flag = flags<Int>([&] {
+        acn::ring::mul_by_sqrt2<Int>(std::span<Int>(expected), std::span<const Int>(a), std::span<Int>(scratch));
+    });
+    const bool got_flag = flags<Int>([&] {
+        acn::ring::mul_by_sqrt2_fixed<N, Int>(std::span<Int>(got), std::span<const Int>(a));
+    });
+    REQUIRE(got == expected);  // the same operations: equal words even after an overflow
+    REQUIRE(got_flag == expected_flag);
+}
+
+#if defined(ACN_WITH_GMP)
+// a + b and d += a*b for Acn<N, CheckedI64> whose k differ by an odd
+// amount, against Acn<N, BigInt>: the same value whenever the flag is
+// clear.
+template <std::size_t N>
+void check_odd_gap_sums(std::mt19937_64& rng) {
+    using A = Acn<N, CheckedI64>;
+    using B = Acn<N, acn::BigInt>;
+    auto random = [&](ScaleExp k) {
+        std::array<i64, N> c{};
+        for (auto& value : c)
+            value = rng() % 3 == 0 ? 0 : (rng() % 2 ? boundary_int(rng) : static_cast<i64>(rng() % 9) - 4);
+        return A::from_ints(c, k);
+    };
+    const ScaleExp gap = static_cast<ScaleExp>(1 + 2 * (rng() % 4));
+    const A a = random(0), b = random(gap), d = random(gap);
+    A sum, acc = d;
+    const bool flagged = flags<CheckedI64>([&] {
+        add_into(sum, a, b);
+        fma_into(acc, a, a);
+    });
+    if (!flagged) {
+        REQUIRE(acn::promote(sum) == acn::promote(a) + acn::promote(b));
+        B expected = acn::promote(d);
+        fma_into(expected, acn::promote(a), acn::promote(a));
+        REQUIRE(acn::promote(acc) == expected);
+    }
+}
+
+#endif
+
+}  // namespace
+
+// Review of #43: Acn<N, Checked> for N >= 8 multiplies by sqrt(2) in the
+// scale alignment with ring::mul_by_sqrt2_fixed.
+TEST_CASE("ring::mul_by_sqrt2_fixed matches ring::mul_by_sqrt2 in value and overflow flag", "[kernels][overflow]") {
+    std::mt19937_64 rng(4343);
+    for (int round = 0; round < 3000; ++round) {
+        check_mul_by_sqrt2_fixed<4, CheckedI64>(rng);
+        check_mul_by_sqrt2_fixed<8, CheckedI64>(rng);
+        check_mul_by_sqrt2_fixed<16, CheckedI64>(rng);
+        check_mul_by_sqrt2_fixed<32, CheckedI64>(rng);
+        check_mul_by_sqrt2_fixed<8, CheckedI128>(rng);
+        check_mul_by_sqrt2_fixed<16, CheckedI128>(rng);
+#if defined(ACN_WITH_GMP)
+        check_odd_gap_sums<8>(rng);
+        check_odd_gap_sums<16>(rng);
+#endif
     }
 }
